@@ -2715,7 +2715,7 @@ class SeuratReader:
         self._reductionErrors: dict[str, SeuratImportError] = {}
         try:
             self._initialize(assays=assays, reductions=reductions)
-        except Exception:
+        except BaseException:
             self._document.close()
             raise
 

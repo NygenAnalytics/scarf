@@ -8,6 +8,7 @@ import pathlib
 import shutil
 import tempfile
 import threading
+import weakref
 from dataclasses import dataclass
 from typing import Any, Protocol, TypeGuard, cast
 
@@ -135,8 +136,34 @@ class RandomAccessStorage:
                 self._file.close()
 
 
+def _remove_temp_files(
+    storages: list[RandomAccessStorage], paths: list[pathlib.Path]
+) -> None:
+    """Remove the temporary files of a manager that was never closed.
+
+    POSIX systems remove files that are still open, but Windows does not, so
+    only when a removal fails are the files closed, as ``close`` closes them,
+    and the removal tried again.
+    """
+    try:
+        for path in paths:
+            path.unlink(missing_ok=True)
+    except OSError:
+        for storage in storages:
+            storage.close()
+        for path in paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 class TempManager:
-    """Own capped temporary files for one document."""
+    """Own capped temporary files for one document.
+
+    The files are removed by ``close``, or, when the manager is never
+    closed, once it is garbage collected or the interpreter exits.
+    """
 
     def __init__(
         self,
@@ -152,6 +179,11 @@ class TempManager:
         self._shared: dict[str, RandomAccessStorage] = {}
         self._closed = False
         self._lock = threading.RLock()
+        # The finalizer holds the lists of files, never the manager, which
+        # adds each file that it creates to them.
+        self._finalizer = weakref.finalize(
+            self, _remove_temp_files, self._storages, self._paths
+        )
 
     @property
     def paths(self) -> tuple[pathlib.Path, ...]:
@@ -225,6 +257,7 @@ class TempManager:
             if self._closed:
                 return
             self._closed = True
+            self._finalizer.detach()
             for storage in reversed(self._storages):
                 storage.close()
             for path in reversed(self._paths):
@@ -574,7 +607,7 @@ def prepare_payload(
             temp_manager=manager,
             direct_storage=None,
         )
-    except Exception:
+    except BaseException:
         if direct is not None:
             direct.close()
         elif opened.owned:

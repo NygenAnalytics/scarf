@@ -1382,7 +1382,7 @@ def open_rds(
             temp_manager=prepared.temp_manager,
             direct_storage=prepared.direct_storage,
         )
-    except Exception:
+    except BaseException:
         if prepared.direct_storage is not None:
             prepared.direct_storage.close()
         prepared.temp_manager.close()

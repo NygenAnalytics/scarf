@@ -1,5 +1,6 @@
 import array
 import bz2
+import gc
 import gzip
 import hashlib
 import io
@@ -15,6 +16,7 @@ import numpy as np
 import pytest
 import zstandard
 
+import scarf._readers._rds._storage as _storage_module
 from scarf._readers._rds import (
     AltRepValue,
     BytecodeValue,
@@ -1389,6 +1391,59 @@ def test_temp_manager_close_is_idempotent(tmp_path: Path) -> None:
     assert list(tmp_path.iterdir()) == []
     with pytest.raises(RdsClosedError, match=r"^RDS document is closed at \$temp$"):
         manager.create("again")
+
+
+def test_files_of_a_temp_manager_that_is_never_closed_are_removed(
+    tmp_path: Path,
+) -> None:
+    manager = TempManager(RdsLimits(), temp_dir=tmp_path)
+    for label in ("payload", "string-index"):
+        manager.append(manager.create(label), b"abc", path="$")
+    assert sorted(path.name[:15] for path in tmp_path.iterdir()) == [
+        "scarf-rds-paylo",
+        "scarf-rds-strin",
+    ]
+    del manager
+    gc.collect()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_closing_a_temp_manager_leaves_no_removal_for_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    removals: list[int] = []
+    monkeypatch.setattr(
+        _storage_module,
+        "_remove_temp_files",
+        lambda storages, paths: removals.append(len(paths)),
+    )
+    manager = TempManager(RdsLimits(), temp_dir=tmp_path)
+    manager.create("payload")
+    manager.close()
+    del manager
+    gc.collect()
+    assert removals == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_files_that_cannot_be_removed_while_open_are_closed_and_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = TempManager(RdsLimits(), temp_dir=tmp_path)
+    storages = [manager.create("payload"), manager.create("string-index")]
+    unlink = Path.unlink
+
+    # Windows refuses to remove a file that is still open.
+    def unlink_closed(path: Path, missing_ok: bool = False) -> None:
+        if not all(storage.closed for storage in storages):
+            raise PermissionError(f"{path} is open")
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink_closed)
+    del manager
+    gc.collect()
+    assert all(storage.closed for storage in storages)
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize(

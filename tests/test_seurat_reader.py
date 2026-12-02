@@ -8,6 +8,7 @@ read is compared with the values that were written, and each malformed object
 with the error that names what is wrong and where.
 """
 
+import gc
 import gzip
 import hashlib
 import io
@@ -20,6 +21,8 @@ import numpy as np
 import pytest
 from scipy.sparse import csc_matrix
 
+import scarf._readers._rds._parser as parser_module
+import scarf._readers._rds._storage as storage_module
 import scarf._readers.seurat as seurat_module
 from scarf._readers._rds import (
     LazyAtomicVector,
@@ -6218,3 +6221,68 @@ def test_releasing_cached_rows_keeps_the_converted_cells_on_disk(
         with pytest.raises(SeuratImportError) as missing:
             reader._release_cached_rows("ADT")
         assert missing.value.code == "assay_not_selected"
+
+
+def _scratch_files(folder: Path) -> list[str]:
+    return sorted(path.name for path in folder.glob("scarf-rds-*"))
+
+
+def test_scratch_files_of_a_reader_that_is_never_closed_are_removed(
+    tmp_path: Path,
+) -> None:
+    reader = SeuratReader(_V5_FIXTURE, temp_dir=tmp_path)
+    assert reader.cell_ids()[:2].tolist() == ["Cell1", "Cell2"]
+    # The fixture is gzip-compressed, so its payload is spooled to a file.
+    assert any("payload" in name for name in _scratch_files(tmp_path))
+    del reader
+    gc.collect()
+    assert _scratch_files(tmp_path) == []
+
+
+def _interrupt_decompression(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The third read of the compressed file is interrupted, once the payload
+    # spool holds data.
+    read = storage_module._HashingReader.read
+    calls = {"count": 0}
+
+    def interrupted(self, size: int = -1) -> bytes:
+        calls["count"] += 1
+        if calls["count"] == 3:
+            raise KeyboardInterrupt
+        return read(self, size)
+
+    monkeypatch.setattr(storage_module._HashingReader, "read", interrupted)
+
+
+def _interrupt_parse(monkeypatch: pytest.MonkeyPatch) -> None:
+    def interrupted(self) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(parser_module._Parser, "parse", interrupted)
+
+
+def _interrupt_indexing(monkeypatch: pytest.MonkeyPatch) -> None:
+    def interrupted(self, **_: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(SeuratReader, "_initialize", interrupted)
+
+
+@pytest.mark.parametrize(
+    "interrupt",
+    [_interrupt_decompression, _interrupt_parse, _interrupt_indexing],
+    ids=["decompression", "parse", "indexing"],
+)
+def test_an_interrupted_reader_leaves_no_scratch_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt
+) -> None:
+    interrupt(monkeypatch)
+    # Garbage collection could remove the files too; it is held off so that
+    # only the cleanup of the interrupted step can.
+    gc.disable()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            SeuratReader(_V5_FIXTURE, temp_dir=tmp_path)
+        assert _scratch_files(tmp_path) == []
+    finally:
+        gc.enable()
