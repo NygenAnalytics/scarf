@@ -868,7 +868,7 @@ def test_directory_must_hold_one_matrix_with_its_tables(tmp_path) -> None:
 
 
 def test_matrix_whose_rows_are_the_barcodes_is_read_by_its_dimensions(
-    tmp_path,
+    tmp_path, scarf_warnings
 ) -> None:
     # Two cells by three features, written with the cells as rows.
     counts = np.array([[5, 0, 2], [0, 4, 1]])
@@ -889,10 +889,17 @@ def test_matrix_whose_rows_are_the_barcodes_is_read_by_its_dimensions(
         ({}, [0, 1]),
         ({"is_filtered": False, "filtering_cutoff": 5}, [0]),
     ):
+        scarf_warnings.clear()
         reader = scarf.CrDirReader(str(folder), **options)
         assert reader.read_header().iloc[0].tolist() == [3, 2, 4]
         assert read_dense(reader).tolist() == counts[kept].tolist()
         assert reader.cell_names() == [f"c{index}" for index in kept]
+        # 0.32 read the rows of every matrix as features.
+        (warning,) = scarf_warnings
+        assert "matrix.mtx declares 2 rows and 3 columns, which are the 2 " in warning
+        assert warning.endswith(
+            "The rows are read as barcodes and the columns as features."
+        )
 
 
 def test_named_files_are_read_wherever_they_are(tmp_path) -> None:
@@ -988,107 +995,420 @@ def entry_file(body: str, sizes: str = "3 3 5", banner: str = BANNER) -> str:
 BODY = "1 1 5\n3 1 2\n2 2 4\n1 3 1\n3 3 9\n"
 
 
+# Matrices that are not what they declare: the matrix, and what a reader of
+# named files says when it refuses it.
+NOT_AS_DECLARED = {
+    "fewer entries than declared": (
+        entry_file(BODY, sizes="3 3 7"),
+        "header declares 7 entries, but 5 were read from .*matrix.mtx",
+    ),
+    "more entries than declared": (
+        entry_file(BODY, sizes="3 3 3"),
+        "header declares 3 entries, but 5 were read from .*matrix.mtx",
+    ),
+    "feature outside": (
+        entry_file(BODY.replace("3 1 2", "4 1 2")),
+        "coordinate of .*matrix.mtx is outside the declared dimensions, 3 by 3",
+    ),
+    "barcode outside": (
+        entry_file(BODY.replace("3 3 9", "3 4 9")),
+        "coordinate of .*matrix.mtx is outside the declared dimensions, 3 by 3",
+    ),
+    "feature 0": (
+        entry_file(BODY.replace("1 1 5", "0 1 5")),
+        "coordinate of .*matrix.mtx is outside the declared dimensions, 3 by 3",
+    ),
+    "barcode 0": (
+        entry_file(BODY.replace("1 1 5", "1 0 5")),
+        "coordinate of .*matrix.mtx is outside the declared dimensions, 3 by 3",
+    ),
+    "four fields": (
+        entry_file(BODY.replace("2 2 4", "2 2 4 1")),
+        "holds 3 fields, its row, column and value, but (entry 3|line 6) of",
+    ),
+    "two fields": (
+        entry_file(BODY.replace("2 2 4", "2 2")),
+        "a row, a column and a number, but entry 3 of .*matrix.mtx holds no number",
+    ),
+    # The last line of a file that was cut within it.
+    "last line cut after its barcode": (
+        entry_file(BODY[: -len(" 9\n")]),
+        "a row, a column and a number, but entry 5 of .*matrix.mtx holds no number",
+    ),
+    "last line cut after its feature": (
+        entry_file(BODY[: -len(" 3 9\n")]),
+        "Could not parse Matrix Market coordinates of .*matrix.mtx",
+    ),
+    "not a number": (
+        entry_file(BODY.replace("1 3 1", "1 3 NaN")),
+        "a row, a column and a number, but entry 4 of .*matrix.mtx holds no number",
+    ),
+    "text for a coordinate": (
+        entry_file(BODY.replace("2 2 4", "two 2 4")),
+        "Could not parse Matrix Market coordinates of .*matrix.mtx",
+    ),
+    "pattern": (
+        entry_file(
+            "1 1\n3 1\n2 2\n1 3\n3 3\n", banner=BANNER.replace("integer", "pattern")
+        ),
+        "must use integer or real coordinate values, but .* holds 'pattern' values",
+    ),
+    "complex": (
+        entry_file(BODY, banner=BANNER.replace("integer", "complex")),
+        "coordinate values, but .* holds 'complex' values",
+    ),
+    "array": (
+        "%%MatrixMarket matrix array integer general\n3 3\n1\n2\n3\n",
+        "must use coordinate matrix format",
+    ),
+    "dimensions of text": (
+        entry_file(BODY, sizes="three 3 5"),
+        "dimensions line must contain three integers",
+    ),
+    "no dimensions": (
+        BANNER,
+        "dimensions line must contain three integers, but .* ends before",
+    ),
+    "negative dimensions": (
+        entry_file(BODY, sizes="3 -3 5"),
+        "dimensions cannot be negative",
+    ),
+    # A file without a banner, whose first entry is read as its dimensions.
+    "no dimensions and no banner": (
+        BODY,
+        "matrix.mtx declares 1 rows and 1 columns, but .* lists 3 features",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(NOT_AS_DECLARED))
+@pytest.mark.parametrize("is_filtered", [True, False], ids=["every barcode", "cutoff"])
+def test_named_matrix_that_is_not_what_it_declares_is_refused(
+    tmp_path, case, is_filtered
+) -> None:
+    matrix, message = NOT_AS_DECLARED[case]
+    folder = write_mex(
+        tmp_path, ENTRIES, matrix_name="counts.mtx", features_name="rows.tsv"
+    )
+    write_text(folder / "matrix.mtx", matrix)
+    with pytest.raises(ValueError, match=message):
+        scarf.MtxReader(
+            folder / "matrix.mtx",
+            folder / "rows.tsv",
+            folder / "barcodes.tsv",
+            is_filtered=is_filtered,
+            filtering_cutoff=0,
+        )
+
+
 @pytest.mark.parametrize(
-    ("matrix", "message"),
+    ("case", "message"),
     [
         (
-            entry_file(BODY, sizes="3 3 7"),
-            "header declares 7 entries, but 5 were read from .*matrix.mtx",
-        ),
-        (
-            entry_file(BODY, sizes="3 3 3"),
-            "header declares 3 entries, but 5 were read from .*matrix.mtx",
-        ),
-        (
-            entry_file(BODY.replace("3 1 2", "4 1 2")),
-            "coordinate of .*matrix.mtx is outside the declared dimensions, 3 by 3",
-        ),
-        (
-            entry_file(BODY.replace("3 3 9", "3 4 9")),
-            "coordinate of .*matrix.mtx is outside the declared dimensions, 3 by 3",
-        ),
-        (
-            entry_file(BODY.replace("1 1 5", "0 1 5")),
-            "coordinate of .*matrix.mtx is outside the declared dimensions, 3 by 3",
-        ),
-        (
-            entry_file(BODY.replace("2 2 4", "2 2 4 1")),
-            "holds 3 fields, its row, column and value, but (entry 3|line 6) of",
-        ),
-        (
-            entry_file(BODY.replace("2 2 4", "2 2")),
-            "a row, a column and a number, but entry 3 of .*matrix.mtx holds no number",
-        ),
-        (
-            # The last line of a file that was cut within it.
-            entry_file(BODY[: -len(" 9\n")]),
-            "a row, a column and a number, but entry 5 of .*matrix.mtx holds no number",
-        ),
-        (
-            entry_file(BODY.replace("1 3 1", "1 3 NaN")),
-            "a row, a column and a number, but entry 4 of .*matrix.mtx holds no number",
-        ),
-        (
-            entry_file(BODY.replace("2 2 4", "2 two 4")),
-            "Could not parse Matrix Market coordinates of .*matrix.mtx",
-        ),
-        (
-            entry_file(
-                "1 1\n3 1\n2 2\n1 3\n3 3\n", banner=BANNER.replace("integer", "pattern")
+            "feature outside",
+            (
+                r"An entry of .*matrix.mtx names feature 4 of barcode 1, but the table "
+                "of features lists 3 features"
             ),
-            "must use integer or real coordinate values, but .* holds 'pattern' values",
         ),
         (
-            entry_file(BODY, banner=BANNER.replace("integer", "complex")),
-            "must use integer or real coordinate values, but .* holds 'complex' values",
+            "feature 0",
+            (
+                r"An entry of .*matrix.mtx names feature 0 of barcode 1, but the table "
+                "of features lists 3 features"
+            ),
         ),
-        (
-            "%%MatrixMarket matrix array integer general\n3 3\n1\n2\n3\n",
-            "must use coordinate matrix format",
-        ),
-        (
-            entry_file(BODY, sizes="three 3 5"),
-            "dimensions line must contain three integers",
-        ),
-        (BANNER, "dimensions line must contain three integers, but .* ends before"),
-        (entry_file(BODY, sizes="3 -3 5"), "dimensions cannot be negative"),
-        (
-            # A file without a banner, whose first entry is read as its dimensions.
-            BODY,
-            "outside the declared dimensions, 1 by 1",
-        ),
-    ],
-    ids=[
-        "fewer entries than declared",
-        "more entries than declared",
-        "feature outside",
-        "barcode outside",
-        "coordinate of 0",
-        "four fields",
-        "two fields",
-        "last line cut short",
-        "not a number",
-        "text for a coordinate",
-        "pattern",
-        "complex",
-        "array",
-        "dimensions of text",
-        "no dimensions",
-        "negative dimensions",
-        "no dimensions and no banner",
+        ("four fields", None),
+        ("text for a coordinate", None),
+        ("complex", None),
+        ("array", None),
+        ("dimensions of text", None),
+        ("no dimensions", None),
+        ("negative dimensions", None),
     ],
 )
 @pytest.mark.parametrize("is_filtered", [True, False], ids=["every barcode", "cutoff"])
-def test_matrix_that_is_not_what_it_declares_is_refused(
-    tmp_path, matrix, message, is_filtered
+def test_cell_ranger_matrix_that_0_32_could_not_read_is_refused(
+    tmp_path, case, message, is_filtered
 ) -> None:
+    matrix, named = NOT_AS_DECLARED[case]
     folder = write_mex(tmp_path, ENTRIES)
     write_text(folder / "matrix.mtx", matrix)
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match=message or named):
         scarf.CrDirReader(str(folder), is_filtered=is_filtered, filtering_cutoff=0)
 
 
-def test_matrix_cut_short_is_refused(tmp_path) -> None:
+def test_feature_outside_the_table_is_refused_in_a_barcode_that_is_read(
+    tmp_path, scarf_warnings, monkeypatch
+) -> None:
+    # Feature 9 is in an entry of barcode 2, whose total is 4.
+    folder = write_mex(tmp_path, ENTRIES)
+    write_text(folder / "matrix.mtx", entry_file(BODY.replace("2 2 4", "9 2 4")))
+    for options in ({}, {"is_filtered": False, "filtering_cutoff": 3}):
+        with pytest.raises(
+            ValueError,
+            match="names feature 9 of barcode 2, but the table of features lists 3",
+        ):
+            scarf.CrDirReader(str(folder), **options)
+    # Above a cutoff of 4 the barcode is not read, and neither is its entry.
+    reader = scarf.CrDirReader(str(folder), is_filtered=False, filtering_cutoff=4)
+    assert reader.cell_names() == ["c0", "c2"]
+    assert read_dense(reader).tolist() == [COUNTS[0], COUNTS[2]]
+    assert scarf_warnings == []
+
+    # Two such entries of the barcode, which the scan reads in two chunks.
+    monkeypatch.setattr(mtx_module, "_SCAN_LINES", 2)
+    write_text(
+        folder / "matrix.mtx",
+        entry_file("1 1 5\n3 1 2\n9 2 3\n1 3 1\n3 3 9\n8 2 1\n", sizes="3 3 6"),
+    )
+    reader = scarf.CrDirReader(str(folder), is_filtered=False, filtering_cutoff=4)
+    assert read_dense(reader).tolist() == [COUNTS[0], COUNTS[2]]
+    with pytest.raises(ValueError, match="names feature 8 of barcode 2, but"):
+        scarf.CrDirReader(str(folder), is_filtered=False, filtering_cutoff=3)
+
+    # A table that lists fewer features than the matrix declares.
+    write_text(folder / "matrix.mtx", entry_file(BODY))
+    write_text(folder / "genes.tsv", "f0\tg0\tx\nf1\tg1\tx\n")
+    with pytest.raises(
+        ValueError,
+        match="names feature 3 of barcode 1, but the table of features lists 2",
+    ):
+        scarf.CrDirReader(str(folder))
+
+
+# What a matrix under the names of Cell Ranger stores when it is not what it
+# declares, and what the reader says. Each case holds the matrix, the counts
+# of every barcode, the barcodes above a total of 0 and the warning.
+ONE_UNLISTED = (
+    r"matrix.mtx holds 1 entry of barcodes outside the 3 barcodes that the table "
+    r"lists, up to barcode {}\. No such entry is read\.$"
+)
+ONE_WITHOUT_NUMBER = (
+    r"matrix.mtx holds 1 entry without a number for a value\. No count is stored "
+    r"for such an entry\.$"
+)
+READ_ON = {
+    "fewer entries than declared": (
+        entry_file(BODY, sizes="3 3 7"),
+        COUNTS,
+        [0, 1, 2],
+        (
+            r"matrix.mtx declares 7 entries, but holds 5\. The entries that it holds "
+            r"are read\.$"
+        ),
+    ),
+    "more entries than declared": (
+        entry_file(BODY, sizes="3 3 3"),
+        COUNTS,
+        [0, 1, 2],
+        (
+            r"matrix.mtx declares 3 entries, but holds 5\. The entries that it holds "
+            r"are read\.$"
+        ),
+    ),
+    # A file that was cut after its third entry.
+    "cut after a line": (
+        entry_file("1 1 5\n3 1 2\n2 2 4\n"),
+        [[5, 0, 2], [0, 4, 0], [0, 0, 0]],
+        [0, 1],
+        r"matrix.mtx declares 5 entries, but holds 3\.",
+    ),
+    "barcode beyond the matrix": (
+        entry_file(BODY.replace("3 3 9", "3 4 9")),
+        [[5, 0, 2], [0, 4, 0], [1, 0, 0]],
+        [0, 1, 2],
+        ONE_UNLISTED.format(4),
+    ),
+    "barcode 0": (
+        entry_file(BODY.replace("1 1 5", "1 0 5")),
+        [[0, 0, 2], [0, 4, 0], [1, 0, 9]],
+        [0, 1, 2],
+        ONE_UNLISTED.format(0),
+    ),
+    "barcodes beyond the matrix": (
+        entry_file(BODY.replace("3 1 2", "3 7 2").replace("3 3 9", "8 12 9")),
+        [[5, 0, 0], [0, 4, 0], [1, 0, 0]],
+        [0, 1, 2],
+        (
+            r"matrix.mtx holds 2 entries of barcodes outside the 3 barcodes that the "
+            r"table lists, up to barcode 12\. No such entry is read\.$"
+        ),
+    ),
+    "entry without a value": (
+        entry_file(BODY.replace("2 2 4", "2 2")),
+        [[5, 0, 2], [0, 0, 0], [1, 0, 9]],
+        [0, 2],
+        ONE_WITHOUT_NUMBER,
+    ),
+    "value that is not a number": (
+        entry_file(BODY.replace("3 1 2", "3 1 nan")),
+        [[5, 0, 0], [0, 4, 0], [1, 0, 9]],
+        [0, 1, 2],
+        ONE_WITHOUT_NUMBER,
+    ),
+    "entries without a value": (
+        entry_file(BODY.replace("3 1 2", "3 1").replace("1 3 1", "1 3 NaN")),
+        [[5, 0, 0], [0, 4, 0], [0, 0, 9]],
+        [0, 1, 2],
+        r"matrix.mtx holds 2 entries without a number for a value\.",
+    ),
+    # The last line of a file that was cut within it.
+    "last line cut after its barcode": (
+        entry_file(BODY[: -len(" 9\n")]),
+        [[5, 0, 2], [0, 4, 0], [1, 0, 0]],
+        [0, 1, 2],
+        ONE_WITHOUT_NUMBER,
+    ),
+    "last line cut after its feature": (
+        entry_file(BODY[: -len(" 3 9\n")]),
+        [[5, 0, 2], [0, 4, 0], [1, 0, 0]],
+        [0, 1, 2],
+        ONE_WITHOUT_NUMBER,
+    ),
+    "pattern": (
+        entry_file(
+            "1 1\n3 1\n2 2\n1 3\n3 3\n", banner=BANNER.replace("integer", "pattern")
+        ),
+        [[1, 0, 1], [0, 1, 0], [1, 0, 1]],
+        [0, 1, 2],
+        (
+            r"matrix.mtx declares a pattern matrix, whose entries hold no value\. "
+            r"Each entry without a value is read as a count of 1\.$"
+        ),
+    ),
+    "pattern sorted by feature": (
+        entry_file(
+            "1 1\n1 3\n2 2\n3 1\n3 3\n", banner=BANNER.replace("integer", "pattern")
+        ),
+        [[1, 0, 1], [0, 1, 0], [1, 0, 1]],
+        [0, 1, 2],
+        r"matrix.mtx declares a pattern matrix",
+    ),
+    "pattern with a value in one entry": (
+        entry_file(
+            "1 1\n3 1 6\n2 2\n1 3\n3 3\n", banner=BANNER.replace("integer", "pattern")
+        ),
+        [[1, 0, 6], [0, 1, 0], [1, 0, 1]],
+        [0, 1, 2],
+        r"matrix.mtx declares a pattern matrix",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(READ_ON))
+def test_cell_ranger_matrix_that_is_not_what_it_declares_is_read_with_a_warning(
+    tmp_path, scarf_warnings, case
+) -> None:
+    import re
+
+    matrix, counts, above_zero, said = READ_ON[case]
+    folder = write_mex(tmp_path, ENTRIES)
+    write_text(folder / "matrix.mtx", matrix)
+    for options, kept in (
+        ({}, [0, 1, 2]),
+        ({"is_filtered": False, "filtering_cutoff": 0}, above_zero),
+    ):
+        scarf_warnings.clear()
+        reader = scarf.CrDirReader(str(folder), **options)
+        (warning,) = scarf_warnings
+        assert re.search(said, warning)
+        assert reader.cell_names() == [f"c{index}" for index in kept]
+        expected = [counts[index] for index in kept]
+        for lines_in_mem in (2, 100):
+            assert read_dense(reader, lines_in_mem=lines_in_mem).tolist() == expected
+        content = store_content(import_store(reader, tmp_path / f"{len(kept)}.zarr"))
+        assert content["cells"] == [f"c{index}" for index in kept]
+        assert content["assays"]["RNA"]["counts"] == expected
+        # Reading the matrix again says nothing more.
+        assert len(scarf_warnings) == 1
+
+
+def test_everything_that_a_matrix_is_read_on_from_is_named_once(
+    tmp_path, scarf_warnings, monkeypatch
+) -> None:
+    # Two lines at a time, so that each finding spans chunks of the scan.
+    monkeypatch.setattr(mtx_module, "_SCAN_LINES", 2)
+    body = "1 1 5\n3 1\n2 9 4\n2 2 4\n3 2 nan\n2 6 1\n1 3 1\n3 3 9\n1 0 2\n3 3\n2 7 7\n"
+    folder = write_mex(tmp_path, ENTRIES)
+    write_text(folder / "matrix.mtx", entry_file(body, sizes="3 3 20"))
+    write_text(folder / "barcodes.tsv", "c0\nc1\nc2\nc3\n")
+    reader = scarf.CrDirReader(str(folder))
+    assert [warning.split("matrix.mtx", 1)[1] for warning in scarf_warnings[1:]] == [
+        " declares 20 entries, but holds 11. The entries that it holds are read.",
+        (
+            " holds 3 entries without a number for a value. No count is stored for "
+            "such an entry."
+        ),
+        (
+            " holds 4 entries of barcodes outside the 4 barcodes that the table lists, "
+            "up to barcode 9. No such entry is read."
+        ),
+    ]
+    assert "lists 3 features and" in scarf_warnings[0]
+    assert "lists 4 barcodes" in scarf_warnings[0]
+    assert read_dense(reader).tolist() == [
+        [5, 0, 0],
+        [0, 4, 0],
+        [1, 0, 9],
+        [0, 0, 0],
+    ]
+
+
+def test_matrix_read_by_its_dimensions_leaves_out_what_the_tables_do_not_list(
+    tmp_path, scarf_warnings
+) -> None:
+    # Two barcodes by three features, written with the barcodes as rows. One
+    # entry names a third barcode and one line holds a barcode alone.
+    folder = write_mex(tmp_path, [], n_features=3, n_cells=2)
+    write_text(
+        folder / "matrix.mtx",
+        entry_file("1 1 5\n1 3 2\n2 2 4\n3 1 8\n2", sizes="2 3 5"),
+    )
+    reader = scarf.CrDirReader(str(folder))
+    assert read_dense(reader).tolist() == [[5, 0, 2], [0, 4, 0]]
+    assert len(scarf_warnings) == 3
+    assert (
+        "The rows are read as barcodes and the columns as features."
+        in (scarf_warnings[0])
+    )
+    assert "holds 1 entry without a number for a value" in scarf_warnings[1]
+    assert (
+        "outside the 2 barcodes that the table lists, up to barcode 3"
+        in (scarf_warnings[2])
+    )
+
+
+def test_matrix_under_other_names_that_is_not_what_it_declares_is_refused(
+    tmp_path,
+) -> None:
+    # The same matrices are read with a warning under the names of Cell Ranger.
+    for case in ("fewer entries than declared", "barcode outside", "two fields"):
+        matrix, message = NOT_AS_DECLARED[case]
+        folder = write_mex(
+            tmp_path / case.replace(" ", "_"),
+            ENTRIES,
+            matrix_name="GSM1_matrix.mtx",
+            features_name="GSM1_features.tsv",
+            barcodes_name="GSM1_barcodes.tsv",
+        )
+        write_text(folder / "GSM1_matrix.mtx", matrix)
+        with pytest.raises(ValueError, match=message):
+            scarf.CrDirReader(str(folder))
+
+    folder = write_parse(tmp_path / "parse", matrix_name="DGE.mtx")
+    text = (folder / "DGE.mtx").read_text(encoding="utf-8")
+    write_text(folder / "DGE.mtx", text.replace("integer", "pattern"))
+    with pytest.raises(ValueError, match="holds 'pattern' values"):
+        scarf.CrDirReader(str(folder))
+    write_text(folder / "DGE.mtx", text.replace("2 1 3\n", "2 1\n"))
+    with pytest.raises(ValueError, match="entry 3 of .*DGE.mtx holds no number"):
+        scarf.CrDirReader(str(folder))
+
+
+def test_compressed_matrix_or_table_cut_short_is_refused(
+    tmp_path, scarf_warnings
+) -> None:
     entries = [(feature, cell, 1) for cell in range(1, 201) for feature in range(1, 51)]
     folder = write_mex(
         tmp_path, entries, n_features=50, n_cells=200, matrix_name="matrix.mtx.gz"
@@ -1100,33 +1420,25 @@ def test_matrix_cut_short_is_refused(tmp_path) -> None:
     (folder / "matrix.mtx.gz").write_bytes(data[:10])
     with pytest.raises(ValueError, match="matrix.mtx.gz is cut short or corrupt"):
         scarf.CrDirReader(str(folder))
-    # Cut at the end of a line, the plain file holds fewer entries than it declares.
+    assert scarf_warnings == []
+
+    # The text of the matrix, cut at the end of a line and compressed whole,
+    # holds fewer entries than it declares: 100 full barcodes of 200.
     text = gzip.decompress(data).decode()
-    write_text(folder / "matrix.mtx.gz", text[: text.index("\n", len(text) // 2) + 1])
-    with pytest.raises(ValueError, match="header declares 10000 entries, but"):
-        scarf.CrDirReader(str(folder))
+    write_text(folder / "matrix.mtx.gz", text[: text.index("50 100 1\n") + 9])
+    reader = scarf.CrDirReader(str(folder))
+    assert read_dense(reader, batch_size=64, lines_in_mem=999).tolist() == (
+        [[1] * 50] * 100 + [[0] * 50] * 100
+    )
+    (warning,) = scarf_warnings
+    assert warning.endswith(
+        "matrix.mtx.gz declares 10,000 entries, but holds 5,000. The entries that "
+        "it holds are read."
+    )
+
     (folder / "barcodes.tsv").write_bytes(gzip.compress(b"c0\n" * 200)[:20])
     with pytest.raises(ValueError, match="barcodes.tsv' is cut short or corrupt"):
         scarf.CrDirReader(str(folder))
-
-
-def test_entry_of_a_barcode_that_the_table_does_not_list_is_refused(
-    tmp_path, scarf_warnings
-) -> None:
-    folder = write_mex(tmp_path, ENTRIES)
-    write_text(folder / "barcodes.tsv", "c0\nc1\n")
-    with pytest.raises(
-        ValueError,
-        match=r"An entry of .*matrix.mtx names feature 1 of barcode 3, but the "
-        "tables list 3 features and 2 barcodes",
-    ):
-        scarf.CrDirReader(str(folder))
-    write_text(folder / "barcodes.tsv", "c0\nc1\nc2\n")
-    write_text(folder / "genes.tsv", "f0\tg0\nf1\tg1\n")
-    with pytest.raises(
-        ValueError, match="names feature 3 of barcode 1, but the tables list 2 features"
-    ):
-        scarf.CrDirReader(str(folder), is_filtered=False)
 
 
 @pytest.mark.parametrize(
@@ -1229,7 +1541,10 @@ def test_values_that_are_not_counts_are_read_with_one_warning(
         ),
         (
             BANNER.replace("integer", "double"),
-            "must use integer or real coordinate values, but .* holds 'double' values",
+            (
+                "must use integer, real or pattern coordinate values, but .* holds "
+                "'double' values"
+            ),
         ),
     ],
     ids=["no banner", "comment", "symmetric", "double"],

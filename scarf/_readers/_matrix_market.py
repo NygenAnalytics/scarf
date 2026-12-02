@@ -218,6 +218,7 @@ def matrix_market_entries(
     counts: bool = False,
     remedy: str | None = None,
     value_dtype: Any | None = None,
+    checks: bool = True,
 ) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray | None]]:
     """Yield the entries of a Matrix Market coordinate matrix in chunks.
 
@@ -244,6 +245,13 @@ def matrix_market_entries(
         value_dtype: The dtype that the values are parsed as, whatever the
             matrix's field: float64 also reads the ``5.0`` of a matrix that
             declares integers. By default the field decides.
+        checks: Whether an entry outside the matrix and a number of entries
+            other than the declared one are refused. A reader that reports
+            both itself passes False. A line that is cut short is then an
+            entry too: one that holds its row alone has the column -1,
+            whatever ``index_offset`` is, as has a column that is no whole
+            number, and a float ``value_dtype`` gives a value that an entry
+            lacks as NaN.
 
     Yields:
         Each entry's row and column, ``index_offset`` added, as int64, and its
@@ -251,16 +259,17 @@ def matrix_market_entries(
 
     Raises:
         ValueError: If an entry holds more fields than its matrix's field
-            gives it, cannot be parsed or lies outside the matrix, a count is
-            not a finite whole number of at least 0, the file holds another
-            number of entries than it declares, or a gzip file is cut short or
-            corrupt.
+            gives it or cannot be parsed, a count is not a finite whole number
+            of at least 0, or a gzip file is cut short or corrupt. With
+            ``checks``, also if an entry lies outside the matrix or the file
+            holds another number of entries than it declares.
     """
     path = header.path
     file = path if source is None else os.fspath(source)
     pattern = header.field == "pattern"
     width = _entry_width(header.field)
-    dtype: dict[int, Any] = {0: np.int64, 1: np.int64}
+    # Without the checks a column may be absent, which no integer holds.
+    dtype: dict[int, Any] = {0: np.int64, 1: np.int64 if checks else np.float64}
     if not pattern:
         if value_dtype is not None:
             dtype[2] = value_dtype
@@ -312,17 +321,23 @@ def matrix_market_entries(
                 )
             seen += len(frame)
             rows = frame[0].to_numpy(dtype=np.int64, copy=False) + index_offset
-            columns = frame[1].to_numpy(dtype=np.int64, copy=False) + index_offset
-            if (
-                np.any(rows < 0)
-                or np.any(rows >= header.n_rows)
-                or np.any(columns < 0)
-                or np.any(columns >= header.n_columns)
-            ):
-                raise ValueError(
-                    f"A Matrix Market coordinate of {path} is outside the declared "
-                    f"dimensions, {header.n_rows} by {header.n_columns}"
-                )
+            if checks:
+                columns = frame[1].to_numpy(dtype=np.int64, copy=False) + index_offset
+                if (
+                    np.any(rows < 0)
+                    or np.any(rows >= header.n_rows)
+                    or np.any(columns < 0)
+                    or np.any(columns >= header.n_columns)
+                ):
+                    raise ValueError(
+                        f"A Matrix Market coordinate of {path} is outside the "
+                        f"declared dimensions, {header.n_rows} by {header.n_columns}"
+                    )
+            else:
+                held = frame[1].to_numpy(copy=False)
+                # A whole number that int64 holds; NaN compares as False.
+                whole = (np.abs(held) < 2.0**62) & (held == np.floor(held))
+                columns = np.where(whole, held + index_offset, -1).astype(np.int64)
             values = None if pattern else frame[2].to_numpy(copy=False)
             if counts and values is not None:
                 whole = (
@@ -335,7 +350,7 @@ def matrix_market_entries(
                         + ("" if remedy is None else f". {remedy}")
                     )
             yield rows, columns, values
-    if seen != header.n_entries:
+    if checks and seen != header.n_entries:
         raise ValueError(
             f"The Matrix Market header declares {header.n_entries} entries, but "
             f"{seen} were read from {path}"

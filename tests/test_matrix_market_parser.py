@@ -179,6 +179,60 @@ def test_a_coordinate_outside_the_dimensions_is_refused(tmp_path, entry) -> None
         _entries(path)
 
 
+def test_without_checks_entries_outside_the_matrix_and_another_count_are_yielded(
+    tmp_path,
+) -> None:
+    # Two rows by two columns that declare five entries and hold three, of
+    # which one names row 3, one column 7 and one row and column 0.
+    path = _write(
+        tmp_path, _BANNER.format(field="integer") + "2 2 5\n3 1 4\n1 7 2\n0 0 1\n"
+    )
+    header = matrix_market_header(path)
+    with pytest.raises(ValueError, match="outside the declared dimensions, 2 by 2"):
+        list(matrix_market_entries(header, 10))
+    ((rows, columns, values),) = matrix_market_entries(header, 10, checks=False)
+    assert rows.dtype == columns.dtype == values.dtype == np.int64
+    assert (rows.tolist(), columns.tolist(), values.tolist()) == (
+        [2, 0, -1],
+        [0, 6, -1],
+        [4, 2, 1],
+    )
+    found = list(matrix_market_entries(header, 2, checks=False, index_offset=0))
+    assert [chunk[1].tolist() for chunk in found] == [[1, 7], [0]]
+
+
+def test_without_checks_a_line_cut_short_is_an_entry_without_column_or_value(
+    tmp_path,
+) -> None:
+    # The second entry holds no value and the third its row alone. The column
+    # of the fourth is no whole number, and the one of the fifth is larger
+    # than any integer of 64 bits.
+    path = _write(
+        tmp_path,
+        _BANNER.format(field="integer") + "3 3 5\n1 2 5\n2 3\n3\n2 1.5 4\n1 1e300 6\n",
+    )
+    header = matrix_market_header(path)
+    for offset, columns in ((-1, [1, 2, -1, -1, -1]), (0, [2, 3, -1, -1, -1])):
+        ((rows, found, values),) = matrix_market_entries(
+            header, 10, checks=False, value_dtype=np.float64, index_offset=offset
+        )
+        assert rows.tolist() == [row + offset for row in (1, 2, 3, 2, 1)]
+        assert found.dtype == np.int64
+        assert found.tolist() == columns
+        assert np.isnan(values).tolist() == [False, True, True, False, False]
+        assert values[[0, 3, 4]].tolist() == [5.0, 4.0, 6.0]
+    # Integers hold no value that an entry lacks.
+    short = _write(
+        tmp_path, _BANNER.format(field="integer") + "3 3 3\n1 2 5\n2 3\n3\n", "s.mtx"
+    )
+    header = matrix_market_header(short)
+    with pytest.raises(ValueError, match="Could not parse Matrix Market coordinates"):
+        list(matrix_market_entries(header, 10, checks=False))
+    # With the checks, a line without its column is no entry.
+    with pytest.raises(ValueError, match="Could not parse Matrix Market coordinates"):
+        list(matrix_market_entries(header, 10, value_dtype=np.float64))
+
+
 def test_files_that_are_no_text_or_cut_short_are_refused_by_name(tmp_path) -> None:
     binary = tmp_path / "binary.mtx"
     binary.write_bytes(b"\xff\xfe\x00 binary")

@@ -90,7 +90,7 @@ The names without a prefix are looked for first, and other files in the director
 
 The entries of the matrix may come in any order, such as the order by feature that `scipy.io.mmwrite` writes. A barcode without entries is a cell without counts, and entries that repeat a feature and a barcode are summed. A matrix whose entries are not grouped by barcode is first sorted into temporary files in the temporary directory of the system, which take 6 to 8 bytes for each entry and are removed when the import ends.
 
-The reader raises a `ValueError` that names the file when the matrix holds another number of entries than it declares, when an entry lies outside the matrix, and when a table is not UTF-8 text.
+A matrix that is not what it declares raises a `ValueError` that names the file: one that holds another number of entries than it declares, an entry outside the tables, an entry without a value, or a pattern matrix. Under the names of Cell Ranger, where earlier releases read such a matrix, the reader logs a warning for each of them and reads on: entries without a value and entries of barcodes that the table does not list are left out, and the entries of a pattern matrix are read as counts of 1. A table that is not UTF-8 text, a compressed file that is cut short, and an entry that names a feature outside the table in a barcode that is read always raise a `ValueError`.
 
 ```{eval-rst}
 .. autoclass:: scarf.readers.CrDirReader

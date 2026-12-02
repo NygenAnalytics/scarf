@@ -513,6 +513,102 @@ UNCHANGED = {
         {},
         rna([[5, 0, 0], [0, 1, 4]], cells=["c0", "c2"]),
     ),
+    # The cases below are matrices that are not what they declare. 0.32.5
+    # read what it could of them without a word.
+    "fewer entries than the matrix declares": (
+        matrix(sizes="3 3 7"),
+        FEATURES,
+        BARCODES,
+        {},
+        {},
+        rna(COUNTS),
+    ),
+    "more entries than the matrix declares": (
+        matrix(sizes="3 3 3"),
+        FEATURES,
+        BARCODES,
+        {},
+        {},
+        rna(COUNTS),
+    ),
+    # Without a banner and without dimensions, the first entry is read as
+    # the dimensions.
+    "no banner and no dimensions": (
+        BODY,
+        FEATURES,
+        BARCODES,
+        {},
+        {},
+        rna([[0, 0, 2], [0, 4, 0], [1, 0, 9]]),
+    ),
+    # An entry of a barcode that the table does not list is left out.
+    "an entry of a barcode beyond the matrix": (
+        matrix(BODY.replace("3 3 9", "3 4 9")),
+        FEATURES,
+        BARCODES,
+        {},
+        {},
+        rna([[5, 0, 2], [0, 4, 0], [1, 0, 0]]),
+    ),
+    "entries of a barcode beyond the table": (
+        matrix(),
+        FEATURES,
+        "c0\nc1\n",
+        {},
+        {},
+        rna(COUNTS[:2], cells=["c0", "c1"]),
+    ),
+    "an entry of barcode 0": (
+        matrix(BODY.replace("1 1 5", "1 0 5")),
+        FEATURES,
+        BARCODES,
+        {},
+        {},
+        rna([[0, 0, 2], [0, 4, 0], [1, 0, 9]]),
+    ),
+    "an entry of a feature and a barcode beyond the tables": (
+        matrix(BODY.replace("3 3 9", "7 4 9")),
+        FEATURES,
+        BARCODES,
+        {},
+        {},
+        rna([[5, 0, 2], [0, 4, 0], [1, 0, 0]]),
+    ),
+    # Feature 9 is in no table, and its barcode, with a total of 4, is not
+    # read above a cutoff of 4.
+    "an entry of a feature beyond the table in a barcode that is not read": (
+        matrix(BODY.replace("2 2 4", "9 2 4")),
+        FEATURES,
+        BARCODES,
+        {"is_filtered": False, "filtering_cutoff": 4},
+        {},
+        rna([COUNTS[0], COUNTS[2]], cells=["c0", "c2"]),
+    ),
+    # A file that was cut within the feature of its last line, or after it.
+    "a last line that holds a feature alone": (
+        matrix(BODY[: -len(" 3 9\n")]),
+        FEATURES,
+        BARCODES,
+        {},
+        {},
+        rna([[5, 0, 2], [0, 4, 0], [1, 0, 0]]),
+    ),
+    "a last line that ends after its feature": (
+        matrix(BODY[: -len("3 9\n")]),
+        FEATURES,
+        BARCODES,
+        {},
+        {},
+        rna([[5, 0, 2], [0, 4, 0], [1, 0, 0]]),
+    ),
+    "a banner that declares a pattern over entries with values": (
+        matrix(banner=BANNER.replace("integer", "pattern")),
+        FEATURES,
+        BARCODES,
+        {},
+        {},
+        rna(COUNTS),
+    ),
     # A feature type that autoNames does not know keeps the name ASSAY<n>.
     "a feature type without an assay name": (
         matrix(),

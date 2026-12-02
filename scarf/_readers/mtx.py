@@ -20,7 +20,7 @@ import shutil
 import tempfile
 import weakref
 from collections.abc import Generator, Hashable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import Any, Literal, TypeAlias
 
@@ -70,6 +70,8 @@ _PARSE_FEATURE_SUBJECTS: dict[Hashable, str] = {
 _SCAN_LINES = 1_000_000
 # Whether a file that is still memory-mapped cannot be removed, as on Windows.
 _MAPPED_FILES_STAY = os.name == "nt"
+# What stands for no feature where a cell holds the position of a feature.
+_NO_FEATURE = np.iinfo(np.int64).min
 
 _CHANGED_MESSAGE = (
     "The entries of {path} differ from the ones that the reader scanned; the "
@@ -623,7 +625,7 @@ def read_tables(
 
 
 def _numbers_header(
-    path: str, separator: str
+    path: str, separator: str, pattern: bool
 ) -> tuple[MatrixMarketHeader, bool] | None:
     """Read the dimensions of a matrix as Scarf 0.32 read them.
 
@@ -631,16 +633,20 @@ def _numbers_header(
     first line after the comments as the dimensions, in which ``separator``
     may stand between the numbers. A file is read that way when its entries
     can hold a row, a column and a number: not when its banner declares an
-    array, a pattern or complex values.
+    array or complex values, nor when it declares a pattern unless
+    ``pattern`` reads one.
 
     Returns:
-        The header and whether the banner is the one of a count matrix, or
-        None when the entries of the file cannot be read that way. Without
-        such a banner the header declares real values.
+        The header and whether the banner is the one of a matrix that is
+        read, or None when the entries of the file cannot be read that way.
+        The header declares a pattern when the banner does, and real values
+        when the banner is not the one of a matrix that is read.
     """
+    fields = ("integer", "real", "pattern") if pattern else ("integer", "real")
     dimensions = None
     header_lines = 0
     field = None
+    whole_banner = False
     try:
         with open_text(path) as handle:
             for line in handle:
@@ -650,14 +656,17 @@ def _numbers_header(
                 if header_lines == 1 and banner[:1] == ["%%matrixmarket"]:
                     if banner[2:3] not in ([], ["coordinate"]):
                         return None
-                    if banner[3:4] in (["pattern"], ["complex"]):
+                    if banner[3:4] == ["complex"]:
                         return None
-                    if (
+                    if banner[3:4] == ["pattern"] and not pattern:
+                        return None
+                    whole_banner = (
                         len(banner) == 5
                         and banner[1] == "matrix"
-                        and banner[3] in ("integer", "real")
+                        and banner[3] in fields
                         and banner[4] == "general"
-                    ):
+                    )
+                    if whole_banner or banner[3:4] == ["pattern"]:
                         field = banner[3]
                 if stripped and not stripped.startswith("%"):
                     dimensions = stripped
@@ -684,10 +693,12 @@ def _numbers_header(
         n_entries=sizes[2],
         header_lines=header_lines,
     )
-    return header, field is not None
+    return header, whole_banner
 
 
-def count_matrix_header(path: str, separator: str = " ") -> MatrixMarketHeader:
+def count_matrix_header(
+    path: str, separator: str = " ", *, pattern: bool = False
+) -> MatrixMarketHeader:
     """Read the banner and the dimensions of a Matrix Market count matrix.
 
     A count matrix is a general coordinate matrix of integer or real values.
@@ -699,19 +710,22 @@ def count_matrix_header(path: str, separator: str = " ") -> MatrixMarketHeader:
     Args:
         path: The file, plain or gzip-compressed.
         separator: The delimiter of an entry's fields.
+        pattern: Whether a pattern matrix, whose entries hold a row and a
+            column without a value, is read too.
 
     Raises:
         ValueError: If the file is no Matrix Market coordinate matrix of
             numbers, as :func:`matrix_market_header` refuses it.
     """
+    fields = ("integer", "real", "pattern") if pattern else ("integer", "real")
     try:
-        return matrix_market_header(path)
+        return matrix_market_header(path, fields=fields)
     except ValueError as refusal:
-        found = _numbers_header(path, separator)
+        found = _numbers_header(path, separator, pattern)
         if found is None:
             raise
-        header, count_banner = found
-        if not count_banner:
+        header, whole_banner = found
+        if not whole_banner:
             logger.warning(
                 f"{refusal}. Each entry of the file is read as a row, a column "
                 "and a value, and no entry is added for symmetry."
@@ -728,12 +742,14 @@ def matrix_orientation(
     feature_path: str,
     cell_path: str,
     as_listed: bool,
-) -> tuple[MatrixOrientation, bool]:
+) -> MatrixOrientation:
     """Decide whether the rows of a matrix are its features or its cells.
 
     The rows of a 10x Genomics matrix are features, and the rows of a Parse
     Biosciences matrix are cells. The other orientation is chosen when only
-    that one fits the number of features and barcodes that the tables list.
+    that one fits the number of features and barcodes that the tables list,
+    with a warning when the files are not those of Parse Biosciences, since
+    Scarf 0.32 read the rows of every matrix as features.
 
     Args:
         header: The matrix's header.
@@ -746,10 +762,6 @@ def matrix_orientation(
             True reads the rows as features with a warning, as Scarf 0.32
             read every matrix, and False refuses the matrix.
 
-    Returns:
-        The orientation, and whether the tables list other numbers of
-        features and barcodes than the matrix declares.
-
     Raises:
         ValueError: If the dimensions fit neither orientation and
             ``as_listed`` is False.
@@ -757,9 +769,17 @@ def matrix_orientation(
     features_by_cells = n_features == header.n_rows and n_cells == header.n_columns
     cells_by_features = n_cells == header.n_rows and n_features == header.n_columns
     if features_by_cells and not (parse_layout and cells_by_features):
-        return "featuresByCells", False
+        return "featuresByCells"
     if cells_by_features:
-        return "cellsByFeatures", False
+        if not parse_layout:
+            logger.warning(
+                f"{header.path} declares {header.n_rows} rows and "
+                f"{header.n_columns} columns, which are the {n_cells} barcodes "
+                f"of {quoted_value(cell_path)} and the {n_features} features of "
+                f"{quoted_value(feature_path)}. The rows are read as barcodes "
+                "and the columns as features."
+            )
+        return "cellsByFeatures"
     message = (
         f"{header.path} declares {header.n_rows} rows and {header.n_columns} "
         f"columns, but {quoted_value(feature_path)} lists {n_features} features "
@@ -771,7 +791,7 @@ def matrix_orientation(
         f"{message}. The rows are read as the listed features and the columns "
         "as the listed barcodes, in the order of the tables."
     )
-    return "featuresByCells", True
+    return "featuresByCells"
 
 
 def _summed_duplicates(
@@ -838,6 +858,34 @@ def _remove_prepared_rows(
         shutil.rmtree(directory, ignore_errors=True)
 
 
+def _counted(count: int) -> str:
+    """Return a number of entries as messages name it, such as ``1 entry``."""
+    return f"{count:,} {'entry' if count == 1 else 'entries'}"
+
+
+@dataclass(slots=True)
+class _Findings:
+    """What a scan finds in a matrix that it reads on from.
+
+    Attributes:
+        entries: The entries that the file holds.
+        withoutNumber: The entries that hold no number for a value.
+        unlistedBarcodes: The entries of a barcode that the table of barcodes
+            does not list.
+        largestBarcode: The largest barcode that such an entry names, as the
+            file holds it, or None without such an entry.
+        unlistedFeature: For each barcode of the table, the position of a
+            feature that one of its entries names and the table of features
+            does not list, or ``_NO_FEATURE``; None until an entry names one.
+    """
+
+    entries: int = 0
+    withoutNumber: int = 0
+    unlistedBarcodes: int = 0
+    largestBarcode: int | None = None
+    unlistedFeature: np.ndarray | None = None
+
+
 class MtxEngine:
     """Read the entries of a Matrix Market count matrix as rows of cells.
 
@@ -850,12 +898,21 @@ class MtxEngine:
 
     Args:
         matrix_path: The Matrix Market file, plain or gzip-compressed.
-        header: Its header, from :func:`count_matrix_header`.
+        header: Its header, from :func:`count_matrix_header`. A header that
+            declares a pattern is read with ``lenient`` alone: each entry
+            without a value is a count of 1.
         n_features: The features that the table of features lists.
         n_cells: The barcodes that the table of barcodes lists.
         orientation: Whether the rows of the matrix are features or cells.
-        check_listed: Whether the tables list other numbers than the matrix
-            declares, so that each entry is also checked against the tables.
+        lenient: Whether to read on, with one warning for each kind, where
+            Scarf 0.32 read on: when the file holds another number of entries
+            than it declares, when an entry holds no number, which is then
+            left out, and when an entry names a barcode that the table does
+            not list, which is left out too. The entries are then held
+            against the tables and not against the dimensions that the file
+            declares, and an entry may name a feature that the table does not
+            list when its cell is not kept. When False, each of them raises a
+            ValueError.
         separator: The delimiter of an entry's fields; a space stands for any
             white space.
         index_offset: The value added to each coordinate.
@@ -873,10 +930,12 @@ class MtxEngine:
             prepared most recently.
 
     Raises:
-        ValueError: If an entry cannot be parsed, holds more than three
-            fields or lies outside the matrix, the file holds another number
-            of entries than it declares, or a gzip file is cut short or
-            corrupt.
+        ValueError: If an entry cannot be parsed or holds more than three
+            fields, an entry of a kept cell names a feature that the table
+            does not list, or a gzip file is cut short or corrupt. Without
+            ``lenient``, also if an entry lies outside the matrix or holds no
+            number, or the file holds another number of entries than it
+            declares.
     """
 
     def __init__(
@@ -887,7 +946,7 @@ class MtxEngine:
         n_features: int,
         n_cells: int,
         orientation: MatrixOrientation,
-        check_listed: bool,
+        lenient: bool,
         separator: str,
         index_offset: int,
         is_filtered: bool,
@@ -898,17 +957,23 @@ class MtxEngine:
         self.nFeatures = int(n_features)
         self.rawCellCount = int(n_cells)
         self.orientation: MatrixOrientation = orientation
-        self.checkListed = bool(check_listed)
+        self.lenient = bool(lenient)
         self.separator = separator
         self.indexOffset = int(index_offset)
         self.temporaryDiskBytes = 0
+        # The entries of a pattern matrix are parsed as those of a matrix of
+        # real values, so that a value that an entry holds anyway is read.
+        self._patternEntries = header.field == "pattern"
+        self._entryHeader = (
+            replace(header, field="real") if self._patternEntries else header
+        )
         self._rowDirectory: str | None = None
         self._rowFinalizer: weakref.finalize | None = None
         self._rowData: np.ndarray | np.memmap | None = None
         self._rowIndices: np.ndarray | np.memmap | None = None
         self._rowPointers: np.ndarray | None = None
 
-        row_nnz, cell_totals, self.cellMajor, self._countValues = self._scan_matrix(
+        row_nnz, cell_totals, unlisted_feature = self._scan_matrix(
             _SCAN_LINES,
             "Scanning the matrix"
             if is_filtered
@@ -921,6 +986,19 @@ class MtxEngine:
             valid = np.flatnonzero(
                 (cell_totals > filtering_cutoff) & (row_nnz > 0)
             ).astype(np.int64, copy=False)
+        if unlisted_feature is not None:
+            named = np.flatnonzero(unlisted_feature[valid] != _NO_FEATURE)
+            if named.size:
+                # The coordinates as the file holds them, before the offset
+                # is added.
+                cell = int(valid[named[0]])
+                feature = int(unlisted_feature[cell])
+                raise ValueError(
+                    f"An entry of {self.header.path} names feature "
+                    f"{feature - self.indexOffset} of barcode "
+                    f"{cell - self.indexOffset}, but the table of features "
+                    f"lists {self.nFeatures} features"
+                )
         self.validCellIndexes = valid
         self.nCells = int(valid.size)
         # One slot for each entry that the file holds of a kept cell, in which
@@ -930,80 +1008,112 @@ class MtxEngine:
         # of counts that share a coordinate.
         self._rowLimit = float(cell_totals[valid].max(initial=0))
 
-    def _listed_refusal(self, features: np.ndarray, cells: np.ndarray) -> ValueError:
-        """Return the refusal of an entry outside the features and barcodes
-        that the tables list."""
-        outside = np.flatnonzero(
-            (features >= self.nFeatures) | (cells >= self.rawCellCount)
-        )[0]
-        # The coordinates as the file holds them, before the offset is added.
-        feature = int(features[outside]) - self.indexOffset
-        cell = int(cells[outside]) - self.indexOffset
-        return ValueError(
-            f"An entry of {self.header.path} names feature {feature} of barcode "
-            f"{cell}, but the tables list {self.nFeatures} features and "
-            f"{self.rawCellCount} barcodes"
-        )
-
     def _raw_chunks(
         self,
         lines_in_mem: int,
+        findings: _Findings | None = None,
     ) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray]]:
         """Yield the feature, the cell and the value of each entry, in chunks.
 
         The values are float64 whatever the matrix declares, so that the
-        ``5.0`` of a matrix that declares integers is read.
+        ``5.0`` of a matrix that declares integers is read. With ``lenient``,
+        the entries without a number and the entries of barcodes that the
+        table does not list are left out, and a chunk without another entry
+        is not yielded.
+
+        Args:
+            lines_in_mem: The entries that are parsed at a time.
+            findings: Where the scan counts what is left out.
 
         Raises:
-            ValueError: As :func:`matrix_market_entries` raises, or if an
-                entry holds no number, as a line that is cut short does, or
-                lies outside the features and barcodes that the tables list.
+            ValueError: As :func:`matrix_market_entries` raises, or, without
+                ``lenient``, if an entry holds no number, as a line that is
+                cut short does.
         """
         seen = 0
         for axis1, axis2, values in matrix_market_entries(
-            self.header,
+            self._entryHeader,
             lines_in_mem,
             source=self.matrixPath,
             separator=self.separator,
             index_offset=self.indexOffset,
             value_dtype=np.float64,
+            checks=not self.lenient,
         ):
             assert values is not None
-            missing = np.isnan(values)
-            if missing.any():
-                raise ValueError(
-                    "Each entry of a count matrix holds a row, a column and a "
-                    f"number, but entry {seen + int(np.argmax(missing)) + 1} of "
-                    f"{self.header.path} holds no number"
-                )
-            seen += int(values.size)
             if self.orientation == "featuresByCells":
                 features, cells = axis1, axis2
             else:
                 cells, features = axis1, axis2
-            if self.checkListed and (
-                int(features.max()) >= self.nFeatures
-                or int(cells.max()) >= self.rawCellCount
-            ):
-                raise self._listed_refusal(features, cells)
-            yield features, cells, values
+            missing = np.isnan(values)
+            if missing.any():
+                if self._patternEntries:
+                    values = np.where(missing, 1.0, values)
+                elif not self.lenient:
+                    raise ValueError(
+                        "Each entry of a count matrix holds a row, a column and a "
+                        f"number, but entry {seen + int(np.argmax(missing)) + 1} of "
+                        f"{self.header.path} holds no number"
+                    )
+                else:
+                    if findings is not None:
+                        findings.withoutNumber += int(missing.sum())
+                    held = ~missing
+                    features, cells, values = features[held], cells[held], values[held]
+            seen += int(axis1.size)
+            if findings is not None:
+                findings.entries = seen
+            if self.lenient:
+                unlisted = (cells < 0) | (cells >= self.rawCellCount)
+                if unlisted.any():
+                    if findings is not None:
+                        findings.unlistedBarcodes += int(unlisted.sum())
+                        # The barcode as the file holds it, before the offset
+                        # is added.
+                        largest = int(cells[unlisted].max()) - self.indexOffset
+                        if (
+                            findings.largestBarcode is None
+                            or largest > findings.largestBarcode
+                        ):
+                            findings.largestBarcode = largest
+                    listed = ~unlisted
+                    features, cells, values = (
+                        features[listed],
+                        cells[listed],
+                        values[listed],
+                    )
+                if findings is not None:
+                    other = (features < 0) | (features >= self.nFeatures)
+                    if other.any():
+                        if findings.unlistedFeature is None:
+                            findings.unlistedFeature = np.full(
+                                self.rawCellCount, _NO_FEATURE, dtype=np.int64
+                            )
+                        findings.unlistedFeature[cells[other]] = features[other]
+            if cells.size:
+                yield features, cells, values
 
     def _scan_matrix(
         self, lines_in_mem: int, description: str
-    ) -> tuple[np.ndarray, np.ndarray, bool, bool]:
-        """Return the entries and the total of each cell of the file, whether
-        the entries are grouped by cell, and whether every value is a count.
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        """Return the entries and the total of each cell of the file, and
+        what :class:`_Findings` holds of entries that name a feature outside
+        the table.
 
-        Entries that repeat a coordinate count as separate entries here, and
-        their values add to the total as they do once they are summed.
+        The scan also finds whether the entries are grouped by cell and
+        whether every value is a count, and warns about what it reads on
+        from. Entries that repeat a coordinate count as separate entries
+        here, and their values add to the total as they do once they are
+        summed.
         """
         row_nnz = np.zeros(self.rawCellCount, dtype=np.int64)
         cell_totals = np.zeros(self.rawCellCount, dtype=np.float64)
         cell_major = True
         last_cell = -1
         other_value: float | None = None
+        findings = _Findings()
         chunks = tqdmbar(
-            self._raw_chunks(lines_in_mem),
+            self._raw_chunks(lines_in_mem, findings),
             total=-(-self.header.n_entries // lines_in_mem),
             desc=description,
         )
@@ -1021,15 +1131,41 @@ class MtxEngine:
                 )
                 if not counts.all():
                     other_value = values[~counts][0].item()
+        self.cellMajor = cell_major
+        self._countValues = other_value is None
+        path = self.header.path
+        if self._patternEntries:
+            logger.warning(
+                f"{path} declares a pattern matrix, whose entries hold no value. "
+                "Each entry without a value is read as a count of 1."
+            )
+        if findings.entries != self.header.n_entries:
+            # Without lenient the parser refuses such a file.
+            logger.warning(
+                f"{path} declares {self.header.n_entries:,} entries, but holds "
+                f"{findings.entries:,}. The entries that it holds are read."
+            )
+        if findings.withoutNumber:
+            logger.warning(
+                f"{path} holds {_counted(findings.withoutNumber)} without a "
+                "number for a value. No count is stored for such an entry."
+            )
+        if findings.unlistedBarcodes:
+            logger.warning(
+                f"{path} holds {_counted(findings.unlistedBarcodes)} of barcodes "
+                f"outside the {self.rawCellCount:,} barcodes that the table "
+                f"lists, up to barcode {findings.largestBarcode}. No such entry "
+                "is read."
+            )
         if other_value is not None:
             logger.warning(
-                f"{self.header.path} holds values that are not counts, such as "
+                f"{path} holds values that are not counts, such as "
                 f"{other_value!r}: a count is a whole number of at least 0. Each "
                 "value is cast to the dtype that the matrix is read in, uint32 "
                 "unless another is asked for, which cuts a fraction and does "
                 "not hold a negative number."
             )
-        return row_nnz, cell_totals, cell_major, other_value is None
+        return row_nnz, cell_totals, findings.unlistedFeature
 
     def _cell_map(self) -> np.ndarray:
         """Return the kept position of each cell of the file, -1 for a dropped one."""

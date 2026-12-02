@@ -457,7 +457,10 @@ class MtxReader(CrReader):
     reported in a warning and read as the tables hold them.
 
     Args:
-        matrix_path: Path of the Matrix Market file.
+        matrix_path: Path of the Matrix Market file. It must hold a general
+                     matrix of integer or real values, the number of entries
+                     that it declares, and no entry outside the features and
+                     barcodes of the two tables.
         feature_path: Path of the table of features.
         cell_path: Path of the table of barcodes.
         cell_id_key: Column of a Parse cell table that holds the cell IDs.
@@ -500,7 +503,7 @@ class MtxReader(CrReader):
             index_offset=index_offset,
             is_filtered=is_filtered,
             filtering_cutoff=filtering_cutoff,
-            as_listed=False,
+            lenient=False,
         )
 
     def _open(
@@ -512,15 +515,15 @@ class MtxReader(CrReader):
         index_offset: int,
         is_filtered: bool,
         filtering_cutoff: int,
-        as_listed: bool,
+        lenient: bool,
     ) -> None:
         """Reads the tables and scans the matrix.
 
         Args:
             triplet: The matrix and its two tables.
-            as_listed: What to do when the tables list another number of
-                       features or barcodes than the matrix declares: True
-                       reads the matrix with a warning, and False refuses it.
+            lenient: What to do with a matrix that is not what it declares
+                     and that earlier releases read anyway: True reads what
+                     it holds with a warning, and False refuses it.
         """
         self.matFn = triplet.matrix
         self.sep = mtx_separator
@@ -547,16 +550,16 @@ class MtxReader(CrReader):
         cell_id_place = tables.cellIdPlace
         # The array holds the barcodes from here on, and the list is let go.
         del tables
-        self._header = count_matrix_header(self.matFn, self.sep)
+        self._header = count_matrix_header(self.matFn, self.sep, pattern=lenient)
         super().__init__(self._handle_version())
-        self._orientation, check_listed = matrix_orientation(
+        self._orientation = matrix_orientation(
             self._header,
             self.nFeatures,
             self.nCells,
             parse_layout=triplet.parseLayout,
             feature_path=triplet.features,
             cell_path=triplet.cells,
-            as_listed=as_listed,
+            as_listed=lenient,
         )
         if not is_filtered:
             self.read_header()
@@ -566,7 +569,7 @@ class MtxReader(CrReader):
             n_features=self.nFeatures,
             n_cells=self.nCells,
             orientation=self._orientation,
-            check_listed=check_listed,
+            lenient=lenient,
             separator=self.sep,
             index_offset=self.indexOffset,
             is_filtered=bool(is_filtered),
@@ -669,6 +672,13 @@ class CrDirReader(MtxReader):
     `all_genes.csv` and `cell_metadata.csv`. The directory must then hold
     exactly one such matrix; MtxReader reads a matrix that is named.
 
+    A matrix under the names of Cell Ranger that is not what it declares is
+    read, since earlier releases read it too, with a warning for each of
+    these: a number of entries other than the declared one, entries without a
+    value and entries of barcodes that the table does not list, which are
+    left out, and a pattern matrix, whose entries are read as counts of 1. A
+    matrix under another name raises a ValueError for each of them.
+
     Args:
         loc (str): Path for the directory containing the cellranger output.
         mtx_separator (str): Column delimiter in the MTX file. A space stands
@@ -706,7 +716,7 @@ class CrDirReader(MtxReader):
             index_offset=index_offset,
             is_filtered=is_filtered,
             filtering_cutoff=filtering_cutoff,
-            as_listed=named_by_cellranger,
+            lenient=named_by_cellranger,
         )
 
     def _find_files(self) -> tuple[MtxTriplet, bool]:
