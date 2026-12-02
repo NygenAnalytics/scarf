@@ -129,8 +129,10 @@ def test_exported_file_keeps_its_layout(tmp_path, datastore):
         assert matrix.attrs["encoding-version"] == "0.1.0"
         assert matrix.attrs["shape"].tolist() == [N_CELLS, len(GENE_IDS)]
         assert matrix["data"].dtype == matrix_dtype
-        assert matrix["indices"].dtype == np.dtype("int64")
-        assert matrix["indptr"].dtype == np.dtype("int64")
+        # to_h5ad writes the indexes with numpy's default integer, which is
+        # 32 bits on Windows with numpy 1.x.
+        assert matrix["indices"].dtype == np.dtype(int)
+        assert matrix["indptr"].dtype == np.dtype(int)
         for name in ["data", "indices", "indptr"]:
             assert matrix[name].compression == "gzip"
         assert matrix["indptr"][:].tolist() == [0, *np.cumsum((x > 0).sum(axis=1))]
