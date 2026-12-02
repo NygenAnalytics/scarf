@@ -6277,12 +6277,10 @@ def test_an_interrupted_reader_leaves_no_scratch_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt
 ) -> None:
     interrupt(monkeypatch)
-    # Garbage collection could remove the files too; it is held off so that
-    # only the cleanup of the interrupted step can.
-    gc.disable()
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            SeuratReader(_V5_FIXTURE, temp_dir=tmp_path)
-        assert _scratch_files(tmp_path) == []
-    finally:
-        gc.enable()
+    # The traceback that the exception holds keeps the frames of the reader
+    # alive, and with them its scratch files, until the end of the test, so
+    # only the cleanup of the interrupted step can remove the files.
+    with pytest.raises(KeyboardInterrupt) as interrupted:
+        SeuratReader(_V5_FIXTURE, temp_dir=tmp_path)
+    assert interrupted.traceback
+    assert _scratch_files(tmp_path) == []
