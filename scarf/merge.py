@@ -509,8 +509,10 @@ class AssayMerge:
         """
         if len(self.assays) < 2:
             return
+        # The number of assays that hold each feature, as the merge matches them.
+        n_assays = Counter(i for ids in self.featCollection_map for i in ids)
         r = self.mergedFeats.shape[0] / sum([x.feats.N for x in self.assays])
-        if r == 1:
+        if max(n_assays.values(), default=1) == 1:
             logger.warning(
                 f"The {self.merge_assay_name} assays of {', '.join(self.names)} "
                 f"share no feature ids. The merged {self.merge_assay_name} assay "

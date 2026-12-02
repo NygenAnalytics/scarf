@@ -521,6 +521,27 @@ def test_merge_by_name_adds_up_features_with_the_same_name(tmp_path, open_datase
     )
 
 
+def test_merge_by_name_when_the_only_shared_name_repeats(
+    tmp_path, open_datasets, scarf_warnings
+):
+    """0.32.5 found no overlap here, because it compared the numbered names."""
+    by_id = make_dataset("by_id", 12, seed=1, RNA=(["E1", "E2"], ["Actb", "Actb"]))
+    by_name = make_dataset(
+        "by_name", 7, seed=2, RNA=(["Actb", "Lyz2"], ["Actb", "Lyz2"])
+    )
+    stores = open_datasets([by_id, by_name])
+    path = tmp_path / "merged.zarr"
+
+    merge_assays(path, stores, [by_id, by_name], "RNA")
+
+    by_id[2]["RNA"] = (by_id[2]["RNA"][0], ["Actb", "Actb"], None)
+    names = ["Actb", "Lyz2"]
+    assert_merged_assay(
+        path, [by_id, by_name], "RNA", merged_ids=names, merged_names=names
+    )
+    assert not shared_none(scarf_warnings)
+
+
 def test_merge_by_name_adds_up_features_whose_id_repeats(
     tmp_path, open_older_store, open_datasets
 ):
