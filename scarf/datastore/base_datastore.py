@@ -60,8 +60,13 @@ class BaseDataStore:
                                will be filtered out.
         min_cells_per_feature: Minimum number of cells where a feature has a non-zero value. Genes with values
                                less than this will be filtered out
-        mito_pattern: Regex pattern to capture mitochondrial genes (default: 'MT-')
-        ribo_pattern: Regex pattern to capture ribosomal genes (default: 'RPS|RPL|MRPS|MRPL')
+        mito_pattern: Regex pattern to capture mitochondrial genes. The pattern is matched from the start of each
+                      gene name and ignores case. With None (the default), the percentMito values and the pattern
+                      saved in the Zarr file are kept, and a file without them uses '^MT-', which matches human
+                      'MT-' and mouse 'mt-' genes. A pattern that differs from the saved one recomputes the
+                      values. An empty string skips the calculation.
+        ribo_pattern: Regex pattern to capture ribosomal genes. It is handled like `mito_pattern` and saved as
+                      percentRibo. A file without saved values uses 'RPS|RPL|MRPS|MRPL'.
         nthreads: Number of maximum threads to use in all multi-threaded functions
         zarr_mode: For read-write mode use r+' or for read-only use 'r' (Default value: 'r+')
         synchronizer: Used as `synchronizer` parameter when opening the Zarr file. Please refer to this page for
@@ -334,8 +339,12 @@ class BaseDataStore:
 
         Args:
             min_features: Minimum features that a cell must have non-zero value before being filtered out.
-            mito_pattern: Regex pattern for identification of mitochondrial genes.
-            ribo_pattern: Regex pattern for identification of ribosomal genes.
+            mito_pattern: Regex pattern for identification of mitochondrial genes. None keeps the values saved
+                          with an earlier pattern and uses '^MT-' when nothing is saved. An empty string skips
+                          the calculation.
+            ribo_pattern: Regex pattern for identification of ribosomal genes. None keeps the values saved with
+                          an earlier pattern and uses 'RPS|RPL|MRPS|MRPL' when nothing is saved. An empty string
+                          skips the calculation.
 
         Returns:
         """
@@ -367,21 +376,25 @@ class BaseDataStore:
                 self.cells.insert(var_name, n_f.astype(np.float64), overwrite=True)
 
             if type(assay) == RNAassay:
-                if mito_pattern == "":
-                    pass
-                else:
-                    if mito_pattern is None:
-                        mito_pattern = "MT-|mt"
-                    var_name = from_assay + "_percentMito"
-                    assay.add_percent_feature(mito_pattern, var_name)
-
-                if ribo_pattern == "":
-                    pass
-                else:
-                    if ribo_pattern is None:
-                        ribo_pattern = "RPS|RPL|MRPS|MRPL"
-                    var_name = from_assay + "_percentRibo"
-                    assay.add_percent_feature(ribo_pattern, var_name)
+                for pattern, default_pattern, arg_name, suffix in (
+                    (mito_pattern, "^MT-", "mito_pattern", "_percentMito"),
+                    (ribo_pattern, "RPS|RPL|MRPS|MRPL", "ribo_pattern", "_percentRibo"),
+                ):
+                    if pattern == "":
+                        continue
+                    var_name = from_assay + suffix
+                    if pattern is None:
+                        saved_pattern = assay.attrs["percentFeatures"].get(var_name)
+                        if saved_pattern is not None:
+                            # The caller asked for no pattern, so the saved values stay
+                            if saved_pattern != default_pattern:
+                                logger.info(
+                                    f"Keeping {var_name} as saved with pattern '{saved_pattern}'. "
+                                    f"Pass `{arg_name}` to compute it with another pattern."
+                                )
+                            continue
+                        pattern = default_pattern
+                    assay.add_percent_feature(pattern, var_name)
 
             if from_assay == self._defaultAssay:
                 v = self.cells.fetch(from_assay + "_nFeatures", key="I")

@@ -228,7 +228,8 @@ class Assay:
         """
 
         Args:
-            feat_pattern: A regular expression pattern to identify the features of interest
+            feat_pattern: A regular expression pattern to identify the features of interest. The pattern is
+                          matched from the start of each feature name and ignores case.
             name: This will be used as the name of column under which the percentages will
                   be saved
 

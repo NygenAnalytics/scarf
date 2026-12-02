@@ -33,8 +33,13 @@ class DataStore(MappingDatastore):
                                will be filtered out.
         min_cells_per_feature: Minimum number of cells where a feature has a non-zero value. Genes with values
                                less than this will be filtered out.
-        mito_pattern: Regex pattern to capture mitochondrial genes. (default: 'MT-')
-        ribo_pattern: Regex pattern to capture ribosomal genes. (default: 'RPS|RPL|MRPS|MRPL')
+        mito_pattern: Regex pattern to capture mitochondrial genes. The pattern is matched from the start of each
+                      gene name and ignores case. With None (the default), the percentMito values and the pattern
+                      saved in the Zarr file are kept, and a file without them uses '^MT-', which matches human
+                      'MT-' and mouse 'mt-' genes. A pattern that differs from the saved one recomputes the
+                      values. An empty string skips the calculation.
+        ribo_pattern: Regex pattern to capture ribosomal genes. It is handled like `mito_pattern` and saved as
+                      percentRibo. A file without saved values uses 'RPS|RPL|MRPS|MRPL'.
         nthreads: Number of maximum threads to use in all multi-threaded functions
         zarr_mode: For read-write mode use r+' or for read-only use 'r'. (Default value: 'r+')
         workspace: Workspace for the data
@@ -267,7 +272,8 @@ class DataStore(MappingDatastore):
                          variance. This is same as `frac` in statsmodels.nonparametric.smoothers_lowess.lowess
                          (Default: 0.1)
             blacklist: This is a regular expression (regex) string that can be used to exclude genes from being marked
-                       as HVGs. By default, we exclude mitochondrial, ribosomal, some cell-cycle related, histone and
+                       as HVGs. The pattern is matched from the start of each gene name and ignores case.
+                       By default, we exclude mitochondrial, ribosomal, some cell-cycle related, histone and
                        HLA genes. (Default: '^MT- | ^RPS | ^RPL | ^MRPS | ^MRPL | ^CCN | ^HLA- | ^H2- | ^HIST' )
             keep_bounds: If True, then the boundary values are retained and not filtered out (Default value: False)
             show_plot: If True then a diagnostic scatter plot is shown with HVGs highlighted. (Default: True)
