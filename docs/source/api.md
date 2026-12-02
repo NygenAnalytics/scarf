@@ -78,6 +78,26 @@
     :members:
 ```
 
+### H5ad (Anndata) inspection
+
+An H5AD file can hold its counts in `X`, in `raw/X` or in a layer such as `layers/counts`, beside normalized values. `inspect_h5ad` finds the matrix that holds the counts and the keys that read it, and `H5adReader.from_inspect` opens a reader on that matrix. `H5adReader("pbmc.h5ad")` reads `X`.
+
+```python
+import scarf
+
+inspection = scarf.inspect_h5ad("pbmc.h5ad")
+print(inspection.matrixKey, inspection.matrixCandidates, inspection.integerLike)
+reader = scarf.H5adReader.from_inspect(inspection)
+scarf.H5adToZarr(reader, zarr_loc="pbmc.zarr").dump()
+```
+
+```{eval-rst}
+.. autofunction:: scarf.readers.inspect_h5ad
+
+.. autoclass:: scarf.readers.H5adInspectResult
+    :members:
+```
+
 ### Loom reader
 ```{eval-rst}
 .. autoclass:: scarf.readers.LoomReader

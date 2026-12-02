@@ -934,7 +934,7 @@ def inspect_h5ad(
     two-dimensional dataset outside the annotation groups (``obs``, ``var``,
     ``obsm``, ``varm``, ``obsp``, ``varp``, ``uns``) and ranks them so that
     the counts come first. Pass the result to
-    :meth:`scarf.H5adReader.from_inspect` to read the chosen matrix.
+    :meth:`~scarf.readers.H5adReader.from_inspect` to read the chosen matrix.
 
     A matrix holds counts when a sample of its stored values, up to 32
     windows of 1,024 values spread over the whole matrix, is finite,
@@ -974,7 +974,8 @@ def inspect_h5ad(
 
     Returns:
         The chosen matrix, the ranked candidates, whether the chosen matrix
-        holds counts, and the keys that :class:`scarf.H5adReader` takes.
+        holds counts, and the keys that :class:`~scarf.readers.H5adReader`
+        takes.
 
     Raises:
         ValueError: If the file holds no matrix, no matrix fits the tables,
