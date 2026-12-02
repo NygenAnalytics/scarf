@@ -5,6 +5,7 @@
     - CrDirReader: A class to read in CellRanger (Cr) data, in the form of a directory.
     - CrReader: A class to read in CellRanger (Cr) data.
     - H5adReader: A class to read in data in the form of a H5ad file (h5 file with AnnData information).
+    - H5adInspectResult: The count matrix of a H5ad file and the keys that read it, as the function inspect_h5ad finds them.
     - NaboH5Reader: A class to read in data in the form of a Nabo H5 file.
     - LoomReader: A class to read in data in the form of a Loom file.
 """
@@ -32,6 +33,7 @@ from ._readers._h5ad_columns import (
     read_column,
     sparse_encoding,
 )
+from ._readers._h5ad_inspect import H5adInspectResult, inspect_h5ad
 from ._readers._sparse import ROW_BYTES, SparseRowStore
 from ._readers.seurat import (
     SeuratInspectResult,
@@ -45,6 +47,8 @@ __all__ = [
     "CrDirReader",
     "CrReader",
     "H5adReader",
+    "H5adInspectResult",
+    "inspect_h5ad",
     "NaboH5Reader",
     "LoomReader",
     "CSVReader",
