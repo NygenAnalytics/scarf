@@ -6,6 +6,7 @@ stores for them, written down from a 0.32.5 import of the same files.
 
 import h5py
 import numpy as np
+import pytest
 import scipy.sparse as sp
 
 N_CELLS = 12
@@ -94,6 +95,96 @@ def test_category_lookup_code_below_zero_is_a_missing_value(write_h5ad, import_h
 
     assert cells["cluster"][:].tolist() == ["alpha", "nan", "beta"] * 4
     assert cells["cluster"].dtype.kind == "U"
+
+
+def write_feature_name_lookup(path, lookup, codes, categories):
+    """Writes feature names as codes with their categories in `lookup`."""
+    with h5py.File(path, "a") as h5:
+        h5["var"].create_dataset("gene_short_name", data=np.array(codes, dtype="int8"))
+        if lookup == "__categories":
+            parent, key = h5["var"].create_group("__categories"), "gene_short_name"
+        else:
+            parent, key = h5.require_group("uns"), "gene_short_name_categories"
+        parent.create_dataset(key, data=categories)
+
+
+@pytest.mark.parametrize("lookup", ["__categories", "uns"])
+def test_feature_name_code_below_zero_in_a_category_lookup_gives_the_feature_id(
+    write_h5ad, import_h5ad, lookup
+):
+    path = write_h5ad(sp.csr_matrix(make_counts()))
+    # "Lyz2" is the last category, which a code of -1 used as an index returns.
+    write_feature_name_lookup(
+        path,
+        lookup,
+        codes=[0, -1, 2, 1, -1, 0],
+        categories=np.array([b"Actb", b"Gapdh", b"Lyz2"]),
+    )
+
+    features = import_h5ad(path)["RNA/featureData"]
+
+    assert features["ids"][:].tolist() == [f"gene{i}" for i in range(N_FEATURES)]
+    assert features["names"][:].tolist() == [
+        "Actb",
+        "gene1",
+        "Lyz2",
+        "Gapdh",
+        "gene4",
+        "Actb",
+    ]
+    assert features["names"].dtype.kind == "U"
+    assert sorted(features.keys()) == ["I", "ids", "names"]
+
+
+@pytest.mark.parametrize("lookup", ["__categories", "uns"])
+def test_feature_names_in_a_category_lookup_without_missing_codes_are_unchanged(
+    write_h5ad, import_h5ad, lookup
+):
+    path = write_h5ad(sp.csr_matrix(make_counts()))
+    write_feature_name_lookup(
+        path,
+        lookup,
+        codes=[0, 1, 2, 1, 2, 0],
+        categories=np.array([b"Actb", b"Gapdh", b"Lyz2"]),
+    )
+
+    features = import_h5ad(path)["RNA/featureData"]
+
+    assert features["names"][:].tolist() == [
+        "Actb",
+        "Gapdh",
+        "Lyz2",
+        "Gapdh",
+        "Lyz2",
+        "Actb",
+    ]
+    # The dtype that 0.32.5 stores for these names.
+    assert features["names"].dtype == np.dtype("<U8")
+
+
+def test_missing_feature_name_code_beside_non_ascii_names_gives_the_feature_id(
+    write_h5ad, import_h5ad
+):
+    path = write_h5ad(sp.csr_matrix(make_counts()))
+    write_feature_name_lookup(
+        path,
+        "__categories",
+        codes=[0, -1, 1, 1, -1, 0],
+        categories=np.array(
+            ["Actβ".encode(), b"Lyz2"], dtype=h5py.special_dtype(vlen=bytes)
+        ),
+    )
+
+    features = import_h5ad(path)["RNA/featureData"]
+
+    assert features["names"][:].tolist() == [
+        "Actβ",
+        "gene1",
+        "Lyz2",
+        "Lyz2",
+        "gene4",
+        "Actβ",
+    ]
 
 
 def test_compound_obs_and_var_import_to_the_same_store(tmp_path, import_h5ad):

@@ -12,7 +12,8 @@
 import math
 import os
 from abc import ABC, abstractmethod
-from typing import IO, Dict, Generator, List, Optional, Tuple, Union
+from collections.abc import Callable
+from typing import IO, Dict, Generator, List, Optional, Tuple
 
 import h5py
 import numpy as np
@@ -792,7 +793,10 @@ class H5adReader:
             values = self.h5[self.featureAttrsKey][self.featNamesKey]
             return decode_non_ascii_text(
                 self._replace_category_values(
-                    values, self.featNamesKey, self.featureAttrsKey
+                    values,
+                    self.featNamesKey,
+                    self.featureAttrsKey,
+                    show_missing=self._names_or_ids,
                 )
             ).astype(object)
         logger.warning(
@@ -800,8 +804,20 @@ class H5adReader:
         )
         return self.feat_ids()
 
+    def _names_or_ids(self, names: np.ndarray, missing: np.ndarray) -> np.ndarray:
+        """Returns feature names in which each missing name is the feature's id."""
+        if not missing.any():
+            return names
+        filled = decode_text(np.asarray(self.feat_ids())).astype(object)
+        filled[~missing] = names[~missing]
+        return filled
+
     def _replace_category_values(
-        self, v: Union[np.ndarray, h5py.Group, h5py.Dataset], key: str, group: str
+        self,
+        v: np.ndarray | h5py.Group | h5py.Dataset,
+        key: str,
+        group: str,
+        show_missing: Callable[[np.ndarray, np.ndarray], np.ndarray] = present_column,
     ) -> np.ndarray:
         # check if v is a Group with codes + categories structure
         if isinstance(v, h5py.Group):
@@ -836,21 +852,29 @@ class H5adReader:
                 cat_g = self.h5[group][self.catNamesKey]
                 if isinstance(cat_g, h5py.Group):
                     if key in cat_g:
-                        return self._categories_of_codes(v, cat_g[key][:])
+                        return self._categories_of_codes(
+                            v, cat_g[key][:], show_missing
+                        )
         if "uns" in self.h5:
             if key + "_categories" in self.h5["uns"]:
                 return self._categories_of_codes(
-                    v, self.h5["uns"][key + "_categories"][:]
+                    v, self.h5["uns"][key + "_categories"][:], show_missing
                 )
         return v
 
     @staticmethod
-    def _categories_of_codes(v: np.ndarray, c: np.ndarray) -> np.ndarray:
+    def _categories_of_codes(
+        v: np.ndarray,
+        c: np.ndarray,
+        show_missing: Callable[[np.ndarray, np.ndarray], np.ndarray] = present_column,
+    ) -> np.ndarray:
         """Returns the category of each code in `v`, or `v` itself when its
         values do not index the categories `c`.
 
-        A negative code marks a missing value. It becomes the text `nan` among
-        text categories and NaN among numeric ones.
+        A negative code marks a missing value. `show_missing` takes the
+        categories of all rows and the missing rows, and returns the column.
+        By default a missing value becomes the text `nan` among text
+        categories and NaN among numeric ones.
         """
         missing = v.dtype.kind == "i" and bool((v < 0).any())
         try:
@@ -860,7 +884,7 @@ class H5adReader:
         if not missing:
             return decoded
         categories = c if c.dtype.kind in "biuf" else decode_text(c)
-        return present_column(*decode_categories(v, categories))
+        return show_missing(*decode_categories(v, categories))
 
     def _get_col_data(
         self, group: str, ignore_keys: list[str], n_rows: int
