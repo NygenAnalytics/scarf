@@ -548,6 +548,7 @@ class MtxReader(CrReader):
                 len(tables.featureIds),
                 cell_names,
                 cell_path=triplet.cells,
+                is_filtered=bool(is_filtered),
             )
             if listed < len(cell_names):
                 cell_names = cell_names[:listed]
@@ -694,9 +695,10 @@ class CrDirReader(MtxReader):
     matrix under another name raises a ValueError for each of them. A matrix
     that declares entries and holds none raises a ValueError under any name.
     Blank lines at the end of `barcodes.tsv`, past the barcodes that the
-    matrix declares, are left out; a table that lists more barcodes than that
-    otherwise raises a ValueError, since a header line in it would shift
-    every barcode by one.
+    matrix declares, are left out. A table that lists more barcodes than
+    that otherwise raises a ValueError when every barcode is read, since a
+    header line in it would shift every barcode by one; above a cutoff it is
+    read with a warning, as earlier releases read it.
 
     Args:
         loc (str): Path for the directory containing the cellranger output.

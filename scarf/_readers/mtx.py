@@ -802,46 +802,56 @@ def count_matrix_header(
         return header
 
 
+def _declared_barcodes(header: MatrixMarketHeader, n_features: int) -> int:
+    """Return the barcodes that a matrix declares: its columns, or its rows
+    when only the rows are as many as the features of the table."""
+    if n_features != header.n_rows and n_features == header.n_columns:
+        return header.n_rows
+    return header.n_columns
+
+
 def listed_barcodes(
     header: MatrixMarketHeader,
     n_features: int,
     barcodes: list[str],
     *,
     cell_path: str,
+    is_filtered: bool,
 ) -> int:
     """Return how many barcodes of the table a matrix read as Scarf 0.32 read
     it holds.
 
-    The barcodes are the columns of the matrix, or its rows when only the
-    rows are as many as the features of the table. Blank lines at the end of
-    the table, past the barcodes that the matrix declares, hold no barcode:
-    Scarf 0.32 left them out when it kept the barcodes above a cutoff, and
-    refused the table otherwise. The table is left as it is when the matrix
-    declares no barcodes, for the checks that Scarf 0.32 made of such a
-    matrix, and when the first line of the file is its dimensions line: such
-    a file has no banner, and its first line may be an entry, which Scarf 0.32
-    read as the line of names of a table.
+    Blank lines at the end of the table, past the barcodes that the matrix
+    declares, hold no barcode: Scarf 0.32 left them out when it kept the
+    barcodes above a cutoff, and refused the table when it read every
+    barcode. Any other line past them is read above a cutoff, as Scarf 0.32
+    read it, and :func:`matrix_orientation` warns of it. The table is left as
+    it is when the matrix declares no barcodes, for the checks that Scarf
+    0.32 made of such a matrix, and when the first line of the file is its
+    dimensions line: such a file has no banner, and its first line may be an
+    entry, which Scarf 0.32 read as the line of names of a table.
 
     Args:
         header: The matrix's header.
         n_features: The features that the table of features lists.
         barcodes: Each barcode of the table, in its order.
         cell_path: The table of barcodes, as messages name it.
+        is_filtered: Whether every barcode is read, rather than the ones
+            above a cutoff.
 
     Raises:
-        ValueError: If the table lists more barcodes than the matrix
-            declares and a line past them is not blank. A header line in the
-            table gives that count, and Scarf 0.32 then stored every barcode
-            shifted by one, or refused the table.
+        ValueError: If every barcode is read, the table lists more barcodes
+            than the matrix declares and a line past them is not blank. A
+            header line in the table gives that count, and Scarf 0.32 then
+            refused the table.
     """
-    if n_features != header.n_rows and n_features == header.n_columns:
-        declared = header.n_rows
-    else:
-        declared = header.n_columns
+    declared = _declared_barcodes(header, n_features)
     if len(barcodes) <= declared or declared == 0 or header.header_lines == 1:
         return len(barcodes)
     if all(not barcode.strip() for barcode in barcodes[declared:]):
         return declared
+    if not is_filtered:
+        return len(barcodes)
     raise ValueError(
         f"{quoted_value(cell_path)} lists {len(barcodes):,} barcodes, but "
         f"{header.path} declares {declared:,}. The table may hold a header "
@@ -904,9 +914,15 @@ def matrix_orientation(
     )
     if not as_listed:
         raise ValueError(message)
+    shifted = ""
+    if n_cells > _declared_barcodes(header, n_features):
+        shifted = (
+            f" {quoted_value(cell_path)} may hold a header line, in which case "
+            "every cell ID is shifted by one."
+        )
     logger.warning(
         f"{message}. The rows are read as the listed features and the columns "
-        "as the listed barcodes, in the order of the tables."
+        f"as the listed barcodes, in the order of the tables.{shifted}"
     )
     return "featuresByCells"
 

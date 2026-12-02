@@ -8,6 +8,7 @@ into its files, or the ones that scipy reads from the same file.
 import gc
 import gzip
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -1744,29 +1745,26 @@ def test_tables_that_list_other_numbers_than_the_matrix_are_read_with_a_warning(
     )
 
 
-@pytest.mark.parametrize(
-    "barcodes",
-    [
-        "barcode\nc0\nc1\nc2\n",
+# Tables of more barcodes than the matrix declares, and the barcodes that
+# Scarf 0.32.5 stored above a cutoff of 0.
+LONGER_BARCODE_TABLES = {
+    "a header line": ("barcode\nc0\nc1\nc2\n", ["barcode", "c0", "c1"]),
+    "a header line and a blank last line": (
         "barcode\nc0\nc1\nc2\n\n",
-        "c0\nc1\nc2\nc3\n",
-        "c0\nc1\nc2\n\nc3\n",
-    ],
-    ids=[
-        "a header line",
-        "a header line and a blank last line",
-        "a barcode past the matrix",
-        "a barcode after a blank line",
-    ],
-)
-@pytest.mark.parametrize("is_filtered", [True, False], ids=["every barcode", "cutoff"])
-def test_table_of_more_barcodes_than_the_matrix_declares_is_refused(
-    tmp_path, barcodes, is_filtered
+        ["barcode", "c0", "c1"],
+    ),
+    "a barcode past the matrix": ("c0\nc1\nc2\nc3\n", ["c0", "c1", "c2"]),
+    "a barcode after a blank line": ("c0\nc1\nc2\n\nc3\n", ["c0", "c1", "c2"]),
+}
+
+
+@pytest.mark.parametrize("case", list(LONGER_BARCODE_TABLES))
+def test_table_of_more_barcodes_than_the_matrix_declares_is_refused_for_every_barcode(
+    tmp_path, case
 ) -> None:
-    # With a header line, Scarf 0.32.5 stored every barcode shifted by one
-    # when it kept the barcodes above a cutoff, and refused the table when it
-    # read every barcode. It read a barcode past the matrix above a cutoff
-    # too, which no count tells apart from a header line.
+    # Scarf 0.32.5 refused such a table when it read every barcode: "All
+    # cells might not have been successfully written".
+    barcodes, _ = LONGER_BARCODE_TABLES[case]
     folder = write_mex(tmp_path, ENTRIES)
     write_text(folder / "barcodes.tsv", barcodes)
     listed = len(barcodes.splitlines())
@@ -1777,7 +1775,33 @@ def test_table_of_more_barcodes_than_the_matrix_declares_is_refused(
             "The table may hold a header line, which would shift every barcode"
         ),
     ):
-        scarf.CrDirReader(str(folder), is_filtered=is_filtered, filtering_cutoff=0)
+        scarf.CrDirReader(str(folder))
+
+
+@pytest.mark.parametrize("case", list(LONGER_BARCODE_TABLES))
+def test_table_of_more_barcodes_than_the_matrix_declares_is_read_above_a_cutoff(
+    tmp_path, scarf_warnings, case
+) -> None:
+    # Scarf 0.32.5 read such a table above a cutoff: a barcode past the
+    # matrix has no counts, and a header line shifts every barcode by one.
+    barcodes, stored = LONGER_BARCODE_TABLES[case]
+    folder = write_mex(tmp_path, ENTRIES)
+    write_text(folder / "barcodes.tsv", barcodes)
+    reader = scarf.CrDirReader(str(folder), is_filtered=False, filtering_cutoff=0)
+    assert reader.cell_names() == stored
+    assert read_dense(reader).tolist() == COUNTS
+    # A blank barcode in the table has a warning of its own.
+    (warning,) = [w for w in scarf_warnings if "blank" not in w]
+    listed = len(barcodes.splitlines())
+    assert re.search(
+        rf"matrix.mtx declares 3 rows and 3 columns, but .*genes.tsv' lists 3 "
+        rf"features and .*barcodes.tsv' lists {listed} barcodes\. ",
+        warning,
+    )
+    assert warning.endswith(
+        "barcodes.tsv' may hold a header line, in which case every cell ID is "
+        "shifted by one."
+    )
 
 
 @pytest.mark.parametrize("is_filtered", [True, False], ids=["every barcode", "cutoff"])
@@ -1796,11 +1820,15 @@ def test_barcodes_of_a_matrix_whose_rows_are_barcodes_are_held_against_its_rows(
     assert reader.cell_names() == ["c0", "c1", "c2"]
     # Entries (barcode, feature, count): (1, 1, 5), (3, 1, 2), (2, 2, 4), (3, 2, 9).
     assert read_dense(reader).tolist() == [[5, 0], [0, 4], [2, 9]]
-    write_text(tmp_path / "barcodes.tsv", "barcode\nc0\nc1\nc2\n")
-    with pytest.raises(
-        ValueError, match=r"barcodes.tsv' lists 4 barcodes, but .*matrix.mtx declares 3"
-    ):
-        scarf.CrDirReader(str(tmp_path), is_filtered=is_filtered, filtering_cutoff=0)
+    if is_filtered:
+        # Above a cutoff the table is read as Scarf 0.32.5 read it, with a
+        # warning.
+        write_text(tmp_path / "barcodes.tsv", "barcode\nc0\nc1\nc2\n")
+        with pytest.raises(
+            ValueError,
+            match=r"barcodes.tsv' lists 4 barcodes, but .*matrix.mtx declares 3",
+        ):
+            scarf.CrDirReader(str(tmp_path))
 
 
 @pytest.mark.parametrize(

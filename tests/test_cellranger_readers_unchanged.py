@@ -407,6 +407,41 @@ UNCHANGED = {
         {},
         rna(COUNTS),
     ),
+    # Above a cutoff, barcodes past the matrix are read with a warning: at the
+    # end of the table they have no counts, and a header line shifts every
+    # barcode by one, as 0.32.5 stored them.
+    "more barcodes than the matrix declares, barcodes above a total of 0": (
+        matrix(),
+        FEATURES,
+        BARCODES + "c3\n",
+        {"is_filtered": False, "filtering_cutoff": 0},
+        {},
+        rna(COUNTS),
+    ),
+    "a header line of barcodes, barcodes above a total of 0": (
+        matrix(),
+        FEATURES,
+        "barcode\n" + BARCODES,
+        {"is_filtered": False, "filtering_cutoff": 0},
+        {},
+        rna(COUNTS, cells=["barcode", "c0", "c1"]),
+    ),
+    "a header line of barcodes, barcodes above a total of 4": (
+        matrix(),
+        FEATURES,
+        "barcode\n" + BARCODES,
+        {"is_filtered": False, "filtering_cutoff": 4},
+        {},
+        rna([COUNTS[0], COUNTS[2]], cells=["barcode", "c1"]),
+    ),
+    "a header line and a blank last line of barcodes, barcodes above a total of 0": (
+        matrix(),
+        FEATURES,
+        "barcode\n" + BARCODES + "\n",
+        {"is_filtered": False, "filtering_cutoff": 0},
+        {},
+        rna(COUNTS, cells=["barcode", "c0", "c1"]),
+    ),
     "fewer barcodes than the matrix declares": (
         matrix(),
         FEATURES,
