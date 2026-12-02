@@ -604,3 +604,59 @@ def test_empty_id_among_unique_ids_merges_as_before(
         merged_ids=["E1", "", "E2"],
         merged_names=["E1 name", " name", "E2 name"],
     )
+
+
+def numbered_names(messages):
+    return [m for m in messages if "numbered copy of the same feature" in m]
+
+
+def test_merge_by_name_warns_when_numbered_names_add_up(
+    tmp_path, open_datasets, scarf_warnings
+):
+    """Pins 0.32.5 and adds a warning: names that end in `_<number>` add up.
+
+    Both inputs give their hashtags the same id and name, so the merge matches
+    features by name and reads `Hashtag_1`, `Hashtag_2` and `Hashtag_3` as
+    numbered copies of one feature, `Hashtag`. The counts of the three add up.
+    """
+    panel = ["Hashtag_1", "Hashtag_2", "Hashtag_3"]
+    first = make_dataset("first", 9, seed=1, HTO=(panel, panel))
+    second = make_dataset("second", 6, seed=2, HTO=(panel, panel))
+    stores = open_datasets([first, second], default_assay="HTO")
+    path = tmp_path / "merged.zarr"
+
+    merge_assays(path, stores, [first, second], "HTO")
+
+    # Every column of both inputs goes to the one merged feature.
+    for dataset in (first, second):
+        dataset[2]["HTO"] = (dataset[2]["HTO"][0], ["Hashtag"] * 3, None)
+    assert_merged_assay(
+        path, [first, second], "HTO", merged_ids=["Hashtag"], merged_names=["Hashtag"]
+    )
+    (message,) = numbered_names(scarf_warnings)
+    assert "3 names are added up into 1 merged features" in message
+    assert "Hashtag_1, Hashtag_2, Hashtag_3 into Hashtag" in message
+
+
+@pytest.mark.parametrize(
+    "features",
+    [
+        # Matched by id: the names are never compared.
+        (["B1", "B2", "B3"], ["Hashtag_1", "Hashtag_2", "Hashtag_3"]),
+        # Matched by name, without a numbered name.
+        (["HashtagA", "HashtagB"], ["HashtagA", "HashtagB"]),
+        # Matched by name, with one numbered name that stands alone.
+        (["Hashtag_1", "Other"], ["Hashtag_1", "Other"]),
+    ],
+    ids=["ids differ from names", "no numbered names", "one numbered name"],
+)
+def test_merge_does_not_warn_about_names_that_stay_apart(
+    tmp_path, open_datasets, scarf_warnings, features
+):
+    first = make_dataset("first", 9, seed=1, HTO=features)
+    second = make_dataset("second", 6, seed=2, HTO=features)
+    stores = open_datasets([first, second], default_assay="HTO")
+
+    merge_assays(tmp_path / "merged.zarr", stores, [first, second], "HTO")
+
+    assert numbered_names(scarf_warnings) == []

@@ -128,6 +128,7 @@ class AssayMerge:
         self.feat_name_ids_same: bool = self.check_feat_ids(self.featCollection)
 
         if self.feat_name_ids_same is True:
+            self._warn_about_numbered_names_that_add_up()
             self.feat_suffix: Dict[int, int] = self.get_feat_suffix()
             self.featCollection = self.update_feat_ids()
             self.featCollection_map: List[Dict[str, str]] = (
@@ -498,6 +499,34 @@ class AssayMerge:
             }
         )
         return ret_val
+
+    def _warn_about_numbered_names_that_add_up(self) -> None:
+        """Warns when a merge by name adds up features whose names differ.
+
+        When feature ids equal feature names in one of the assays, features
+        are matched by name, and a name that ends in `_<number>` is read as a
+        numbered copy of the name before it. Features such as `Hashtag_1` and
+        `Hashtag_2` then become one merged feature, `Hashtag`.
+        """
+        numbered = re.compile(r"_\d+$")
+        names_of: dict[str, set[str]] = {}
+        for id_to_name in self.featCollection:
+            for name in id_to_name.values():
+                names_of.setdefault(numbered.sub("", str(name)), set()).add(str(name))
+        added_up = {k: sorted(v) for k, v in names_of.items() if len(v) > 1}
+        if len(added_up) == 0:
+            return
+        merged_name, names = next(iter(added_up.items()))
+        logger.warning(
+            f"The {self.merge_assay_name} features are matched by name, because "
+            f"feature ids equal feature names in at least one dataset. A name "
+            f"that ends in `_<number>` is then read as a numbered copy of the "
+            f"same feature: {sum(len(v) for v in added_up.values())} names are "
+            f"added up into {len(added_up)} merged features, for example "
+            f"{', '.join(names[:3])} into {merged_name}. Features whose ids "
+            f"differ from their names in every dataset are matched by id and "
+            f"stay apart."
+        )
 
     def _warn_about_feature_overlap(self) -> None:
         """Warns when the merged assays share few of their feature ids or none.
