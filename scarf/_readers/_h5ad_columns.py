@@ -1,8 +1,12 @@
 """Decoding of the obs and var columns of an H5AD file."""
 
+from collections.abc import Callable
+from typing import Any
+
 import h5py
 import numpy as np
 
+from ._support.arguments import quoted_value
 from ._text import as_text
 
 # AnnData writes a dataframe column as a group when it needs more than one
@@ -31,12 +35,57 @@ def column_length(node: h5py.Group | h5py.Dataset) -> int | None:
     return None
 
 
-def index_key(table: h5py.Group) -> str | None:
-    """Returns the dataframe index name that AnnData records in `_index`."""
-    value = table.attrs.get("_index")
+# How the refusal of a name that is not UTF-8 text starts.
+_NAME_TEXT = "H5AD column names must be UTF-8 text"
+
+
+def _table_place(table: h5py.Group) -> str:
+    """Name a table of an H5AD file as refusals name it, such as ``the obs table of 'pbmc.h5ad'``."""
+    name = str(table.name).strip("/")
+    return f"the {name} table of {quoted_value(table.file.filename)}"
+
+
+def _name_text(value: Any, refusal: Callable[[bytes], ValueError]) -> str:
+    """Return a name that h5py read from an attribute or a link, as text.
+
+    h5py gives a name whose bytes are not UTF-8 text as bytes, or, from a
+    text attribute, as text that holds each such byte as a lone surrogate.
+
+    Raises:
+        ValueError: As ``refusal`` refuses the bytes of such a name.
+    """
     if isinstance(value, bytes):
-        return value.decode("utf-8")
-    return str(value) if isinstance(value, str) else None
+        try:
+            return value.decode("utf-8")
+        except UnicodeDecodeError:
+            raise refusal(bytes(value)) from None
+    text = str(value)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        # The escape gives back the bytes that the surrogates stand for.
+        raise refusal(text.encode("utf-8", "surrogateescape")) from None
+    return text
+
+
+def index_key(table: Any) -> str | None:
+    """Return the dataframe index name that AnnData records in ``_index``.
+
+    Raises:
+        ValueError: If the name is not UTF-8 text, naming the table and the
+            name's bytes.
+    """
+    if not isinstance(table, h5py.Group):
+        return None
+
+    def refusal(name: bytes) -> ValueError:
+        return ValueError(
+            f"{_NAME_TEXT}; the _index attribute of {_table_place(table)} holds "
+            f"{quoted_value(name)}"
+        )
+
+    value = table.attrs.get("_index")
+    return None if value is None else _name_text(value, refusal)
 
 
 def sparse_encoding(group: h5py.Group) -> str | None:
