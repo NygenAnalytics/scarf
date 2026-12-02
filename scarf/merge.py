@@ -405,16 +405,20 @@ class AssayMerge:
         for names in self.featNames:
             keys: dict[str, str] = {}
             taken = set(names)
-            seen: set[str] = set()
+            # The next suffix to try for each name that was seen. Suffixes
+            # below it are taken, so the search never starts again from 1.
+            next_suffix: dict[str, int] = {}
             for name in names:
                 key = name
-                if name in seen:
-                    n = 1
+                if name in next_suffix:
+                    n = next_suffix[name]
                     while f"{name}_{n}" in taken:
                         n += 1
                     key = f"{name}_{n}"
                     taken.add(key)
-                seen.add(name)
+                    next_suffix[name] = n + 1
+                else:
+                    next_suffix[name] = 1
                 keys[key] = key
             new_featCollection.append(keys)
         return new_featCollection

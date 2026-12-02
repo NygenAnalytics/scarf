@@ -671,3 +671,30 @@ def test_merge_by_name_adds_up_a_repeated_name_beside_its_numbered_names(
     assert_merged_assay(
         path, [by_id, by_name], "HTO", merged_ids=names, merged_names=names
     )
+
+
+def test_keys_of_repeated_names_skip_names_the_assay_uses():
+    """The second and later features of a name get the next free `_<n>` key."""
+    from types import SimpleNamespace
+
+    merge = SimpleNamespace(featNames=[["A", "A", "A_1", "A", "B", "A"]])
+
+    (keys,) = scarf.AssayMerge.update_feat_ids(merge)
+
+    assert list(keys) == ["A", "A_2", "A_1", "A_3", "B", "A_4"]
+
+
+def test_keys_of_a_name_repeated_many_times_take_linear_time():
+    """20,000 features with one name took 34 s when each search started at `_1`."""
+    import time
+    from types import SimpleNamespace
+
+    merge = SimpleNamespace(featNames=[["NA"] * 20_000])
+
+    start = time.perf_counter()
+    (keys,) = scarf.AssayMerge.update_feat_ids(merge)
+    seconds = time.perf_counter() - start
+
+    assert len(keys) == 20_000
+    assert list(keys)[:3] == ["NA", "NA_1", "NA_2"]
+    assert seconds < 5
