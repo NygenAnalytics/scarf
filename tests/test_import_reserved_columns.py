@@ -342,6 +342,96 @@ def test_file_of_the_bug_report_imports_with_all_columns(write_h5ad, import_h5ad
     assert ds.RNA.feats.fetch_all("nCells_imported").tolist() == [99.0] * len(genes)
 
 
+def import_csv(tmp_path, table, cell_data_cols):
+    """Writes `table` as a CSV file, imports it and returns the store."""
+    csv_path = tmp_path / "counts.csv"
+    table.to_csv(csv_path, index=False, encoding="utf-8")
+    zarr_path = tmp_path / "csv.zarr"
+    reader = scarf.CSVReader(
+        str(csv_path), cell_data_cols=cell_data_cols, batch_size=BATCH_SIZE
+    )
+    scarf.CSVtoZarr(
+        reader, zarr_loc=str(zarr_path), assay_name="RNA", chunk_size=(8, 8)
+    ).dump()
+    return zarr.open(str(zarr_path), mode="r")
+
+
+def test_csv_cell_columns_with_reserved_names_are_renamed(tmp_path, scarf_warnings):
+    x = make_counts().astype(np.int64)
+    table = pd.DataFrame(x, columns=GENES)
+    # `I` comes before `batch` in the file, and is stored after it.
+    table.insert(2, "I", np.arange(N_CELLS) % 2)
+    table.insert(5, "batch", np.arange(N_CELLS) % 3)
+    table["RNA_nCounts"] = 7
+    table["I_imported"] = np.arange(N_CELLS)
+
+    store = import_csv(
+        tmp_path, table, cell_data_cols=["I", "batch", "RNA_nCounts", "I_imported"]
+    )
+
+    cells = store["cellData"]
+    assert cells["I"][:].tolist() == [True] * N_CELLS
+    assert cells["I"].dtype == np.dtype("bool")
+    assert cells["I_imported_2"][:].tolist() == [i % 2 for i in range(N_CELLS)]
+    assert cells["I_imported"][:].tolist() == list(range(N_CELLS))
+    assert cells["batch"][:].tolist() == [i % 3 for i in range(N_CELLS)]
+    assert cells["RNA_nCounts_imported"][:].tolist() == [7] * N_CELLS
+    assert sorted(cells.keys()) == sorted(
+        [
+            "I",
+            "ids",
+            "names",
+            "batch",
+            "I_imported",
+            "I_imported_2",
+            "RNA_nCounts_imported",
+        ]
+    )
+    assert len(rename_warnings(scarf_warnings, "I", "I_imported_2")) == 1
+    assert len(rename_warnings(scarf_warnings, "RNA_nCounts", "RNA_nCounts_imported"))
+    assert store["RNA/featureData/ids"][:].tolist() == GENES
+    np.testing.assert_array_equal(store["RNA/counts"][:], x)
+
+    ds = open_datastore(store)
+    assert ds.cells.fetch_all("I").sum() == N_CELLS
+    np.testing.assert_array_equal(ds.cells.fetch_all("RNA_nCounts"), x.sum(axis=1))
+
+
+def test_csv_cell_columns_without_reserved_names_keep_their_names(
+    tmp_path, scarf_warnings
+):
+    x = make_counts().astype(np.int64)
+    table = pd.DataFrame(x, columns=GENES)
+    table.insert(0, "batch", np.arange(N_CELLS) % 3)
+    table["i"] = np.arange(N_CELLS) % 2
+    table["score"] = np.arange(N_CELLS) / 4
+
+    store = import_csv(tmp_path, table, cell_data_cols=["batch", "i", "score"])
+
+    cells = store["cellData"]
+    assert sorted(cells.keys()) == ["I", "batch", "i", "ids", "names", "score"]
+    assert cells["I"][:].tolist() == [True] * N_CELLS
+    assert cells["batch"][:].tolist() == [i % 3 for i in range(N_CELLS)]
+    assert cells["batch"].dtype == np.dtype("int64")
+    assert cells["i"][:].tolist() == [i % 2 for i in range(N_CELLS)]
+    assert cells["score"][:].tolist() == [i / 4 for i in range(N_CELLS)]
+    assert cells["score"].dtype == np.dtype("float64")
+    assert not [message for message in scarf_warnings if "_imported" in message]
+    np.testing.assert_array_equal(store["RNA/counts"][:], x)
+
+
+def test_csv_without_cell_columns_imports(tmp_path):
+    x = make_counts().astype(np.int64)
+
+    store = import_csv(tmp_path, pd.DataFrame(x, columns=GENES), cell_data_cols=None)
+
+    assert sorted(store["cellData"].keys()) == ["I", "ids", "names"]
+    assert store["cellData/ids"][:].tolist() == [f"cell_{i}" for i in range(N_CELLS)]
+    assert store["RNA/featureData/ids"][:].tolist() == GENES
+    assert store["RNA/counts"].dtype == np.dtype("int64")
+    np.testing.assert_array_equal(store["RNA/counts"][:], x)
+
+
 def test_loom_attributes_with_reserved_names_are_renamed(tmp_path, scarf_warnings):
     x = make_counts()
     loom_path = tmp_path / "reserved.loom"

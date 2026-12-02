@@ -898,11 +898,26 @@ class CSVtoZarr:
 
         store = load_count_store(self.z, self.assayName, self.workspace)
         cell_data_grp: zarr.Group = self.z["cellData"]  # type: ignore
+        # A column that carries the name of one of Scarf's own columns is
+        # stored under another name. The arrays stay in the order of the
+        # columns that the reader yields.
+        stored_names = {
+            position: name
+            for name, position in _rename_reserved_columns(
+                ((x, n) for n, x in enumerate(self.csvr.cellDataCols)),
+                _reserved_cell_columns(self.assayName),
+                "cell",
+            )
+        }
         cell_data = [
             create_zarr_obj_array(
-                cell_data_grp, name=x, data=None, dtype=y, shape=self.csvr.nCells
+                cell_data_grp,
+                name=stored_names[n],
+                data=None,
+                dtype=y,
+                shape=self.csvr.nCells,
             )
-            for x, y in zip(self.csvr.cellDataCols, self.csvr.cellDataDtypes)  # type: ignore
+            for n, y in enumerate(self.csvr.cellDataDtypes or [])
         ]
         batch_size = self.csvr.pandas_kwargs["chunksize"]
         (
