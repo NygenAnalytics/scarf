@@ -1138,6 +1138,37 @@ def test_cell_ranger_matrix_that_0_32_could_not_read_is_refused(
         scarf.CrDirReader(str(folder), is_filtered=is_filtered, filtering_cutoff=0)
 
 
+@pytest.mark.parametrize(
+    "matrix",
+    [entry_file(""), entry_file("% the entries were left out\n")],
+    ids=["no line after the dimensions", "a comment after the dimensions"],
+)
+@pytest.mark.parametrize("is_filtered", [True, False], ids=["every barcode", "cutoff"])
+def test_cell_ranger_matrix_that_declares_entries_and_holds_none_is_refused(
+    tmp_path, matrix, is_filtered
+) -> None:
+    # Scarf 0.32.5 failed on such a file with an IndexError.
+    folder = write_mex(tmp_path, ENTRIES)
+    write_text(folder / "matrix.mtx", matrix)
+    with pytest.raises(
+        ValueError, match=r"matrix.mtx declares 5 entries, but holds none, so"
+    ):
+        scarf.CrDirReader(str(folder), is_filtered=is_filtered, filtering_cutoff=0)
+
+
+def test_cell_ranger_matrix_that_declares_no_entries_holds_cells_without_counts(
+    tmp_path,
+) -> None:
+    folder = write_mex(tmp_path, ENTRIES)
+    write_text(folder / "matrix.mtx", entry_file("", sizes="3 3 0"))
+    reader = scarf.CrDirReader(str(folder))
+    assert reader.cell_names() == ["c0", "c1", "c2"]
+    assert read_dense(reader).tolist() == [[0, 0, 0]] * 3
+    # Above a cutoff no cell is read, as a barcode without entries never is.
+    above = scarf.CrDirReader(str(folder), is_filtered=False, filtering_cutoff=0)
+    assert above.nCells == 0
+
+
 def test_feature_outside_the_table_is_refused_in_a_barcode_that_is_read(
     tmp_path, scarf_warnings, monkeypatch
 ) -> None:

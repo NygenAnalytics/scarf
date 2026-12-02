@@ -609,6 +609,23 @@ UNCHANGED = {
         {},
         rna(COUNTS),
     ),
+    # Text quoted in a comment never hides the entries after it.
+    "a comment that holds an unbalanced quote": (
+        matrix(banner=BANNER + '%made by "tool\n'),
+        FEATURES,
+        BARCODES,
+        {},
+        {},
+        rna(COUNTS),
+    ),
+    "a comment that holds an unbalanced quote, barcodes above a total of 0": (
+        matrix(banner=BANNER + '%made by "tool\n'),
+        FEATURES,
+        BARCODES,
+        {"is_filtered": False, "filtering_cutoff": 0},
+        {},
+        rna(COUNTS),
+    ),
     # A feature type that autoNames does not know keeps the name ASSAY<n>.
     "a feature type without an assay name": (
         matrix(),

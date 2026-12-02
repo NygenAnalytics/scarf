@@ -10,6 +10,7 @@ name, decide whether it is gzip-compressed
 (:mod:`scarf._readers._support.files`).
 """
 
+import csv
 import gzip
 import os
 import re
@@ -291,7 +292,10 @@ def matrix_market_entries(
         handle.seek(0)
         with _entry_errors(path, header.field):
             # The names of the columns make a matrix without entries, which
-            # ends at its dimensions line, parse to an empty chunk.
+            # ends at its dimensions line, parse to an empty chunk. pandas
+            # reads the lines that it skips as quoted text, so a comment that
+            # holds an unbalanced quote would take the entries after it into
+            # one skipped field; no field of a Matrix Market file is quoted.
             chunks = iter(
                 pd.read_csv(
                     handle,
@@ -304,6 +308,7 @@ def matrix_market_entries(
                     dtype=dtype,
                     chunksize=max(1, int(chunk_rows)),
                     compression="gzip" if gzipped else None,
+                    quoting=csv.QUOTE_NONE,
                 )
             )
         while True:

@@ -143,6 +143,25 @@ def test_counts_written_as_real_values_are_counts(tmp_path) -> None:
     assert values.tolist() == [3.0, 0.0]
 
 
+@pytest.mark.parametrize(
+    "comment", ['% made by "tool\n', '%"\n', '%%  "quoted" and "open\n']
+)
+def test_a_comment_that_holds_an_unbalanced_quote_hides_no_entry(
+    tmp_path, comment
+) -> None:
+    # The comment stands before the dimensions line and among the entries.
+    text = (
+        _BANNER.format(field="integer")
+        + comment
+        + "2 2 3\n1 1 5\n"
+        + comment
+        + "2 1 7\n2 2 1\n"
+    )
+    for compress in (False, True):
+        path = _write(tmp_path, text, "q.mtx.gz" if compress else "q.mtx", compress)
+        assert _entries(path) == [([0, 1], [0, 0], [5, 7]), ([1], [1], [1])]
+
+
 def test_a_matrix_without_entries_holds_none_and_one_that_declares_none_holds_none(
     tmp_path,
 ) -> None:

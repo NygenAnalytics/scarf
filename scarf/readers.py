@@ -677,7 +677,8 @@ class CrDirReader(MtxReader):
     these: a number of entries other than the declared one, entries without a
     value and entries of barcodes that the table does not list, which are
     left out, and a pattern matrix, whose entries are read as counts of 1. A
-    matrix under another name raises a ValueError for each of them.
+    matrix under another name raises a ValueError for each of them. A matrix
+    that declares entries and holds none raises a ValueError under any name.
 
     Args:
         loc (str): Path for the directory containing the cellranger output.

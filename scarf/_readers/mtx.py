@@ -932,10 +932,10 @@ class MtxEngine:
     Raises:
         ValueError: If an entry cannot be parsed or holds more than three
             fields, an entry of a kept cell names a feature that the table
-            does not list, or a gzip file is cut short or corrupt. Without
-            ``lenient``, also if an entry lies outside the matrix or holds no
-            number, or the file holds another number of entries than it
-            declares.
+            does not list, the file declares entries and holds none, or a
+            gzip file is cut short or corrupt. Without ``lenient``, also if
+            an entry lies outside the matrix or holds no number, or the file
+            holds another number of entries than it declares.
     """
 
     def __init__(
@@ -1134,6 +1134,14 @@ class MtxEngine:
         self.cellMajor = cell_major
         self._countValues = other_value is None
         path = self.header.path
+        if findings.entries == 0 and self.header.n_entries > 0:
+            # Without lenient the parser refuses such a file. Scarf 0.32
+            # failed on it too, so it is refused rather than stored without
+            # counts.
+            raise ValueError(
+                f"{path} declares {self.header.n_entries:,} entries, but holds "
+                "none, so it holds no counts to import"
+            )
         if self._patternEntries:
             logger.warning(
                 f"{path} declares a pattern matrix, whose entries hold no value. "
