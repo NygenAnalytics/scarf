@@ -894,22 +894,20 @@ class H5adReader:
     def consume_group(self, batch_size: int) -> Generator[coo_matrix, None, None]:
         """Returns a generator that yield chunks of data."""
         grp = self.h5[self.matrixKey]
-        s = 0
-        for ind_n in range(0, self.nCells, batch_size):
-            i = grp["indptr"][ind_n : ind_n + batch_size]
-            e = i[-1]
-            if s != 0:
-                idx = np.array([s] + list(i))
-                idx = idx - idx[0]
-            else:
-                idx = np.array(i)
+        # HDF5 caches decompressed chunks per open dataset. Opening the datasets
+        # once lets consecutive batches reuse the chunks they share.
+        data, indices, indptr = grp["data"], grp["indices"], grp["indptr"]
+        for start in range(0, self.nCells, batch_size):
+            # A batch needs one more `indptr` entry than it has rows: the
+            # entry where its last row ends.
+            idx = indptr[start : start + batch_size + 1].astype(np.int64)
+            s, e = idx[0], idx[-1]
             n = idx.shape[0] - 1
-            nidx = np.repeat(range(n), np.diff(idx).astype("int32"))
+            nidx = np.repeat(np.arange(n), np.diff(idx))
             yield coo_matrix(
-                (grp["data"][s:e], (nidx, grp["indices"][s:e])),
+                (data[s:e], (nidx, indices[s:e])),
                 shape=(n, self.nFeatures),
             )
-            s = e
 
     def consume(self, batch_size: int):
         """Returns a generator that yield chunks of data."""
