@@ -195,6 +195,21 @@ def test_feature_names_from_a_categorical_whose_categories_are_a_group(
     assert sorted(features.keys()) == ["I", "ids", "names"]
 
 
+def test_names_key_can_point_at_categories_that_are_a_group(write_h5ad, import_h5ad):
+    """A caller may pass `<column>/categories` when each feature has its own."""
+    symbols = ["Actb", "Cd3e", "Gapdh", "Lyz2", "Ms4a1", "Nkg7"]
+    path = write_h5ad(sp.csr_matrix(make_counts()), var=pd.DataFrame(index=GENE_IDS))
+    with h5py.File(path, "a") as h5:
+        write_categorical(h5["var"], "symbol", list(range(N_FEATURES)), symbols)
+
+    features = import_h5ad(path, feature_name_key="symbol/categories")[
+        "RNA/featureData"
+    ]
+
+    assert features["ids"][:].tolist() == GENE_IDS
+    assert features["names"][:].tolist() == symbols
+
+
 def test_feature_names_without_a_missing_value_keep_their_text(write_h5ad, import_h5ad):
     symbols = ["Actb", "γ-actin", "Lyz2", "Gapdh", "", "Cd3e"]
     path = write_h5ad(sp.csr_matrix(make_counts()), var=pd.DataFrame(index=GENE_IDS))
