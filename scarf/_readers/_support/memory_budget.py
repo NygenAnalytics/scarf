@@ -9,10 +9,13 @@ within a part of the budget names none, and its caller restates it in terms of
 the whole.
 """
 
+from collections.abc import Callable
 from typing import Any
 
 __all__ = [
     "MemoryBudgetError",
+    "admitted_need",
+    "refusal_words",
     "suggested_budget",
 ]
 
@@ -141,3 +144,50 @@ def _restore_memory_budget_error(
         item=item,
     )
     return error
+
+
+def refusal_words(error: MemoryBudgetError) -> str:
+    """Return the message of ``error`` without the sentences that close it with its bytes and its budget.
+
+    A step that refuses inside a larger one, such as a conversion beside the
+    data it converts, can close its own words with "It needs at least
+    {needed_bytes} bytes." The larger step keeps the words before it and
+    states the bytes of its whole budget after them, and its own refusal
+    names the budget that they need.
+    """
+    return str(error.args[0]).removesuffix(
+        f" It needs at least {error.needed_bytes} bytes."
+    )
+
+
+# The most budgets at which a step whose need grows with its budget is checked
+# before its refusal is passed on: each is at least a quarter larger than the
+# one before, so sixteen span a need 35 times the first.
+_ADMISSION_CHECKS = 16
+
+
+def admitted_need(admit: Callable[[int], object], refused: MemoryBudgetError) -> int:
+    """Return a need of the step that ``admit`` refused, whose suggested budget it passes.
+
+    ``admit(budget)`` checks the step at ``budget``, planning it but running
+    nothing, and raises :class:`MemoryBudgetError` for a budget that it
+    refuses. A step whose blocks take a share of the budget needs more at a
+    larger budget, which can pass even the headroom of
+    :func:`suggested_budget`: the step is checked at a quarter more than the
+    need that ``refused`` names, the budget that its suggested budget rounds
+    up, then at a quarter more than each need that a check names in turn,
+    and the need at which the step passes is returned, for the step's
+    refusal to name.
+
+    A step that refuses 16 such budgets in a row keeps the need that
+    ``refused`` named, as one that passes at no budget would.
+    """
+    needed = int(refused.needed_bytes)
+    for _ in range(_ADMISSION_CHECKS):
+        try:
+            admit(_with_headroom(needed))
+        except MemoryBudgetError as error:
+            needed = int(error.needed_bytes)
+        else:
+            return needed
+    return int(refused.needed_bytes)
