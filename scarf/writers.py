@@ -19,6 +19,7 @@
 """
 
 import os
+from collections.abc import Collection, Iterable, Iterator
 from typing import Any, Tuple, List, Union, Dict, Optional
 
 import numpy as np
@@ -27,6 +28,7 @@ import polars as pl
 import zarr
 from scipy.sparse import csr_matrix, coo_matrix
 
+from ._readers._text import unique_feature_identifiers
 from .readers import CrReader, H5adReader, NaboH5Reader, LoomReader, CSVReader
 from .utils import (
     controlled_compute,
@@ -91,7 +93,9 @@ def create_zarr_dataset(
 
 def dtype_fix(dtype, data: np.ndarray):
     if dtype is None or dtype == object:
-        return "U" + str(max([len(str(x)) for x in data]))
+        # At least one character wide: zarr cannot read back a text array of
+        # zero width, which values that are all empty strings would give.
+        return "U" + str(max(1, max([len(str(x)) for x in data])))
     if np.issubdtype(data.dtype, np.dtype("S")):
         try:
             adata = data.astype("U")
@@ -138,7 +142,9 @@ def create_zarr_obj_array(
         chunks = (chunk_size,)
 
     if data is not None:
-        data = np.array(data)
+        # asarray, not array: a copy of a text column of millions of cells
+        # would double the memory that writing it takes.
+        data = np.asarray(data)
         dtype = dtype_fix(dtype, data)
 
         return g.create_dataset(
@@ -161,6 +167,52 @@ def create_zarr_obj_array(
         )
 
 
+def read_zarr_obj_array(array: zarr.Array) -> np.ndarray:
+    """Returns all values of an array created by `create_zarr_obj_array`.
+
+    Releases up to 0.32.5 stored text values that were all empty strings in
+    an array of zero width (`<U0`), which zarr cannot read back. Such an array
+    is returned as empty strings.
+    """
+    if array.dtype.kind == "U" and array.dtype.itemsize == 0:
+        return np.full(array.shape, "", dtype="U1")
+    return array[:]
+
+
+def unique_feature_ids(
+    feat_ids: np.ndarray | list[str], label: str
+) -> np.ndarray | list[str]:
+    """Returns feature ids in which each repeated id is renamed.
+
+    The first occurrence of an id keeps it, and each later occurrence takes
+    the id followed by `-1`, `-2` and so on, skipping a name that is already
+    an id, as AnnData's `var_names_make_unique` does. One warning reports how
+    many ids were renamed. Applied to ids that are unique, the rule changes
+    nothing, so applying it again to its own result is safe.
+
+    Ids that are empty or missing, or that are not UTF-8 text, cannot be
+    renamed by this rule. The ids are then returned as they are, with a
+    warning that names the rows.
+
+    Args:
+        feat_ids: The feature ids of one assay.
+        label: What the ids are, for the warnings, such as
+            `Feature ids of the RNA assay`.
+
+    Returns:
+        `feat_ids` itself when no id repeats or the ids cannot be renamed.
+        Otherwise an object array with the text of every id.
+    """
+    try:
+        return unique_feature_identifiers(feat_ids, label, "make_unique")
+    except ValueError as refusal:
+        logger.warning(
+            f"{refusal}. The ids are kept as they are, and ids that repeat are "
+            "not renamed."
+        )
+        return feat_ids
+
+
 def create_zarr_count_assay(
     z: zarr.Group,
     assay_name: str,
@@ -172,6 +224,9 @@ def create_zarr_count_assay(
     dtype: str = "uint32",
 ) -> zarr.Array:
     """Creates and returns a Zarr array with name 'counts'.
+
+    Feature ids that repeat are stored with a numbered suffix, as
+    `unique_feature_ids` renames them.
 
     Args:
         z (zarr.Group):
@@ -192,6 +247,8 @@ def create_zarr_count_assay(
         g = z.create_group(f"{workspace}/{assay_name}", overwrite=True)
     g.attrs["is_assay"] = True
     g.attrs["misc"] = {}
+    # Ids that repeat break merges, which match features by id.
+    feat_ids = unique_feature_ids(feat_ids, f"Feature ids of the {assay_name} assay")
     create_zarr_obj_array(g, "featureData/ids", feat_ids)
     create_zarr_obj_array(g, "featureData/names", feat_names)
     create_zarr_obj_array(
@@ -364,6 +421,64 @@ class CrToZarr:
             )
 
 
+# Feature columns that Scarf writes itself, at import or when a DataStore opens.
+_RESERVED_FEATURE_COLUMNS = ("I", "ids", "names", "nCells", "dropOuts")
+
+
+def _reserved_cell_columns(assay_name: str) -> list[str]:
+    """Returns the cell columns that Scarf writes itself for an assay."""
+    statistics = ("nCounts", "nFeatures", "percentMito", "percentRibo")
+    return ["I", "ids", "names"] + [f"{assay_name}_{x}" for x in statistics]
+
+
+def _rename_reserved_columns(
+    columns: Iterable[tuple[str, np.ndarray]], reserved: Collection[str], table: str
+) -> Iterator[tuple[str, np.ndarray]]:
+    """Yields imported columns under names that keep Scarf's own columns intact.
+
+    A column whose name is in `reserved` is stored as `<name>_imported`, or as
+    `<name>_imported_2` and so on when that name is taken as well. Names are
+    compared ignoring case, because a directory store on a file system that
+    ignores case, as on Windows and macOS, keeps `i` and `I` in one folder.
+    Such columns are held in memory and yielded last, when the names of all
+    other columns are known.
+
+    Args:
+        columns: Pairs of column name and values, as the readers yield them.
+        reserved: Names of the columns that Scarf writes itself.
+        table: `cell` or `feature`, for the warning.
+    """
+    reserved_by_key = {name.casefold(): name for name in reserved}
+    taken = set(reserved_by_key)
+    renamed = []
+    for name, values in columns:
+        if name.casefold() in reserved_by_key:
+            renamed.append((name, values))
+        else:
+            taken.add(name.casefold())
+            yield name, values
+    for name, values in renamed:
+        new_name = f"{name}_imported"
+        n = 2
+        while new_name.casefold() in taken:
+            new_name = f"{name}_imported_{n}"
+            n += 1
+        taken.add(new_name.casefold())
+        own_name = reserved_by_key[name.casefold()]
+        if own_name == name:
+            reason = f"because Scarf writes its own '{name}' column."
+        else:
+            reason = (
+                f"because Scarf writes its own '{own_name}' column, and file "
+                "systems that ignore case, as on Windows and macOS, store both "
+                "names in one folder."
+            )
+        logger.warning(
+            f"The imported {table} column '{name}' is stored as '{new_name}', {reason}"
+        )
+        yield new_name, values
+
+
 class H5adToZarr:
     """A class for converting data in anndata's H5ad format to Zarr hierarchy.
 
@@ -422,7 +537,11 @@ class H5adToZarr:
             ids=ids,
             names=ids,
         )
-        for i, j in self.h5ad.get_cell_columns():
+        for i, j in _rename_reserved_columns(
+            self.h5ad.get_cell_columns(),
+            _reserved_cell_columns(self.assayName),
+            "cell",
+        ):
             create_zarr_obj_array(g, i, j, j.dtype)
 
     def _ini_feature_data(self):
@@ -430,9 +549,10 @@ class H5adToZarr:
             g: zarr.Group = self.z[f"{self.assayName}/featureData"]  # type: ignore
         else:
             g: zarr.Group = self.z[f"{self.workspace}/{self.assayName}/featureData"]  # type: ignore
-        for i, j in self.h5ad.get_feat_columns():
-            if i not in g:
-                create_zarr_obj_array(g, i, j, j.dtype)
+        for i, j in _rename_reserved_columns(
+            self.h5ad.get_feat_columns(), _RESERVED_FEATURE_COLUMNS, "feature"
+        ):
+            create_zarr_obj_array(g, i, j, j.dtype)
 
     def dump(self, batch_size: int = 1000) -> None:
         # TODO: add informed description to docstring
@@ -605,7 +725,11 @@ class LoomToZarr:
             ids=ids,
             names=ids,
         )
-        for i, j in self.loom.get_cell_attrs():
+        for i, j in _rename_reserved_columns(
+            self.loom.get_cell_attrs(),
+            _reserved_cell_columns(self.assayName),
+            "cell",
+        ):
             try:
                 create_zarr_obj_array(g, i, j, j.dtype)
             except UnicodeDecodeError:
@@ -616,7 +740,9 @@ class LoomToZarr:
             g: zarr.Group = self.z[f"{self.assayName}/featureData"]  # type: ignore
         else:
             g: zarr.Group = self.z[f"{self.workspace}/{self.assayName}/featureData"]  # type: ignore
-        for i, j in self.loom.get_feature_attrs():
+        for i, j in _rename_reserved_columns(
+            self.loom.get_feature_attrs(), _RESERVED_FEATURE_COLUMNS, "feature"
+        ):
             create_zarr_obj_array(g, i, j, j.dtype)
 
     def dump(self, batch_size: int = 1000) -> None:
@@ -839,11 +965,26 @@ class CSVtoZarr:
 
         store = load_count_store(self.z, self.assayName, self.workspace)
         cell_data_grp: zarr.Group = self.z["cellData"]  # type: ignore
+        # A column that carries the name of one of Scarf's own columns is
+        # stored under another name. The arrays stay in the order of the
+        # columns that the reader yields.
+        stored_names = {
+            position: name
+            for name, position in _rename_reserved_columns(
+                ((x, n) for n, x in enumerate(self.csvr.cellDataCols)),
+                _reserved_cell_columns(self.assayName),
+                "cell",
+            )
+        }
         cell_data = [
             create_zarr_obj_array(
-                cell_data_grp, name=x, data=None, dtype=y, shape=self.csvr.nCells
+                cell_data_grp,
+                name=stored_names[n],
+                data=None,
+                dtype=y,
+                shape=self.csvr.nCells,
             )
-            for x, y in zip(self.csvr.cellDataCols, self.csvr.cellDataDtypes)  # type: ignore
+            for n, y in enumerate(self.csvr.cellDataDtypes or [])
         ]
         batch_size = self.csvr.pandas_kwargs["chunksize"]
         (
@@ -1066,7 +1207,7 @@ class SubsetZarr:
             if i in ["I"] and self.resetCells:
                 create_zarr_obj_array(g, "I", [True for _ in range(n_cells)], "bool")
                 continue
-            v = cell_data[i][:][self.cellIdx]
+            v = read_zarr_obj_array(cell_data[i])[self.cellIdx]
             create_zarr_obj_array(g, i, v, dtype=v.dtype)
 
     def _prep_counts(self):
@@ -1133,7 +1274,8 @@ def to_h5ad(
     import h5py
     from dask import array as da
 
-    def save_attr(group, col, scarf_col, md):
+    def save_attr(group, col, scarf_col, md) -> bool:
+        """Writes a column and returns whether the file holds it."""
         d = md.fetch_all(scarf_col)
         d_type = d.dtype
         if np.issubdtype(d_type, np.number) or np.issubdtype(d_type, bool):
@@ -1143,7 +1285,16 @@ def to_h5ad(
         try:
             h5[group].create_dataset(col, data=d.astype(d_type))  # type: ignore
         except TypeError:
-            logger.warning(f"Dtype issue in {col}, {d.type} ({d_type})")
+            # h5py can create the dataset before it fails to write the values.
+            if col in h5[group]:
+                del h5[group][col]
+            logger.warning(
+                f"Column '{scarf_col}' is left out of `{group}` in "
+                f"{h5ad_filename}: values of dtype {d.dtype} cannot be written "
+                f"to an H5AD file."
+            )
+            return False
+        return True
 
     h5 = h5py.File(h5ad_filename, "w")
     for i in ["X", "obs", "var", "obsm"]:
@@ -1196,6 +1347,8 @@ def to_h5ad(
     for i, j in attrs.items():
         h5["X"].attrs[i] = j
 
+    # `column-order` lists the columns that were written. AnnData names the
+    # index in the `_index` attribute and refuses a column of that name.
     out_cols = []
     emb_cols = []
     if embeddings_cols is None:
@@ -1203,7 +1356,6 @@ def to_h5ad(
     for i in assay.cells.columns:
         if i == "ids":
             save_attr("obs", "_index", "ids", assay.cells)
-            out_cols.append("_index")
         else:
             is_emb = False
             if len(embeddings_cols) > 0:
@@ -1212,8 +1364,7 @@ def to_h5ad(
                         emb_cols.append(i)
                         is_emb = True
                         break
-            if is_emb is False:
-                save_attr("obs", i, i, assay.cells)
+            if is_emb is False and save_attr("obs", i, i, assay.cells):
                 out_cols.append(i)
 
     attrs = {
@@ -1229,12 +1380,10 @@ def to_h5ad(
     for i in assay.feats.columns:
         if i == "ids":
             save_attr("var", "_index", "ids", assay.feats)
-            out_cols.append("_index")
         elif i == "names":
-            save_attr("var", "gene_short_name", "names", assay.feats)
-            out_cols.append("gene_short_name")
-        else:
-            save_attr("var", i, i, assay.feats)
+            if save_attr("var", "gene_short_name", "names", assay.feats):
+                out_cols.append("gene_short_name")
+        elif save_attr("var", i, i, assay.feats):
             out_cols.append(i)
 
     attrs = {

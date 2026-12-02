@@ -4,7 +4,6 @@ Methods and classes for merging datasets
 """
 
 import os
-import re
 from collections import Counter
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -27,7 +26,11 @@ from .utils import (
     permute_into_chunks,
     tqdmbar,
 )
-from .writers import create_zarr_count_assay, create_zarr_obj_array
+from .writers import (
+    create_zarr_count_assay,
+    create_zarr_obj_array,
+    unique_feature_ids,
+)
 
 __all__ = [
     "DatasetMerge",
@@ -120,11 +123,16 @@ class AssayMerge:
             reset_cell_filter, prepend_text
         )
         self.nCells: int = self.mergedCells.shape[0]
-        self.featCollection: List[Dict[str, str]] = self._get_feat_ids(assays)
+        self.featCollection: list[dict[str, str]] = self._get_feat_ids(assays, names)
         self.feat_name_ids_same: bool = self.check_feat_ids(self.featCollection)
 
         if self.feat_name_ids_same is True:
-            self.feat_suffix: Dict[int, int] = self.get_feat_suffix()
+            # Features are matched by name. The names of each assay's features,
+            # in feature order, are the input of the three mappings below.
+            self.featNames: list[list[str]] = [
+                [str(x) for x in id_to_name.values()]
+                for id_to_name in self.featCollection
+            ]
             self.featCollection = self.update_feat_ids()
             self.featCollection_map: List[Dict[str, str]] = (
                 self.update_feat_ids_for_map()
@@ -133,6 +141,7 @@ class AssayMerge:
             self.featCollection_map: List[Dict[str, str]] = self.featCollection.copy()
 
         self.mergedFeats: pl.DataFrame = self._merge_order_feats(self.featCollection)
+        self._warn_about_feature_overlap()
         self.mergedFeats_map: pl.DataFrame = self._merge_order_feats(
             self.featCollection_map
         )
@@ -329,20 +338,38 @@ class AssayMerge:
         return ret_val_df
 
     @staticmethod
-    def _get_feat_ids(assays) -> List[Dict[str, str]]:
+    def _get_feat_ids(assays, names: list[str] | None = None) -> list[dict[str, str]]:
         """Fetches ID->names mapping of features from each assay.
+
+        Ids that repeat within an assay are renamed by the rule that import
+        applies, so a store written before import made ids unique lines up
+        with one written after.
 
         Args:
             assays: List of Assay objects
+            names: Name of the dataset of each assay, for messages.
 
         Returns:
             A list of dictionaries. Each dictionary is a id to name
             mapping for each feature in the corresponding assay
+
+        Raises:
+            ValueError: If ids of an assay repeat and cannot be renamed.
         """
         ret_val = []
-        for i in assays:
+        for n, i in enumerate(assays):
             df = i.feats.to_polars_dataframe(["names", "ids"])
-            ret_val.append(dict(zip(df["ids"].to_numpy(), df["names"].to_numpy())))
+            label = f"Feature ids of the {i.name} assay"
+            if names is not None:
+                label = f"{label} of {names[n]}"
+            ids = unique_feature_ids(df["ids"].to_numpy(), label)
+            id_to_name = dict(zip(ids, df["names"].to_numpy()))
+            if len(id_to_name) != len(ids):
+                raise ValueError(
+                    f"{label} repeat and could not be renamed, so the assay cannot "
+                    "be merged. Expected ids that are not empty."
+                )
+            ret_val.append(id_to_name)
         return ret_val
 
     def check_feat_ids(self, featCollection: List[Dict[str, str]]) -> bool:
@@ -361,101 +388,52 @@ class AssayMerge:
                 break
         return isSame
 
-    def get_feat_suffix(self) -> Dict[int, int]:
-        """
-        Get the suffix of the feature ids.
-        """
-        feat_suffix = {}
-        for i, dict_ in enumerate(self.featCollection):
-            keys = np.array(list(dict_.keys()))
-            ends_0 = np.array([x.endswith("_0") for x in keys]).sum()
-            ends_1 = np.array([x.endswith("_1") for x in keys]).sum()
-            ends_2 = np.array([x.endswith("_2") for x in keys]).sum()
-            if ends_0 > 0:
-                feat_suffix[i] = 0
-            elif ends_1 > 0:
-                feat_suffix[i] = 1
-            elif ends_0 > 0 and ends_1 > 0:
-                feat_suffix[i] = 0
-            elif ends_2 > 0:
-                raise ValueError(
-                    "Feature Numbering starts with 2, this is erroneous. Kindly check the data"
-                )
-            else:
-                feat_suffix[i] = -1
-        return feat_suffix
-
     def update_feat_ids(self) -> List[Dict[str, str]]:
-        """
-        Update the feature ids in case of same feature names and ids.
+        """Gives each feature of each assay its own key for a merge by name.
+
+        The key of a feature is its name. When a name repeats within an assay,
+        its first feature keeps the name and each later one takes the name
+        followed by `_1`, `_2` and so on, skipping a key that the assay
+        already uses. The keys only tell the features of one assay apart while
+        the counts are written. The merged assay stores the names.
 
         Returns:
-            `List[Dict[str, str]]`: List of dictionaries containing the updated feature ids for the merged assay.
-
-        This function updates the feature ids for the merged assay in case the feature names and ids are the same in the assays.
-        This function will generate a new feature id and name for the duplicate feature names and ids.
-        We will append a numeric suffix to the feature ids to make them unique. We use this later to map multiple feature ids to a single feature id.
+            For each assay, a dictionary that maps the key of each feature to
+            itself, in feature order.
         """
-        pattern = re.compile(r"_\d+$")
-        # feat_suffix = self.get_feat_suffix()
-        vals = np.array(list(self.feat_suffix.values()))
-        vals = vals[vals > -1]
-        min_val = vals.min() if len(vals) > 0 else 0
         new_featCollection = []
-        for i, dict_ in enumerate(self.featCollection):
-            in_dict = {}
-            counter = Counter(dict_.values())
-            if self.feat_suffix[i] == -1:
-                sum_counter = {x: 0 for x in np.unique(list(dict_.values()))}
-                # Update all values from 'val' to 'val_{min}'
-                for _, val in dict_.items():
-                    if counter[val] == 1:  # Unique value
-                        in_dict[val] = val
-                    else:  # Multiple values -- update
-                        updated_val = f"{val}_{min_val+sum_counter[val]}"
-                        in_dict[updated_val] = updated_val
-                    sum_counter[val] += 1
-            else:
-                for _, val in dict_.items():
-                    # check if the value ends with a number
-                    if pattern.search(val):
-                        num = int(val.split("_")[-1])
-                        # replace the number with min_val
-                        updated_val = pattern.sub(
-                            f"_{min_val-self.feat_suffix[i]+num}", val
-                        )
-                        in_dict[updated_val] = updated_val
-                    else:
-                        updated_val = f"{val}"  # _{min_val}"
-                        in_dict[updated_val] = updated_val
-            new_featCollection.append(in_dict)
+        for names in self.featNames:
+            keys: dict[str, str] = {}
+            taken = set(names)
+            # The next suffix to try for each name that was seen. Suffixes
+            # below it are taken, so the search never starts again from 1.
+            next_suffix: dict[str, int] = {}
+            for name in names:
+                key = name
+                if name in next_suffix:
+                    n = next_suffix[name]
+                    while f"{name}_{n}" in taken:
+                        n += 1
+                    key = f"{name}_{n}"
+                    taken.add(key)
+                    next_suffix[name] = n + 1
+                else:
+                    next_suffix[name] = 1
+                keys[key] = key
+            new_featCollection.append(keys)
         return new_featCollection
 
     def update_feat_ids_for_map(self) -> List[Dict[str, str]]:
-        """
-        Get the updated feature ids mapping for the merged assay in case of same feature names and ids.
+        """Returns the feature names of each assay, once each, for a merge by name.
+
+        Features of one assay that share a name become one merged feature, and
+        their counts add up. Names are compared as they are written, so
+        `Hashtag_1` and `Hashtag_2` are two features.
 
         Returns:
-            `List[Dict[str, str]]`: List of dictionaries containing the updated feature ids for the merged assay.
-
-        This function updates the feature ids for the merged assay in case the feature names and ids are the same in the assays.
-        This function will remove the numeric suffix from the feature ids and update them with the feature names.
+            For each assay, a dictionary that maps each feature name to itself.
         """
-        pattern = re.compile(r"_\d+$")
-        new_featCollection = []
-        for dict_ in self.featCollection:
-            in_dict = {}
-            for x in dict_.values():
-                # check if the value ends with a number
-                if pattern.search(x):
-                    val = x.split("_")[:-1]
-                    val = "_".join(val)
-                    if val not in in_dict:
-                        in_dict[val] = val
-                else:
-                    in_dict[x] = x
-            new_featCollection.append(in_dict)
-        return new_featCollection
+        return [{name: name for name in names} for names in self.featNames]
 
     def _merge_order_feats(self, FeatCollection) -> pl.DataFrame:
         """Merge features from all the assays and determine their order.
@@ -474,16 +452,30 @@ class AssayMerge:
                 "ids": list(union_set.keys()),
             }
         )
-
-        r = ret_val.shape[0] / sum([x.feats.N for x in self.assays])
-        if r == 1:
-            raise ValueError(
-                "No overlapping features found! Will not merge the files. Please check the features ids "
-                " are comparable across the assays"
-            )
-        if r > 0.9:
-            logger.warning("The number overlapping features is very low.")
         return ret_val
+
+    def _warn_about_feature_overlap(self) -> None:
+        """Warns when the merged assays share few of their feature ids or none.
+
+        Assays without shared ids are merged all the same, as panels of
+        hashtags or antibodies often differ between datasets. The merged assay
+        holds the features of all of them, and a cell has zeros for the
+        features that its own assay lacks.
+        """
+        if len(self.assays) < 2:
+            return
+        # The number of assays that hold each feature, as the merge matches them.
+        n_assays = Counter(i for ids in self.featCollection_map for i in ids)
+        r = self.mergedFeats.shape[0] / sum([x.feats.N for x in self.assays])
+        if max(n_assays.values(), default=1) == 1:
+            logger.warning(
+                f"The {self.merge_assay_name} assays of {', '.join(self.names)} "
+                f"share no feature ids. The merged {self.merge_assay_name} assay "
+                f"holds the features of all of them, and each cell has zeros for "
+                f"the features that its own assay lacks."
+            )
+        elif r > 0.9:
+            logger.warning("The number overlapping features is very low.")
 
     def _ref_order_feat_idx(self) -> List[np.ndarray]:
         ret_val = []
@@ -497,30 +489,19 @@ class AssayMerge:
         return ret_val
 
     def _ref_order_feat_idx_map(self) -> List[np.ndarray]:
-        """
-        Get the order of the features in the merged assay.
+        """Returns, for each assay, the merged feature that each of its features goes to.
 
-        Returns:
-            `List[np.ndarray]`: List of numpy arrays containing the order of the features in the merged assay.
-
-        This function returns the order of the features in the merged assay. The order is determined by the feature
+        Used when features are matched by name. Features of one assay that
+        share a name go to the same merged feature.
         """
-        featorder = []
         names_to_idx = self.mergedFeats_map.select(["names", "idx"]).to_dict(
             as_series=False
         )
         name_to_idx_dict = dict(zip(names_to_idx["names"], names_to_idx["idx"]))
-        pattern = re.compile(r"_\d+$")
-        for dict_ in self.featCollection:
-            vals = []
-            values_list = []
-            for val in dict_.values():
-                if pattern.search(val):
-                    val = "_".join(val.split("_")[:-1])  # Remove the numeric suffix.
-                values_list.append(val)
-            vals = [name_to_idx_dict[name] for name in values_list]
-            featorder.append(np.array(vals))
-        return featorder
+        return [
+            np.array([name_to_idx_dict[name] for name in names])
+            for names in self.featNames
+        ]
 
     def _use_existing_zarr(
         self, zarr_loc: ZARRLOC, merge_assay_name, overwrite

@@ -249,9 +249,14 @@ class AnnStream:
         try:
             self._pca.partial_fit(i, check_input=False)
         except LinAlgError:
+            if getattr(self._pca, "components_", None) is None:
+                # No batch was fitted, so there are no components to keep.
+                # scikit-learn sets `components_` to None before the first
+                # decomposition, so the attribute exists after a failure.
+                raise
             logger.warning(
-                "{i.shape[0]} samples were not used in PCA fitting due to LinAlgError",
-                flush=True,
+                f"The last batch of {i.shape[0]} cells was not used to fit the "
+                "PCA, because its decomposition raised a LinAlgError."
             )
         self.loadings = self._pca.components_[:-1, :].T
 
