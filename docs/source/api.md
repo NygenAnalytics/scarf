@@ -84,6 +84,17 @@
     :members:
 ```
 
+### Seurat (RDS) reader
+```{eval-rst}
+.. autoclass:: scarf.readers.SeuratReader
+    :members:
+```
+
+### Seurat (RDS) inspection
+```{eval-rst}
+.. autofunction:: scarf.readers.inspect_seurat
+```
+
 ### Nabo H5 reader
 ```{eval-rst}
 .. autoclass:: scarf.readers.NaboH5Reader
@@ -113,6 +124,12 @@
 ### Loom to Zarr
 ```{eval-rst}
 .. autoclass:: scarf.writers.LoomToZarr
+    :members:
+```
+
+### Seurat (RDS) to Zarr
+```{eval-rst}
+.. autoclass:: scarf.writers.SeuratToZarr
     :members:
 ```
 
