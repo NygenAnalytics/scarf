@@ -67,9 +67,52 @@
 ```
 
 ### Cellranger directory (MTX) reader
+
+Import a count matrix in Matrix Market format with `CrDirReader`, which takes the directory that holds the matrix and its tables of features and barcodes.
+
+```python
+import scarf
+
+reader = scarf.CrDirReader("filtered_feature_bc_matrix")
+scarf.CrToZarr(reader, zarr_loc="pbmc.zarr").dump()
+```
+
+The reader finds these files, each plain or gzip-compressed:
+
+| Matrix | Features | Barcodes | Written by |
+|---|---|---|---|
+| `matrix.mtx` | `features.tsv` or `genes.tsv` | `barcodes.tsv` | Cell Ranger |
+| `matrix.mtx` | `peaks.bed` | `barcodes.tsv` | Cell Ranger ATAC |
+| `<prefix>matrix.mtx` | `<prefix>features.tsv`, `<prefix>genes.tsv` or `<prefix>peaks.bed` | `<prefix>barcodes.tsv` | either of them, renamed with a shared prefix such as `GSM1_` |
+| `count_matrix.mtx` or `DGE.mtx` | `all_genes.csv` or `genes.csv` | `cell_metadata.csv` | Parse Biosciences |
+
+The names without a prefix are looked for first, and other files in the directory are ignored. A directory that holds none of them must hold exactly one matrix of the last two rows.
+
+The entries of the matrix may come in any order, such as the order by feature that `scipy.io.mmwrite` writes. A barcode without entries is a cell without counts, and entries that repeat a feature and a barcode are summed. A matrix whose entries are not grouped by barcode is first sorted into temporary files in the temporary directory of the system, which take 6 to 8 bytes for each entry and are removed when the import ends.
+
+The reader raises a `ValueError` that names the file when the matrix holds another number of entries than it declares, when an entry lies outside the matrix, and when a table is not UTF-8 text.
+
 ```{eval-rst}
 .. autoclass:: scarf.readers.CrDirReader
     :members:
+    :show-inheritance:
+```
+
+### Matrix Market (MTX) reader
+
+`MtxReader` reads a matrix and two tables that are named, wherever they are. `CrDirReader` is a `MtxReader` that finds the three files in a directory, so the methods below are also those of `CrDirReader`.
+
+```python
+import scarf
+
+reader = scarf.MtxReader("counts.mtx.gz", "genes.tsv", "cells.tsv")
+scarf.CrToZarr(reader, zarr_loc="counts.zarr").dump()
+```
+
+```{eval-rst}
+.. autoclass:: scarf.readers.MtxReader
+    :members:
+    :show-inheritance:
 ```
 
 ### H5ad (Anndata) reader
