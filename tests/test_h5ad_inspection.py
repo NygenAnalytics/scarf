@@ -1578,9 +1578,11 @@ _NO_FEATURE_COLUMN = ", and no other column holds text feature IDs or names"
             id="no-feature-index",
         ),
         pytest.param(
-            # Unique integer and text IDs need no warning.
+            # Unique integers are the cell IDs, which an import stores as
+            # numbers where other stores hold text.
             {"obs/_index": np.array([5, 6, 7, 8])},
-            None,
+            "The cell IDs in the obs index '_index' are integers. An import "
+            "stores them as numbers, not as text",
             ("_index", "_index"),
             id="integer-cell-ids",
         ),

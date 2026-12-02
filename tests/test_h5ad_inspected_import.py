@@ -514,6 +514,40 @@ def test_cell_ids_that_are_numbers_are_stored_as_they_are(
     assert stored["cells"].tolist() == [0.5, 1.5, 2.5, 3.5]
 
 
+@pytest.mark.parametrize(
+    ("members", "said"),
+    [
+        (
+            {
+                "obs/_index": np.array([b"dup"] * 4),
+                "obs/barcode": np.array([1000, 1001, 1002, 1003], dtype=np.int64),
+            },
+            "The cell IDs in the obs column 'barcode' are integers",
+        ),
+        (
+            {"obs/_index": np.array([1000, 1001, 1002, 1003], dtype=np.uint32)},
+            "The cell IDs in the obs index '_index' are integers",
+        ),
+    ],
+    ids=["column", "index"],
+)
+def test_integer_cell_ids_are_stored_as_numbers_with_a_warning(
+    tmp_path, scarf_warnings, members, said
+) -> None:
+    path = _h5ad_with(tmp_path / "integers.h5ad", members)
+
+    inspection = inspect_h5ad(path)
+    assert [w for w in scarf_warnings if "are integers" in w] == [
+        f"{said}. An import stores them as numbers, not as text"
+    ]
+    stored = import_reader(H5adReader.from_inspect(inspection), tmp_path / "i.zarr")
+    ids = stored["cellData/ids"][:]
+    # The IDs are stored as the file holds them, as before the warning.
+    assert ids.dtype.kind in "iu"
+    assert ids.tolist() == [1000, 1001, 1002, 1003]
+    assert stored["RNA/featureData/ids"][:].tolist() == ["g0", "g1", "g2"]
+
+
 def test_repeated_cell_ids_are_stored_as_they_are_and_feature_ids_renamed(
     tmp_path, scarf_warnings
 ) -> None:

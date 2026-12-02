@@ -586,6 +586,22 @@ def _warn_of_missing_ids(
         )
 
 
+def _warn_of_numeric_cell_ids(
+    values: np.ndarray | None, key: str, *, table: str, index: bool
+) -> None:
+    """Warn that the cell IDs that inspection chose are integers.
+
+    An import stores the cell IDs as the file holds them, so a store of such
+    IDs holds numbers where cell IDs are text in other stores.
+    """
+    if values is not None and values.dtype.kind in "iu":
+        kind = "index" if index else "column"
+        logger.warning(
+            f"The cell IDs in the {table} {kind} {key!r} are integers. An import "
+            "stores them as numbers, not as text"
+        )
+
+
 def _index_warning(
     values: np.ndarray | None,
     index: str,
@@ -645,6 +661,7 @@ def _find_cell_ids(
     index_values = None if index is None else _read_column(node, index)
     if index is not None and _is_identifier_column(index_values, n_cells):
         _warn_of_missing_ids(index_values, index, table=table, item="cell", index=True)
+        _warn_of_numeric_cell_ids(index_values, index, table=table, index=True)
         return index
     normalized = {name.lower(): name for name in names}
     for preferred in _CELL_ID_KEYS:
@@ -654,6 +671,7 @@ def _find_cell_ids(
             _warn_of_missing_ids(
                 values, name, table=table, item="cell", index=name == index
             )
+            _warn_of_numeric_cell_ids(values, name, table=table, index=name == index)
             return name
 
     # Other columns hold IDs only as text: a column of distinct numbers, such
