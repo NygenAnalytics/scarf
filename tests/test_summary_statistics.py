@@ -38,8 +38,8 @@ N_CELLS = 14
 CHUNKS = (4, 3)
 # 4 row chunks and 4 column chunks; the last of each reaches past the matrix
 ALL_CHUNKS = sorted(f"{i}.{j}" for i in range(4) for j in range(4))
-# numpy counts in the integer of the platform, which numpy 1.26 makes 32 bits
-# wide on Windows
+# numpy counts in its default integer, which numpy 1.26 makes 32 bits wide on
+# Windows
 COUNT_DTYPE = np.zeros(1, dtype=bool).sum().dtype
 
 

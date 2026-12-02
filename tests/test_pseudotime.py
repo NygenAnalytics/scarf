@@ -881,7 +881,7 @@ def test_marker_search_leaves_out_cells_without_pseudotime(trajectory):
 
 
 def aggregate(ds, cell_key, cluster_label):
-    """Aggregates with the arguments the platform passes, in sizes that fit 24 scored cells."""
+    """Aggregates with typical arguments, in sizes that fit 24 scored cells."""
     ds.run_pseudotime_aggregation(
         from_assay="RNA",
         cell_key=cell_key,
@@ -958,7 +958,7 @@ def test_aggregation_without_missing_pseudotime_keeps_its_stored_hashes(trajecto
 
 
 def test_scoring_then_aggregation_of_a_split_trajectory(tmp_path):
-    # The calls the platform makes for a trajectory
+    # The calls of a trajectory analysis
     ds, _ = trajectory_store(tmp_path / "trajectory.zarr")
     vector = np.zeros(len(SELECTED))
     vector[0], vector[23] = -1, 1
