@@ -1367,6 +1367,118 @@ def test_rewriting_a_split_bucket_keeps_the_order_of_duplicates(tmp_path):
         store.close()
 
 
+# Sources whose whole, non-negative values narrow to an unsigned dtype that
+# NumPy promotes, joined with the source dtype, to a wider dtype: uint8 with
+# int8 gives int16, uint16 with int16 gives int32, uint32 with int32 gives
+# int64, and uint64 with int64 or uint32 with float32 gives float64. The
+# float64 source joins with every narrowed dtype as float64 and pins the case
+# that needs no cast.
+NARROWED_BESIDE_SOURCE_VALUES = {
+    "int8": (np.int8, 100, -1),
+    "int16": (np.int16, 300, -1),
+    "int32": (np.int32, 70_000, -1),
+    "int64": (np.int64, 2**33, -1),
+    "float32": (np.float32, 70_000.0, 0.5),
+    "float64": (np.float64, 70_000.0, 0.5),
+}
+
+
+@pytest.mark.parametrize(
+    "dtype, whole, other",
+    NARROWED_BESIDE_SOURCE_VALUES.values(),
+    ids=NARROWED_BESIDE_SOURCE_VALUES.keys(),
+)
+def test_a_split_band_joins_blocks_whose_values_were_stored_in_different_dtypes(
+    tmp_path, dtype, whole, other
+):
+    n_columns = 64
+    columns = np.arange(8)
+    # Rows 0 and 1 share a band once the bucket is split, and row 2, with 60
+    # entries, reads alone.
+    store = _loose_store(
+        tmp_path,
+        (3, n_columns),
+        dtype,
+        bucket_rows=3,
+        split_bytes=_sparse._bucket_bytes(40, 40, 2, np.dtype(dtype).itemsize, True),
+    )
+    try:
+        # Row 0 is the only block of the owner's file, and its whole values
+        # are stored in an unsigned dtype.
+        store.append_entries(np.zeros(8, np.int64), columns, np.full(8, whole, dtype))
+        # A second writer's file holds a block of its own, whose values keep
+        # the source dtype.
+        writer = SparseRowStore.open(store.directory, part=1, buffer_bytes=4096)
+        writer.append_entries(np.ones(8, np.int64), columns, np.full(8, other, dtype))
+        writer.append_entries(
+            np.full(60, 2, np.int64), np.arange(60), np.full(60, other, dtype)
+        )
+        writer.finish()
+        store.finalize()
+        assert store.bucket_starts.tolist() == [0, 2, 3]
+        expected = np.zeros((3, n_columns), dtype=dtype)
+        expected[0, :8] = whole
+        expected[1, :8] = other
+        expected[2, :60] = other
+        found = store.read(0, 3)
+        assert found.dtype == np.dtype(dtype)
+        np.testing.assert_array_equal(found.toarray(), expected)
+    finally:
+        store.close()
+
+
+def test_a_split_band_joins_blocks_of_one_writer_stored_in_different_dtypes(tmp_path):
+    n_columns = 256
+    wide = np.arange(200)
+    # Rows 0 and 1 share a band once the bucket is split, and row 2 reads alone.
+    store = _loose_store(
+        tmp_path,
+        (3, n_columns),
+        np.float32,
+        bucket_rows=3,
+        buffer_bytes=4096,
+        split_bytes=_sparse._bucket_bytes(40, 40, 2, 4, True),
+    )
+    try:
+        # Row 0 waits with 80 pending bytes. Row 2 adds 1616, which passes the
+        # 1024 that this buffer keeps pending and the 1024 of one block, so
+        # each row is written as a block of its own: row 0 as uint32 values
+        # and row 2 as float32.
+        store.append_entries(
+            np.zeros(8, np.int64), np.arange(8), np.full(8, 70_000.0, np.float32)
+        )
+        store.append_entries(
+            np.full(200, 2, np.int64), wide, np.full(200, 0.25, np.float32)
+        )
+        # Row 1 is written when the store is finalized, as float32 values.
+        store.append_entries(
+            np.ones(8, np.int64), np.arange(8), np.full(8, 0.5, np.float32)
+        )
+        folder = store.directory / "rows-000000000000"
+        with (folder / "part-0000.bin").open("rb") as stream:
+            written = [
+                block.values.dtype
+                for block in _sparse._read_blocks(
+                    stream,
+                    size=(folder / "part-0000.bin").stat().st_size,
+                    path=folder / "part-0000.bin",
+                    source_dtype=np.dtype(np.float32),
+                    n_columns=n_columns,
+                    bucket_rows=3,
+                )
+            ]
+        assert written == [np.uint32, np.float32]
+        store.finalize()
+        assert store.bucket_starts.tolist() == [0, 2, 3]
+        expected = np.zeros((3, n_columns), dtype=np.float32)
+        expected[0, :8] = 70_000.0
+        expected[1, :8] = 0.5
+        expected[2, :200] = 0.25
+        np.testing.assert_array_equal(store.read(0, 3).toarray(), expected)
+    finally:
+        store.close()
+
+
 def test_stable_order_matches_numpy_for_every_key_width():
     rng = np.random.default_rng(0)
     edges = np.array([0, 2**16 - 1, 2**16, 2**32 - 1, 2**32, 2**40 - 1])

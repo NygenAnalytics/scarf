@@ -1346,7 +1346,14 @@ class SparseRowStore:
                             block.indices
                             if self._ragged
                             else block.indices[entry_keep],
-                            block.values[entry_keep],
+                            # A block is read in the dtype that its values
+                            # were stored in, and a band joins pieces of
+                            # several blocks, which NumPy would promote to a
+                            # dtype that is neither. The source dtype holds
+                            # every stored value exactly.
+                            block.values[entry_keep].astype(
+                                self._sourceDtype, copy=False
+                            ),
                         ),
                     )
                 del block
