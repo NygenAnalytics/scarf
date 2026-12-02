@@ -149,8 +149,8 @@ def test_columns_without_reserved_names_keep_their_names(
         {
             "n_counts": x.sum(axis=1),
             "RNA_nCounts_raw": [7.0] * N_CELLS,
-            "i": [False] * N_CELLS,
-            "Names": np.arange(N_CELLS),
+            "Id": [False] * N_CELLS,
+            "names_short": np.arange(N_CELLS),
         },
         index=CELL_IDS,
     )
@@ -168,9 +168,71 @@ def test_columns_without_reserved_names_keep_their_names(
     assert sorted(store["RNA/featureData"].keys()) == sorted(
         ["I", "ids", "names", *var.columns]
     )
-    assert store["cellData/i"][:].tolist() == [False] * N_CELLS
+    assert store["cellData/Id"][:].tolist() == [False] * N_CELLS
     assert store["cellData/I"][:].tolist() == [True] * N_CELLS
     assert not [message for message in scarf_warnings if "_imported" in message]
+
+
+def test_reserved_names_in_another_case_are_renamed(
+    write_h5ad, import_h5ad, scarf_warnings
+):
+    """`i` and `I` share one folder of a store on Windows and macOS file systems."""
+    x = make_counts()
+    imported_cells = {
+        "i": [False] * N_CELLS,
+        "Names": [f"nm{i}" for i in range(N_CELLS)],
+        "rna_ncounts": [7.0] * N_CELLS,
+        "i_imported": np.arange(N_CELLS).tolist(),
+    }
+    obs = pd.DataFrame(imported_cells, index=CELL_IDS)
+    var = pd.DataFrame(
+        {"NCELLS": [99.0] * N_FEATURES, "Ids": [f"v{i}" for i in range(N_FEATURES)]},
+        index=GENES,
+    )
+    path = write_h5ad(sp.csr_matrix(x), obs=obs, var=var)
+
+    store = import_h5ad(path, batch_size=BATCH_SIZE)
+
+    cells = store["cellData"]
+    assert sorted(cells.keys()) == sorted(
+        [
+            "I",
+            "ids",
+            "names",
+            "i_imported",
+            "i_imported_2",
+            "Names_imported",
+            "rna_ncounts_imported",
+        ]
+    )
+    assert cells["I"][:].tolist() == [True] * N_CELLS
+    assert cells["names"][:].tolist() == CELL_IDS
+    assert cells["i_imported"][:].tolist() == list(range(N_CELLS))
+    assert cells["i_imported_2"][:].tolist() == [False] * N_CELLS
+    assert cells["Names_imported"][:].tolist() == imported_cells["Names"]
+    assert cells["rna_ncounts_imported"][:].tolist() == [7.0] * N_CELLS
+    features = store["RNA/featureData"]
+    assert sorted(features.keys()) == sorted(
+        ["I", "ids", "names", "NCELLS_imported", "Ids_imported"]
+    )
+    assert features["ids"][:].tolist() == GENES
+    assert features["NCELLS_imported"][:].tolist() == [99.0] * N_FEATURES
+    for name, new_name, own_name in [
+        ("i", "i_imported_2", "I"),
+        ("Names", "Names_imported", "names"),
+        ("rna_ncounts", "rna_ncounts_imported", "RNA_nCounts"),
+        ("NCELLS", "NCELLS_imported", "nCells"),
+        ("Ids", "Ids_imported", "ids"),
+    ]:
+        messages = rename_warnings(scarf_warnings, name, new_name)
+        assert len(messages) == 1, name
+        assert f"its own '{own_name}' column" in messages[0], name
+        assert "ignore case" in messages[0], name
+
+    ds = open_datastore(store)
+    assert ds.cells.fetch_all("I").sum() == N_CELLS
+    np.testing.assert_array_equal(ds.cells.fetch_all("RNA_nCounts"), x.sum(axis=1))
+    np.testing.assert_array_equal(ds.RNA.feats.fetch_all("nCells"), (x > 0).sum(axis=0))
 
 
 def test_reserved_column_takes_the_next_free_name(
@@ -403,17 +465,17 @@ def test_csv_cell_columns_without_reserved_names_keep_their_names(
     x = make_counts().astype(np.int64)
     table = pd.DataFrame(x, columns=GENES)
     table.insert(0, "batch", np.arange(N_CELLS) % 3)
-    table["i"] = np.arange(N_CELLS) % 2
+    table["group"] = np.arange(N_CELLS) % 2
     table["score"] = np.arange(N_CELLS) / 4
 
-    store = import_csv(tmp_path, table, cell_data_cols=["batch", "i", "score"])
+    store = import_csv(tmp_path, table, cell_data_cols=["batch", "group", "score"])
 
     cells = store["cellData"]
-    assert sorted(cells.keys()) == ["I", "batch", "i", "ids", "names", "score"]
+    assert sorted(cells.keys()) == ["I", "batch", "group", "ids", "names", "score"]
     assert cells["I"][:].tolist() == [True] * N_CELLS
     assert cells["batch"][:].tolist() == [i % 3 for i in range(N_CELLS)]
     assert cells["batch"].dtype == np.dtype("int64")
-    assert cells["i"][:].tolist() == [i % 2 for i in range(N_CELLS)]
+    assert cells["group"][:].tolist() == [i % 2 for i in range(N_CELLS)]
     assert cells["score"][:].tolist() == [i / 4 for i in range(N_CELLS)]
     assert cells["score"].dtype == np.dtype("float64")
     assert not [message for message in scarf_warnings if "_imported" in message]

@@ -437,33 +437,44 @@ def _rename_reserved_columns(
     """Yields imported columns under names that keep Scarf's own columns intact.
 
     A column whose name is in `reserved` is stored as `<name>_imported`, or as
-    `<name>_imported_2` and so on when that name is taken as well. Such columns
-    are held in memory and yielded last, when the names of all other columns
-    are known.
+    `<name>_imported_2` and so on when that name is taken as well. Names are
+    compared ignoring case, because a directory store on a file system that
+    ignores case, as on Windows and macOS, keeps `i` and `I` in one folder.
+    Such columns are held in memory and yielded last, when the names of all
+    other columns are known.
 
     Args:
         columns: Pairs of column name and values, as the readers yield them.
         reserved: Names of the columns that Scarf writes itself.
         table: `cell` or `feature`, for the warning.
     """
-    taken = set(reserved)
+    reserved_by_key = {name.casefold(): name for name in reserved}
+    taken = set(reserved_by_key)
     renamed = []
     for name, values in columns:
-        if name in reserved:
+        if name.casefold() in reserved_by_key:
             renamed.append((name, values))
         else:
-            taken.add(name)
+            taken.add(name.casefold())
             yield name, values
     for name, values in renamed:
         new_name = f"{name}_imported"
         n = 2
-        while new_name in taken:
+        while new_name.casefold() in taken:
             new_name = f"{name}_imported_{n}"
             n += 1
-        taken.add(new_name)
+        taken.add(new_name.casefold())
+        own_name = reserved_by_key[name.casefold()]
+        if own_name == name:
+            reason = f"because Scarf writes its own '{name}' column."
+        else:
+            reason = (
+                f"because Scarf writes its own '{own_name}' column, and file "
+                "systems that ignore case, as on Windows and macOS, store both "
+                "names in one folder."
+            )
         logger.warning(
-            f"The imported {table} column '{name}' is stored as '{new_name}', "
-            f"because Scarf writes its own '{name}' column."
+            f"The imported {table} column '{name}' is stored as '{new_name}', {reason}"
         )
         yield new_name, values
 
