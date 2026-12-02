@@ -567,21 +567,23 @@ class MetaData:
         return df
 
     def grep(self, pattern: str, only_valid=False) -> List[str]:
-        """
+        """Finds the names that a regular expression matches.
+
+        The pattern is matched from the start of each name and ignores case.
+        The pattern is used as given, so escapes such as `\\d` keep their meaning.
 
         Args:
-            pattern:
-            only_valid:
+            pattern: A regular expression.
+            only_valid: If True, only the names that are active under key `I` are searched.
 
         Returns:
-
+            The matched names in upper case, sorted and without duplicates.
         """
-        names = np.array(list(map(str.upper, self.fetch_all("names"))))
+        names = self.fetch_all("names")
         if only_valid:
             names = names[self.active_index("I")]
-        return sorted(
-            set([x for x in names if re.match(pattern.upper(), x) is not None])
-        )
+        regex = re.compile(pattern, re.IGNORECASE)
+        return sorted({x.upper() for x in names if regex.match(x) is not None})
 
     def remove_trend(
         self,

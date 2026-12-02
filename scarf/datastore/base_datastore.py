@@ -4,7 +4,7 @@ import numpy as np
 import zarr
 from loguru import logger
 
-from ..assay import RNAassay, ATACassay, ADTassay, Assay
+from ..assay import RNAassay, ATACassay, ADTassay, Assay, cells_per_feature
 from ..metadata import MetaData
 from ..utils import show_dask_progress, controlled_compute, load_zarr, ZARRLOC
 
@@ -60,8 +60,13 @@ class BaseDataStore:
                                will be filtered out.
         min_cells_per_feature: Minimum number of cells where a feature has a non-zero value. Genes with values
                                less than this will be filtered out
-        mito_pattern: Regex pattern to capture mitochondrial genes (default: 'MT-')
-        ribo_pattern: Regex pattern to capture ribosomal genes (default: 'RPS|RPL|MRPS|MRPL')
+        mito_pattern: Regex pattern to capture mitochondrial genes. The pattern is matched from the start of each
+                      gene name and ignores case. With None (the default), the percentMito values and the pattern
+                      saved in the Zarr file are kept, and a file without them uses '^MT-', which matches human
+                      'MT-' and mouse 'mt-' genes. A pattern that differs from the saved one recomputes the
+                      values. An empty string skips the calculation.
+        ribo_pattern: Regex pattern to capture ribosomal genes. It is handled like `mito_pattern` and saved as
+                      percentRibo. A file without saved values uses 'RPS|RPL|MRPS|MRPL'.
         nthreads: Number of maximum threads to use in all multi-threaded functions
         zarr_mode: For read-write mode use r+' or for read-only use 'r' (Default value: 'r+')
         synchronizer: Used as `synchronizer` parameter when opening the Zarr file. Please refer to this page for
@@ -263,10 +268,12 @@ class BaseDataStore:
                 else:
                     z_attrs[i] = assay_name
                     logger.debug(f"Setting assay {i} to assay type: {assay.__name__}")
+            # nCells of each assay is left to `_ini_cell_props`, which computes
+            # it in the same pass over the counts as the cell statistics.
             setattr(
                 self,
                 i,
-                assay(
+                assay._without_feature_props(
                     z=self.z,
                     workspace=self.workspace,
                     name=i,
@@ -330,26 +337,97 @@ class BaseDataStore:
         """This function is called on class initialization. For each assay, it
         calculates per-cell statistics i.e. nCounts, nFeatures, percentMito and
         percentRibo. These statistics are then populated into the cell metadata
-        table.
+        table. The statistics of an assay that are missing, and its nCells
+        when `_load_assays` left it out, are computed with one call, so the
+        counts of the assay are read once.
 
         Args:
             min_features: Minimum features that a cell must have non-zero value before being filtered out.
-            mito_pattern: Regex pattern for identification of mitochondrial genes.
-            ribo_pattern: Regex pattern for identification of ribosomal genes.
+            mito_pattern: Regex pattern for identification of mitochondrial genes. None keeps the values saved
+                          with an earlier pattern and uses '^MT-' when nothing is saved. An empty string skips
+                          the calculation.
+            ribo_pattern: Regex pattern for identification of ribosomal genes. None keeps the values saved with
+                          an earlier pattern and uses 'RPS|RPL|MRPS|MRPL' when nothing is saved. An empty string
+                          skips the calculation.
 
         Returns:
         """
         for from_assay in self.assay_names:
             assay = self._get_assay(from_assay)
 
-            var_name = from_assay + "_nCounts"
-            if var_name not in self.cells.columns:
-                n_c = show_dask_progress(
-                    assay.rawData.sum(axis=1),
-                    f"({from_assay}) Computing nCounts",
-                    self.nthreads,
+            # The arrays to compute for this assay, by the name that the
+            # progress bar shows
+            lazy = {}
+            n_cells_pending = assay._feature_props_pending()
+            n_counts_pending = from_assay + "_nCounts" not in self.cells.columns
+            n_feats_pending = from_assay + "_nFeatures" not in self.cells.columns
+            if n_cells_pending or n_counts_pending or n_feats_pending:
+                # These statistics read the whole matrix, so the pass reads
+                # several stored chunks per task. Sums of float counts along
+                # features keep the stored chunks, which fixes their rounding.
+                counts = assay._wide_raw_data()
+                counts_for_cell_sums = assay._in_stored_column_chunks(counts)
+                if n_cells_pending:
+                    lazy["nCells"] = cells_per_feature(counts)
+                if n_counts_pending:
+                    lazy["nCounts"] = counts_for_cell_sums.sum(axis=1)
+                if n_feats_pending:
+                    lazy["nFeatures"] = (counts > 0).sum(axis=1)
+            else:
+                # Percentages alone read only the chunks of their features
+                counts_for_cell_sums = assay.rawData
+
+            # Pattern and feature indices of each percentage to compute or to
+            # save without values
+            percent_features = {}
+            if type(assay) == RNAassay:
+                for pattern, default_pattern, arg_name, suffix in (
+                    (mito_pattern, "^MT-", "mito_pattern", "_percentMito"),
+                    (ribo_pattern, "RPS|RPL|MRPS|MRPL", "ribo_pattern", "_percentRibo"),
+                ):
+                    if pattern == "":
+                        continue
+                    var_name = from_assay + suffix
+                    if pattern is None:
+                        saved_pattern = assay.attrs["percentFeatures"].get(var_name)
+                        if saved_pattern is not None:
+                            # The caller asked for no pattern, so the saved values stay
+                            if saved_pattern != default_pattern:
+                                logger.info(
+                                    f"Keeping {var_name} as saved with pattern '{saved_pattern}'. "
+                                    f"Pass `{arg_name}` to compute it with another pattern."
+                                )
+                            continue
+                        pattern = default_pattern
+                    feat_idx = assay._percent_feature_index(pattern, var_name)
+                    if feat_idx is not None:
+                        percent_features[var_name] = pattern
+                        if len(feat_idx) > 0:
+                            lazy[var_name] = counts_for_cell_sums[:, feat_idx].sum(
+                                axis=1
+                            )
+
+            computed = {}
+            if len(lazy) > 0:
+                computed = dict(
+                    zip(
+                        lazy,
+                        show_dask_progress(
+                            list(lazy.values()),
+                            f"({from_assay}) Computing {', '.join(lazy)}",
+                            self.nthreads,
+                        ),
+                    )
                 )
-                self.cells.insert(var_name, n_c.astype(np.float64), overwrite=True)
+            if "nCells" in computed:
+                assay._save_feature_props(
+                    computed["nCells"], assay._min_cells_per_feature
+                )
+            if "nCounts" in computed:
+                n_c = computed["nCounts"]
+                self.cells.insert(
+                    from_assay + "_nCounts", n_c.astype(np.float64), overwrite=True
+                )
                 if type(assay) == RNAassay:
                     min_nc = min(n_c)
                     if min(n_c) < assay.sf:
@@ -357,31 +435,14 @@ class BaseDataStore:
                             f"Minimum cell count ({min_nc}) is lower than "
                             f"size factor multiplier ({assay.sf})"
                         )
-            var_name = from_assay + "_nFeatures"
-            if var_name not in self.cells.columns:
-                n_f = show_dask_progress(
-                    (assay.rawData > 0).sum(axis=1),
-                    f"({from_assay}) Computing nFeatures",
-                    self.nthreads,
+            if "nFeatures" in computed:
+                self.cells.insert(
+                    from_assay + "_nFeatures",
+                    computed["nFeatures"].astype(np.float64),
+                    overwrite=True,
                 )
-                self.cells.insert(var_name, n_f.astype(np.float64), overwrite=True)
-
-            if type(assay) == RNAassay:
-                if mito_pattern == "":
-                    pass
-                else:
-                    if mito_pattern is None:
-                        mito_pattern = "MT-|mt"
-                    var_name = from_assay + "_percentMito"
-                    assay.add_percent_feature(mito_pattern, var_name)
-
-                if ribo_pattern == "":
-                    pass
-                else:
-                    if ribo_pattern is None:
-                        ribo_pattern = "RPS|RPL|MRPS|MRPL"
-                    var_name = from_assay + "_percentRibo"
-                    assay.add_percent_feature(ribo_pattern, var_name)
+            for var_name, pattern in percent_features.items():
+                assay._save_percent_feature(pattern, var_name, computed.get(var_name))
 
             if from_assay == self._defaultAssay:
                 v = self.cells.fetch(from_assay + "_nFeatures", key="I")

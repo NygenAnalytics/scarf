@@ -168,11 +168,12 @@ def controlled_compute(arr, nthreads):
     """Performs computation with Dask.
 
     Args:
-        arr:
+        arr: A Dask array, or a list or tuple of Dask arrays. The arrays of a list or tuple are computed with
+             one call, so the tasks that they share, such as reading the same chunks, run once.
         nthreads: number of threads to use for computation
 
     Returns:
-        Result of computation.
+        Result of computation. For a list or tuple, a tuple with the result of each array in the same order.
     """
     import dask
 
@@ -188,7 +189,10 @@ def controlled_compute(arr, nthreads):
         pool = ThreadPoolExecutor(nthreads)
 
     with dask.config.set(schedular="threads", pool=pool):  # type: ignore
-        res = arr.compute()
+        if isinstance(arr, (list, tuple)):
+            res = dask.compute(*arr)
+        else:
+            res = arr.compute()
     return res
 
 
@@ -196,12 +200,12 @@ def show_dask_progress(arr: Array, msg: Optional[str] = None, nthreads: int = 1)
     """Performs computation with Dask and shows progress bar.
 
     Args:
-        arr: A Dask array
+        arr: A Dask array, or a list or tuple of Dask arrays to compute with one call
         msg: message to log, default None
         nthreads: number of threads to use for computation, default 1
 
     Returns:
-        Result of computation.
+        Result of computation. For a list or tuple, a tuple with the result of each array in the same order.
     """
 
     params = dict(tqdm_params)

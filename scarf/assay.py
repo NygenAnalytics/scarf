@@ -9,6 +9,7 @@
                 method for feature selection.
 """
 
+import copy
 from typing import Generator, List, Optional, Tuple, Union
 
 import numpy as np
@@ -16,6 +17,7 @@ import pandas as pd
 import zarr
 from dask.array.core import Array as daskArrayType
 from dask.array.core import from_zarr
+from dask.base import tokenize
 from scipy.sparse import csr_matrix, vstack
 from zarr import hierarchy as z_hierarchy
 
@@ -23,6 +25,91 @@ from .metadata import MetaData
 from .utils import controlled_compute, logger, show_dask_progress
 
 __all__ = ["Assay", "RNAassay", "ATACassay", "ADTassay"]
+
+# Bytes of stored count values that one task reads in a pass that computes
+# summary statistics. A task reads the stored column chunks of one row chunk
+# that fit in this size with one request to the store. Each value counts as at
+# least four bytes: the pass works on 64-bit float copies of the values, so a
+# store of 8-bit or 16-bit counts reads as many values per task as one of
+# 32-bit counts. Each thread holds a few arrays of this many values, so memory
+# grows with this size times the number of threads.
+STATISTICS_BLOCK_BYTES = 16 * 1024 * 1024
+
+
+def wide_column_blocks(
+    n_cols: int,
+    col_chunk: int,
+    chunks_per_block: int,
+    feat_idx: np.ndarray | None = None,
+) -> tuple[int, ...]:
+    """Groups the stored column chunks of a matrix into wider blocks.
+
+    A block holds up to `chunks_per_block` neighboring stored chunks, so that
+    one task reads them with one request.
+
+    With `feat_idx`, the blocks suit a matrix that is reduced along its rows
+    after these columns and then rows are selected, as `Assay.normed` selects
+    them, and the reductions give the results of blocks of one stored chunk
+    bit for bit. numpy adds the rows of such a block of two or more columns
+    one after the other, and adds a block of a single column in pairs, which
+    rounds float values differently. A stored chunk with exactly one selected
+    column therefore stays a block of its own. A chunk without selected
+    columns is kept apart from the chunks with them, so that it is not read.
+
+    Args:
+        n_cols: Number of columns of the matrix.
+        col_chunk: Number of columns in a stored chunk.
+        chunks_per_block: Largest number of stored chunks in a block.
+        feat_idx: Indices of the columns that will be selected. By default,
+            all columns.
+
+    Returns: The number of columns of each block
+    """
+    n_chunks = -(-n_cols // col_chunk)
+    if feat_idx is None:
+        n_selected = np.full(n_chunks, 2)
+    else:
+        n_selected = np.bincount(np.asarray(feat_idx) // col_chunk, minlength=n_chunks)
+    # 0: no selected column, 1: a single one, 2: two or more
+    kind = np.minimum(n_selected, 2)
+    blocks = []
+    start = 0
+    for chunk in range(1, n_chunks + 1):
+        if (
+            chunk == n_chunks
+            or kind[chunk] != kind[start]
+            or kind[chunk] == 1
+            or chunk - start == chunks_per_block
+        ):
+            blocks.append(min(chunk * col_chunk, n_cols) - start * col_chunk)
+            start = chunk
+    return tuple(blocks)
+
+
+def cells_per_feature(counts: daskArrayType) -> daskArrayType:
+    """Counts, for each feature, the cells with a value above zero.
+
+    The result equals `(counts > 0).sum(axis=0)`. That reduction adds up one
+    block of features along all cells before it turns to the next block. In
+    a pass that also computes statistics of cells, the partial results of
+    every block for its cells would then stay in memory until the other
+    blocks of the same cells are read, which is most of the pass. Here the
+    counts of the blocks of one row chunk are joined before row chunks are
+    added, so the pass can finish one row chunk after the other.
+
+    Args:
+        counts: A dask array of counts, with cells as rows
+
+    Returns: A dask array with one value for each feature
+    """
+    detected = counts > 0
+    dtype = detected.sum(axis=0).dtype
+    per_block = detected.map_blocks(
+        lambda block: block.sum(axis=0, keepdims=True, dtype=dtype),
+        chunks=((1,) * detected.numblocks[0], detected.chunks[1]),
+        dtype=dtype,
+    )
+    return per_block.rechunk({1: -1}).sum(axis=0)
 
 
 def norm_dummy(_, counts: daskArrayType) -> daskArrayType:
@@ -118,6 +205,9 @@ class Assay:
         sf: scaling factor for doing library-size normalization
     """
 
+    # True on an assay built by `_without_feature_props`
+    _feature_props_deferred = False
+
     def __init__(
         self,
         z: z_hierarchy.Group,
@@ -131,19 +221,110 @@ class Assay:
         self.cells = cell_data
         self.nthreads = nthreads
         if workspace is None:
-            self.rawData = from_zarr(z[f"{name}/counts"], inline_array=True)
+            self._counts: zarr.Array = z[f"{name}/counts"]  # type: ignore
             self.feats = MetaData(z[f"{name}/featureData"])  # type: ignore
             self.z: zarr.Group = z[self.name]  # type: ignore
         else:
-            self.rawData = from_zarr(z[f"matrices/{name}/counts"], inline_array=True)
+            self._counts = z[f"matrices/{name}/counts"]  # type: ignore
             self.feats = MetaData(z[f"{workspace}/{name}/featureData"])  # type: ignore
             self.z = z[f"{workspace}/{name}"]
+        self.rawData = from_zarr(self._counts, inline_array=True)
+        # The statistics read the stored counts in wide blocks only while
+        # `rawData` is this array; a caller may have replaced it.
+        self._stored_raw_data = self.rawData
         self.attrs = self.z.attrs
         if "percentFeatures" not in self.attrs:
             self.attrs["percentFeatures"] = {}
         self.normMethod = norm_dummy
         self.sf = None
-        self._ini_feature_props(min_cells_per_feature)
+        self._min_cells_per_feature = min_cells_per_feature
+        if not self._feature_props_deferred:
+            self._ini_feature_props(min_cells_per_feature)
+
+    @classmethod
+    def _without_feature_props(cls, **kwargs):
+        """Builds an assay that leaves nCells and dropOuts to its caller.
+
+        A DataStore computes them in the same pass over the counts as the
+        cell statistics, and saves them with `_save_feature_props`. The
+        signature of `__init__` is public, so the choice is set on the
+        instance before `__init__` runs.
+
+        Args:
+            **kwargs: The arguments of `__init__`.
+
+        Returns: The assay
+        """
+        assay = cls.__new__(cls)
+        assay._feature_props_deferred = True
+        assay.__init__(**kwargs)
+        return assay
+
+    def _wide_raw_data(self, feat_idx: np.ndarray | None = None) -> daskArrayType:
+        """Returns the raw counts in blocks that span several stored column chunks.
+
+        `rawData` has one block for each stored chunk, which makes one task
+        and one request to the store per chunk. A block of this array spans
+        the stored column chunks that fit in `STATISTICS_BLOCK_BYTES`, and
+        zarr fetches them with one request. The rows of a block are those of
+        a stored chunk, as in `rawData`. The array is meant for passes that
+        read the whole matrix: selecting a few columns from it reads every
+        stored chunk of their blocks.
+
+        These results equal those from `rawData` bit for bit:
+
+        - values computed one by one, such as a comparison or a normalization,
+        - sums of integer and boolean values along either axis,
+        - reductions of float values along cells (axis 0), when `feat_idx`
+          is given and the reduction follows the selection of these features
+          and of cells that `normed` makes.
+
+        A sum of float values along features (axis 1) depends on how the
+        columns are grouped into blocks. Take it from
+        `_in_stored_column_chunks` of this array.
+
+        Args:
+            feat_idx: Indices of the features that will be selected before a
+                      reduction along cells. See `wide_column_blocks`.
+
+        Returns: A dask array of the raw counts
+        """
+        if self.rawData is not getattr(self, "_stored_raw_data", None):
+            # A replaced `rawData` is what the statistics have to read.
+            return self.rawData
+        row_chunk, col_chunk = self._counts.chunks
+        value_bytes = max(self._counts.dtype.itemsize, 4)
+        chunks_per_block = STATISTICS_BLOCK_BYTES // (
+            row_chunk * col_chunk * value_bytes
+        )
+        if chunks_per_block < 2 or 0 in self._counts.shape:
+            return self.rawData
+        blocks = wide_column_blocks(
+            self._counts.shape[1], col_chunk, chunks_per_block, feat_idx
+        )
+        return from_zarr(
+            self._counts,
+            chunks=(row_chunk, blocks),
+            name=f"{self.rawData.name}-{tokenize(blocks)}",
+            inline_array=True,
+        )
+
+    def _in_stored_column_chunks(self, wide: daskArrayType) -> daskArrayType:
+        """Cuts the blocks of `_wide_raw_data` back into the stored column chunks.
+
+        Sums of float values along features (axis 1) of the result equal
+        those from `rawData` bit for bit, and the counts are still read in
+        wide blocks. Integer and boolean sums do not depend on the blocks, so
+        an array of such values is returned as it is.
+
+        Args:
+            wide: An array from `_wide_raw_data`
+
+        Returns: A dask array of the raw counts
+        """
+        if wide is self.rawData or self._counts.dtype.kind in "biu":
+            return wide
+        return wide.rechunk(self.rawData.chunks)
 
     def normed(
         self,
@@ -208,42 +389,79 @@ class Assay:
         Returns:
 
         """
-        if "nCells" in self.feats.columns and "dropOuts" in self.feats.columns:
-            pass
-        else:
+        if self._feature_props_pending():
             ncells = show_dask_progress(
-                (self.rawData > 0).sum(axis=0),
+                cells_per_feature(self._wide_raw_data()),
                 f"({self.name}) Computing nCells and dropOuts",
                 self.nthreads,
             )
-            self.feats.insert("nCells", ncells, overwrite=True)
-            self.feats.insert(
-                "dropOuts",
-                abs(self.cells.N - self.feats.fetch("nCells")),
-                overwrite=True,
-            )
-            self.feats.update_key(ncells > min_cells, "I")
+            self._save_feature_props(ncells, min_cells)
+
+    def _feature_props_pending(self) -> bool:
+        """Returns True when nCells or dropOuts is missing from the feature table."""
+        return not (
+            "nCells" in self.feats.columns and "dropOuts" in self.feats.columns
+        )
+
+    def _save_feature_props(self, ncells: np.ndarray, min_cells: int) -> None:
+        """Saves nCells and dropOuts and marks the features found in too few cells.
+
+        Args:
+            ncells: For each feature, the number of cells with a value above zero.
+            min_cells: Minimum number of cells per feature. Features below this
+                       number are marked invalid.
+
+        Returns:
+
+        """
+        self.feats.insert("nCells", ncells, overwrite=True)
+        self.feats.insert(
+            "dropOuts",
+            abs(self.cells.N - self.feats.fetch("nCells")),
+            overwrite=True,
+        )
+        self.feats.update_key(ncells > min_cells, "I")
 
     def add_percent_feature(self, feat_pattern: str, name: str) -> None:
         """
 
         Args:
-            feat_pattern: A regular expression pattern to identify the features of interest
+            feat_pattern: A regular expression pattern to identify the features of interest. The pattern is
+                          matched from the start of each feature name and ignores case.
             name: This will be used as the name of column under which the percentages will
                   be saved
 
         Returns:
 
         """
+        feat_idx = self._percent_feature_index(feat_pattern, name)
+        if feat_idx is None:
+            return
+        total = None
+        if len(feat_idx) > 0:
+            total = show_dask_progress(
+                self.rawData[:, feat_idx].sum(axis=1),
+                f"({self.name}) Computing {name}",
+                self.nthreads,
+            )
+        self._save_percent_feature(feat_pattern, name, total)
+
+    def _percent_feature_index(self, feat_pattern: str, name: str) -> list[int] | None:
+        """Finds the features whose counts a percentage feature adds up.
+
+        Args:
+            feat_pattern: A regular expression pattern to identify the features of interest.
+            name: Name of the column under which the percentages are saved
+
+        Returns: The sorted indices of the features that match the pattern, which is an empty list when no
+                 feature matches. None when the saved values of `name` come from the same pattern, so that
+                 nothing is to be computed or saved.
+        """
         if name in self.attrs["percentFeatures"]:
             if self.attrs["percentFeatures"][name] == feat_pattern:
                 return None
             else:
                 logger.info(f"Pattern for percentage feature {name} updated.")
-        self.attrs["percentFeatures"] = {
-            **{k: v for k, v in self.attrs["percentFeatures"].items()},
-            **{name: feat_pattern},
-        }
         feat_idx = sorted(
             self.feats.get_index_by(self.feats.grep(feat_pattern), "names")
         )
@@ -252,12 +470,31 @@ class Assay:
                 f"No matches found for pattern {feat_pattern}."
                 f" Will not add/update percentage feature"
             )
-            return None
-        total = show_dask_progress(
-            self.rawData[:, feat_idx].sum(axis=1),
-            f"({self.name}) Computing {name}",
-            self.nthreads,
-        )
+        return feat_idx
+
+    def _save_percent_feature(
+        self, feat_pattern: str, name: str, total: np.ndarray | None
+    ) -> None:
+        """Saves the pattern of a percentage feature and its values.
+
+        The pattern is saved once the totals are computed. An interrupted
+        computation therefore leaves no pattern behind without its values.
+
+        Args:
+            feat_pattern: The pattern that selected the features
+            name: Name of the column under which the percentages are saved
+            total: For each cell, the sum of the counts of the selected features. None when no feature matches
+                   the pattern: the pattern is then saved without values.
+
+        Returns:
+
+        """
+        self.attrs["percentFeatures"] = {
+            **self.attrs["percentFeatures"],
+            name: feat_pattern,
+        }
+        if total is None:
+            return
         if total.sum() == 0:
             logger.warning(
                 f"Percentage feature {name} not added because not detected in any cell"
@@ -327,6 +564,31 @@ class Assay:
         Returns: Returns the final hash
         """
         return hash(tuple([hash(tuple(cell_idx)), hash(tuple(feat_idx))]))
+
+    @staticmethod
+    def _aggregated_ordering_hashes(
+        cell_idx: np.ndarray, feat_idx: np.ndarray, cell_ordering: np.ndarray
+    ) -> list[int]:
+        """Hashes of the cells, the features and the cell ordering that
+        aggregated values were calculated from.
+
+        Args:
+            cell_idx: Cell row indices
+            feat_idx: Feature row indices
+            cell_ordering: Ordering value of each cell. NaN marks a cell without a value.
+
+        Returns: A list of three hashes
+        """
+        unordered = pd.isna(cell_ordering)
+        if unordered.any():
+            # The hash of NaN differs from one object to the next, so the cells without a value are
+            # hashed by their positions.
+            ordering_hash = hash(
+                (tuple(cell_ordering[~unordered]), tuple(np.flatnonzero(unordered)))
+            )
+        else:
+            ordering_hash = hash(tuple(cell_ordering))
+        return [hash(tuple(cell_idx)), hash(tuple(feat_idx)), ordering_hash]
 
     @staticmethod
     def _get_summary_stats_loc(cell_key: str) -> Tuple[str, str]:
@@ -610,7 +872,20 @@ class Assay:
 
         cell_ordering = self.cells.fetch(ordering_key, key=cell_key)
         cell_idx, feat_idx = self._get_cell_feat_idx(cell_key, feat_key)
-        hashes = [hash(tuple(x)) for x in (cell_idx, feat_idx, cell_ordering)]
+        hashes = self._aggregated_ordering_hashes(cell_idx, feat_idx, cell_ordering)
+        # A cell without an ordering value has no place along the ordering. Sorting would put it last.
+        ordered = ~pd.isna(cell_ordering)
+        n_unordered = int((~ordered).sum())
+        if n_unordered == cell_ordering.shape[0]:
+            raise ValueError(
+                f"None of the {cell_ordering.shape[0]} cells of cell key '{cell_key}' has a value in "
+                f"'{ordering_key}', so the cells cannot be ordered."
+            )
+        if n_unordered > 0:
+            logger.warning(
+                f"{n_unordered} of the {cell_ordering.shape[0]} cells of cell key '{cell_key}' have no value "
+                f"(NaN) in '{ordering_key}'. These cells are left out of the aggregation."
+            )
         params = {
             "min_exp": min_exp,
             "window_size": window_size,
@@ -641,6 +916,8 @@ class Assay:
                 (feat_idx.shape[0], chunk_size),
             )
             ordering_idx = np.argsort(cell_ordering)
+            if n_unordered > 0:
+                ordering_idx = ordering_idx[ordered[ordering_idx]]
             feat_idx = []
             valid_feats = []
             s = 0
@@ -652,6 +929,8 @@ class Assay:
                 True,
                 **norm_params,
             ):
+                if n_unordered > 0:
+                    df = df[ordered]
                 valid_feats.extend(list((df.mean() > min_exp).values))
                 feat_idx.extend(list(df.columns))
                 if smoothen:
@@ -845,19 +1124,16 @@ class RNAassay(Assay):
         else:
             if identifier in self.feats.locations:
                 del self.feats.locations[identifier]
-        n_cells = show_dask_progress(
-            (self.normed(cell_idx, feat_idx) > 0).sum(axis=0),
-            f"({self.name}) Computing nCells",
-            self.nthreads,
-        )
-        tot = show_dask_progress(
-            self.normed(cell_idx, feat_idx).sum(axis=0),
-            f"({self.name}) Computing normed_tot",
-            self.nthreads,
-        )
-        sigmas = show_dask_progress(
-            self.normed(cell_idx, feat_idx).var(axis=0),
-            f"({self.name}) Computing sigmas",
+        # The three statistics come from one normalized array and one compute
+        # call, so the counts are read once. They are reductions along cells,
+        # which blocks of several stored chunks give bit for bit.
+        wide = copy.copy(self)
+        wide.rawData = self._wide_raw_data(feat_idx)
+        normed = wide.normed(cell_idx, feat_idx)
+        self.scalar = wide.scalar
+        n_cells, tot, sigmas = show_dask_progress(
+            [(normed > 0).sum(axis=0), normed.sum(axis=0), normed.var(axis=0)],
+            f"({self.name}) Computing nCells, normed_tot and sigmas",
             self.nthreads,
         )
         # idx = n_cells > min_cells

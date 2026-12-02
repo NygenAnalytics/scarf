@@ -307,6 +307,21 @@ def find_markers_by_regression(
             - p_value: Statistical significance of correlation
     """
 
+    # A cell without a regressor value cannot enter the regression. One NaN would turn every result into NaN.
+    has_value = ~pd.isna(np.asarray(regressor))
+    n_without_value = int((~has_value).sum())
+    if n_without_value == len(regressor):
+        raise ValueError(
+            f"None of the {len(regressor)} cells of cell key '{cell_key}' has a regressor value, so no "
+            f"regression can be calculated."
+        )
+    if n_without_value > 0:
+        logger.warning(
+            f"{n_without_value} of the {len(regressor)} cells of cell key '{cell_key}' have no regressor "
+            f"value (NaN). These cells are left out of the regression."
+        )
+        regressor = np.asarray(regressor)[has_value]
+
     res = {}
     for df in assay.iter_normed_feature_wise(
         cell_key=cell_key,
@@ -315,6 +330,8 @@ def find_markers_by_regression(
         msg="Finding correlated features",
         **norm_params,
     ):
+        if n_without_value > 0:
+            df = df[has_value]
         for i in df:
             v = df[i].values
             if (v > 0).sum() > min_cells:

@@ -3,6 +3,8 @@
 import h5py
 import numpy as np
 
+from ._text import as_text
+
 # AnnData writes a dataframe column as a group when it needs more than one
 # array: a categorical needs codes with categories, and a pandas nullable
 # column (integer, boolean, or string) needs values with a missingness mask.
@@ -35,6 +37,25 @@ def index_key(table: h5py.Group) -> str | None:
     if isinstance(value, bytes):
         return value.decode("utf-8")
     return str(value) if isinstance(value, str) else None
+
+
+def sparse_encoding(group: h5py.Group) -> str | None:
+    """Return ``csr`` or ``csc`` for a sparse matrix group, or None.
+
+    AnnData records the layout in ``encoding-type``; files written by the
+    older h5sparse layout record it in ``h5sparse_format``.
+    """
+    encoding = group.attrs.get("encoding-type")
+    if encoding is None:
+        encoding = group.attrs.get("h5sparse_format")
+    if encoding is None:
+        return None
+    normalized = as_text(encoding).lower()
+    if normalized in {"csr", "csr_matrix"}:
+        return "csr"
+    if normalized in {"csc", "csc_matrix"}:
+        return "csc"
+    return None
 
 
 def decode_text(values: np.ndarray) -> np.ndarray:
