@@ -20,6 +20,13 @@ import pandas as pd
 import polars as pl
 from scipy.sparse import coo_matrix
 
+from ._readers._h5ad_columns import (
+    decode_categories,
+    decode_column,
+    decode_non_ascii_text,
+    decode_text,
+    present_column,
+)
 from .utils import logger, tqdmbar
 
 __all__ = [
@@ -746,9 +753,10 @@ class H5adReader:
         """Returns a list of cell IDs."""
         if self._check_exists(self.cellAttrsKey, self.cellIdsKey):
             if self.groupCodes[self.cellAttrsKey] == 1:
-                return self.h5[self.cellAttrsKey][self.cellIdsKey]
+                ids = self.h5[self.cellAttrsKey][self.cellIdsKey]
             else:
-                return self.h5[self.cellAttrsKey][self.cellIdsKey][:]
+                ids = self.h5[self.cellAttrsKey][self.cellIdsKey][:]
+            return decode_non_ascii_text(ids)
         logger.warning(f"Could not find cells ids key: {self.cellIdsKey} in `obs`.")
         return np.array([f"cell_{x}" for x in range(self.nCells)])
 
@@ -757,9 +765,10 @@ class H5adReader:
         """Returns a list of feature IDs."""
         if self._check_exists(self.featureAttrsKey, self.featIdsKey):
             if self.groupCodes[self.featureAttrsKey] == 1:
-                return self.h5[self.featureAttrsKey][self.featIdsKey]
+                ids = self.h5[self.featureAttrsKey][self.featIdsKey]
             else:
-                return self.h5[self.featureAttrsKey][self.featIdsKey][:]
+                ids = self.h5[self.featureAttrsKey][self.featIdsKey][:]
+            return decode_non_ascii_text(ids)
         logger.warning(
             f"Could not find feature ids key: {self.featIdsKey} in {self.featureAttrsKey}."
         )
@@ -770,8 +779,10 @@ class H5adReader:
         """Returns a list of feature names."""
         if self._check_exists(self.featureAttrsKey, self.featNamesKey):
             values = self.h5[self.featureAttrsKey][self.featNamesKey]
-            return self._replace_category_values(
-                values, self.featNamesKey, self.featureAttrsKey
+            return decode_non_ascii_text(
+                self._replace_category_values(
+                    values, self.featNamesKey, self.featureAttrsKey
+                )
             ).astype(object)
         logger.warning(
             f"Could not find feature names key: {self.featNamesKey} in self.featureAttrsKey."
@@ -786,11 +797,20 @@ class H5adReader:
             if "codes" in v and "categories" in v:
                 codes = v["codes"][:]
                 categories = v["categories"][:]
+                # A negative code marks a missing name. Used as an index, it
+                # would return the last category.
+                named = codes >= 0
                 try:
-                    return np.array([categories[x] for x in codes])
+                    names = np.array([categories[x] for x in codes[named]])
                 except (IndexError, TypeError):
                     logger.warning(f"Failed to decode categorical data for {key}")
                     return np.array([f"feature_{x}" for x in range(len(codes))])
+                if named.all():
+                    return names
+                # A feature without a name is named by its id.
+                filled = np.asarray(self.feat_ids()).astype(object)
+                filled[named] = names
+                return filled
             else:
                 # It's a Group but doesn't have the expected structure, try to read it as dataset
                 logger.warning(f"{key} is a Group but missing 'codes' or 'categories', attempting to extract data")
@@ -805,22 +825,34 @@ class H5adReader:
                 cat_g = self.h5[group][self.catNamesKey]
                 if isinstance(cat_g, h5py.Group):
                     if key in cat_g:
-                        c = cat_g[key][:]
-                        try:
-                            return np.array([c[x] for x in v])
-                        except (IndexError, TypeError):
-                            return v
+                        return self._categories_of_codes(v, cat_g[key][:])
         if "uns" in self.h5:
             if key + "_categories" in self.h5["uns"]:
-                c = self.h5["uns"][key + "_categories"][:]
-                try:
-                    return np.array([c[x] for x in v])
-                except (IndexError, TypeError):
-                    return v
+                return self._categories_of_codes(
+                    v, self.h5["uns"][key + "_categories"][:]
+                )
         return v
 
+    @staticmethod
+    def _categories_of_codes(v: np.ndarray, c: np.ndarray) -> np.ndarray:
+        """Returns the category of each code in `v`, or `v` itself when its
+        values do not index the categories `c`.
+
+        A negative code marks a missing value. It becomes the text `nan` among
+        text categories and NaN among numeric ones.
+        """
+        missing = v.dtype.kind == "i" and bool((v < 0).any())
+        try:
+            decoded = np.array([c[x] for x in (v[v >= 0] if missing else v)])
+        except (IndexError, TypeError):
+            return v
+        if not missing:
+            return decoded
+        categories = c if c.dtype.kind in "biuf" else decode_text(c)
+        return present_column(*decode_categories(v, categories))
+
     def _get_col_data(
-        self, group: str, ignore_keys: List[str]
+        self, group: str, ignore_keys: list[str], n_rows: int
     ) -> Generator[Tuple[str, np.ndarray], None, None]:
         if self.groupCodes[group] == 1:
             for i in tqdmbar(
@@ -829,18 +861,39 @@ class H5adReader:
             ):
                 if i in ignore_keys:
                     continue
-                yield i, self._replace_category_values(self.h5[group][i][:], i, group)
+                yield (
+                    i,
+                    decode_non_ascii_text(
+                        self._replace_category_values(self.h5[group][i][:], i, group)
+                    ),
+                )
         if self.groupCodes[group] == 2:
             for i in tqdmbar(
                 self.h5[group].keys(), desc=f"Reading attributes from group {group}"
             ):
                 if i in ignore_keys:
                     continue
-                if isinstance(self.h5[group][i], h5py.Dataset):
-                    yield (
-                        i,
-                        self._replace_category_values(self.h5[group][i][:], i, group),
+                node = self.h5[group][i]
+                if isinstance(node, h5py.Dataset):
+                    values = decode_non_ascii_text(
+                        self._replace_category_values(node[:], i, group)
                     )
+                elif i == self.catNamesKey:
+                    # Holds the categories of other columns, not a column.
+                    continue
+                else:
+                    try:
+                        values = decode_column(node)
+                    except ValueError as e:
+                        logger.warning(f"Skipping column '{i}' of `{group}`: {e}")
+                        continue
+                if values.shape[0] != n_rows:
+                    logger.warning(
+                        f"Skipping column '{i}' of `{group}`: it holds "
+                        f"{values.shape[0]} values, expected {n_rows}"
+                    )
+                    continue
+                yield i, values
 
     def _get_obsm_data(
         self, group: str
@@ -876,7 +929,9 @@ class H5adReader:
 
     def get_cell_columns(self) -> Generator[Tuple[str, np.ndarray], None, None]:
         """Creates a Generator that yields the cell columns."""
-        for i, j in self._get_col_data(self.cellAttrsKey, [self.cellIdsKey]):
+        for i, j in self._get_col_data(
+            self.cellAttrsKey, [self.cellIdsKey], self.nCells
+        ):
             yield i, j
         for i, j in self._get_obsm_data(self.obsmAttrsKey):
             yield i, j
@@ -884,7 +939,7 @@ class H5adReader:
     def get_feat_columns(self) -> Generator[Tuple[str, np.ndarray], None, None]:
         """Creates a Generator that yields the feature columns."""
         for i, j in self._get_col_data(
-            self.featureAttrsKey, [self.featIdsKey, self.featNamesKey]
+            self.featureAttrsKey, [self.featIdsKey, self.featNamesKey], self.nFeatures
         ):
             yield i, j
 

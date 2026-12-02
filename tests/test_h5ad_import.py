@@ -4,7 +4,6 @@ The inputs are written with anndata and h5py, and the results are compared
 with the arrays that went into each file or with scipy reading the same file.
 """
 
-import anndata as ad
 import h5py
 import numpy as np
 import pandas as pd
@@ -22,19 +21,6 @@ def make_counts(n_cells, empty_rows=(), seed=0):
     x[:, seed % N_FEATURES] += 1
     x[list(empty_rows)] = 0
     return x
-
-
-def write_h5ad(path, x, obs=None, var=None, obsm=None, **write_kwargs):
-    n_cells, n_features = x.shape[0], x.shape[1]
-    if obs is None:
-        obs = pd.DataFrame(index=[f"cell{i}" for i in range(n_cells)])
-    if var is None:
-        var = pd.DataFrame(index=[f"gene{i}" for i in range(n_features)])
-    adata = ad.AnnData(X=x, obs=obs, var=var)
-    for key, value in (obsm or {}).items():
-        adata.obsm[key] = value
-    adata.write_h5ad(path, **write_kwargs)
-    return path
 
 
 def read_csr_with_scipy(path):
@@ -79,9 +65,11 @@ SPARSE_CASES = {
 @pytest.mark.parametrize(
     "n_cells, empty_rows", SPARSE_CASES.values(), ids=SPARSE_CASES.keys()
 )
-def test_sparse_batches_reproduce_the_matrix(tmp_path, open_h5ad, n_cells, empty_rows):
+def test_sparse_batches_reproduce_the_matrix(
+    write_h5ad, open_h5ad, n_cells, empty_rows
+):
     x = make_counts(n_cells, empty_rows)
-    path = write_h5ad(tmp_path / "counts.h5ad", sp.csr_matrix(x))
+    path = write_h5ad(sp.csr_matrix(x))
 
     with open_h5ad(path) as reader:
         assert reader.nCells == n_cells
@@ -109,10 +97,10 @@ def test_sparse_batches_reproduce_the_matrix(tmp_path, open_h5ad, n_cells, empty
     ],
 )
 def test_sparse_batches_hold_batch_size_cells(
-    tmp_path, open_h5ad, n_cells, batch_size, expected_rows
+    write_h5ad, open_h5ad, n_cells, batch_size, expected_rows
 ):
     x = make_counts(n_cells)
-    path = write_h5ad(tmp_path / "counts.h5ad", sp.csr_matrix(x))
+    path = write_h5ad(sp.csr_matrix(x))
 
     with open_h5ad(path) as reader:
         batches = list(reader.consume(batch_size))
@@ -126,9 +114,9 @@ def test_sparse_batches_hold_batch_size_cells(
     [(20, ()), (21, ()), (30, range(10)), (25, range(25))],
     ids=["20 cells", "21 cells", "first 10 cells empty", "all cells empty"],
 )
-def test_dense_batches_reproduce_the_matrix(tmp_path, open_h5ad, n_cells, empty_rows):
+def test_dense_batches_reproduce_the_matrix(write_h5ad, open_h5ad, n_cells, empty_rows):
     x = make_counts(n_cells, empty_rows)
-    path = write_h5ad(tmp_path / "counts.h5ad", x)
+    path = write_h5ad(x)
 
     with open_h5ad(path) as reader:
         batches = list(reader.consume(BATCH_SIZE))
@@ -147,10 +135,10 @@ def test_dense_batches_reproduce_the_matrix(tmp_path, open_h5ad, n_cells, empty_
     ids=["30 cells", "first 9 cells empty", "first 25 cells empty", "all cells empty"],
 )
 def test_import_stores_every_cell_of_a_sparse_matrix(
-    tmp_path, import_h5ad, n_cells, empty_rows
+    write_h5ad, import_h5ad, n_cells, empty_rows
 ):
     x = make_counts(n_cells, empty_rows)
-    path = write_h5ad(tmp_path / "counts.h5ad", sp.csr_matrix(x))
+    path = write_h5ad(sp.csr_matrix(x))
 
     store = import_h5ad(path, batch_size=BATCH_SIZE, chunk_size=(8, 4))
 
@@ -161,7 +149,7 @@ def test_import_stores_every_cell_of_a_sparse_matrix(
     assert list(store["cellData/ids"][:]) == [f"cell{i}" for i in range(n_cells)]
 
 
-def test_ordinary_file_imports_to_the_same_store(tmp_path, import_h5ad):
+def test_ordinary_file_imports_to_the_same_store(write_h5ad, import_h5ad):
     """Pins what 0.32.5 stores for a file without any of the layouts fixed later.
 
     0.32.5 sizes a text column that h5py reads as bytes from the `repr` of the
@@ -189,7 +177,6 @@ def test_ordinary_file_imports_to_the_same_store(tmp_path, import_h5ad):
         index=gene_ids,
     )
     path = write_h5ad(
-        tmp_path / "ordinary.h5ad",
         sp.csr_matrix(x),
         obs=obs,
         var=var,
@@ -241,17 +228,13 @@ def test_ordinary_file_imports_to_the_same_store(tmp_path, import_h5ad):
 
 
 def test_dense_obsm_entries_import_one_column_per_component(
-    tmp_path, import_h5ad, scarf_warnings
+    write_h5ad, import_h5ad, scarf_warnings
 ):
     n_cells = 13
     x = make_counts(n_cells)
     pca = np.arange(n_cells * 3, dtype=np.float64).reshape(n_cells, 3) - 7.5
     umap = np.arange(n_cells * 2, dtype=np.float32).reshape(n_cells, 2) / 8
-    path = write_h5ad(
-        tmp_path / "dense_obsm.h5ad",
-        sp.csr_matrix(x),
-        obsm={"X_pca": pca, "X_umap": umap},
-    )
+    path = write_h5ad(sp.csr_matrix(x), obsm={"X_pca": pca, "X_umap": umap})
 
     cells = import_h5ad(path)["cellData"]
 
@@ -271,7 +254,7 @@ def test_dense_obsm_entries_import_one_column_per_component(
 
 @pytest.mark.parametrize("kind", ["sparse matrix", "dataframe"])
 def test_obsm_entry_stored_as_a_group_is_skipped_with_a_warning(
-    tmp_path, open_h5ad, import_h5ad, scarf_warnings, kind
+    write_h5ad, open_h5ad, import_h5ad, scarf_warnings, kind
 ):
     n_cells = 13
     x = make_counts(n_cells)
@@ -284,11 +267,7 @@ def test_obsm_entry_stored_as_a_group_is_skipped_with_a_warning(
         entry = pd.DataFrame(values, index=cell_ids, columns=["u", "v", "w"])
     # HDF5 lists `A_grouped` before `X_umap`, so the dense entry is read after
     # the skipped one.
-    path = write_h5ad(
-        tmp_path / "group_obsm.h5ad",
-        sp.csr_matrix(x),
-        obsm={"A_grouped": entry, "X_umap": umap},
-    )
+    path = write_h5ad(sp.csr_matrix(x), obsm={"A_grouped": entry, "X_umap": umap})
     with h5py.File(path, "r") as h5:
         assert isinstance(h5["obsm/A_grouped"], h5py.Group)
 
@@ -308,14 +287,12 @@ def test_obsm_entry_stored_as_a_group_is_skipped_with_a_warning(
 
 
 def test_obsm_datasets_of_the_wrong_shape_are_skipped_with_a_warning(
-    tmp_path, import_h5ad, scarf_warnings
+    write_h5ad, import_h5ad, scarf_warnings
 ):
     n_cells = 13
     x = make_counts(n_cells)
     umap = np.arange(n_cells * 2, dtype=np.float32).reshape(n_cells, 2) / 8
-    path = write_h5ad(
-        tmp_path / "odd_obsm.h5ad", sp.csr_matrix(x), obsm={"X_umap": umap}
-    )
+    path = write_h5ad(sp.csr_matrix(x), obsm={"X_umap": umap})
     with h5py.File(path, "a") as h5:
         h5["obsm"].create_dataset("one_dim", data=np.arange(n_cells, dtype=np.float64))
         h5["obsm"].create_dataset("three_dim", data=np.zeros((n_cells, 2, 2)))

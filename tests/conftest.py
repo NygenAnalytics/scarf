@@ -1,5 +1,7 @@
 from contextlib import contextmanager
 
+import anndata as ad
+import pandas as pd
 import pytest
 import zarr
 
@@ -22,6 +24,29 @@ def scarf_warnings():
     )
     yield messages
     logger.remove(sink)
+
+
+@pytest.fixture
+def write_h5ad(tmp_path):
+    """Returns a function that writes an H5AD file with anndata below `tmp_path`.
+
+    Cells are named `cell0`, `cell1`, ... and features `gene0`, `gene1`, ...
+    unless `obs` or `var` is given.
+    """
+
+    def _write(x, obs=None, var=None, obsm=None, name="input.h5ad", **write_kwargs):
+        if obs is None:
+            obs = pd.DataFrame(index=[f"cell{i}" for i in range(x.shape[0])])
+        if var is None:
+            var = pd.DataFrame(index=[f"gene{i}" for i in range(x.shape[1])])
+        adata = ad.AnnData(X=x, obs=obs, var=var)
+        for key, value in (obsm or {}).items():
+            adata.obsm[key] = value
+        path = tmp_path / name
+        adata.write_h5ad(path, **write_kwargs)
+        return path
+
+    return _write
 
 
 @pytest.fixture
