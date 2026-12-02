@@ -1399,6 +1399,9 @@ class GraphDataStore(BaseDataStore):
         needs the optional `leidenalg` package, which can be installed with:
         pip install scarf[leiden]
 
+        The edge weights of the graph are used: cells joined by heavier edges
+        are more likely to share a cluster.
+
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
             cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')
@@ -1444,14 +1447,18 @@ class GraphDataStore(BaseDataStore):
             upper_only=graph_upper_only,
             graph_loc=graph_loc,
         )
-        sources, targets = graph.nonzero()
+        # A COO copy gives the edges and their weights in the same order for
+        # every sparse format that `load_graph` returns.
+        edges = graph.tocoo(copy=True)
+        edges.eliminate_zeros()
         g = igraph.Graph()
         g.add_vertices(graph.shape[0])
-        g.add_edges(list(zip(sources, targets)))
-        g.es["weight"] = graph[sources, targets].A1
+        g.add_edges(list(zip(edges.row, edges.col)))
+        g.es["weight"] = edges.data
         part = leidenalg.find_partition(
             g,
             leidenalg.RBConfigurationVertexPartition,
+            weights="weight",
             resolution_parameter=resolution,
             seed=random_seed,
         )
