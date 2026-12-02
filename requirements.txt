@@ -21,3 +21,4 @@ threadpoolctl
 tqdm
 umap-learn
 zarr<=2.16.0
+zstandard>=0.22.0
