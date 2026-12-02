@@ -3,22 +3,23 @@
 - Classes:
     - CrH5Reader: A class to read in CellRanger (Cr) data, in the form of an H5 file.
     - CrDirReader: A class to read in CellRanger (Cr) data, in the form of a directory.
+    - MtxReader: A class to read in a Matrix Market count matrix and its tables of features and barcodes.
     - CrReader: A class to read in CellRanger (Cr) data.
     - H5adReader: A class to read in data in the form of a H5ad file (h5 file with AnnData information).
+    - H5adInspectResult: The count matrix of a H5ad file and the keys that read it, as the function inspect_h5ad finds them.
     - NaboH5Reader: A class to read in data in the form of a Nabo H5 file.
     - LoomReader: A class to read in data in the form of a Loom file.
 """
 
-import math
 import os
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Callable
 from typing import IO, Dict, Generator, List, Optional, Tuple
 
 import h5py
 import numpy as np
 import pandas as pd
-import polars as pl
 from scipy.sparse import coo_matrix
 
 from ._readers._h5ad_columns import (
@@ -32,17 +33,44 @@ from ._readers._h5ad_columns import (
     read_column,
     sparse_encoding,
 )
+from ._readers._h5ad_inspect import (
+    H5adInspectResult,
+    inspect_h5ad,
+    raw_feature_table,
+)
 from ._readers._sparse import ROW_BYTES, SparseRowStore
+from ._readers._text import check_identifiers, dataset_place, utf8_texts
+from ._readers.mtx import (
+    MtxEngine,
+    MtxTriplet,
+    count_matrix_header,
+    explicit_triplet,
+    listed_barcodes,
+    matrix_orientation,
+    matrix_triplets,
+    read_tables,
+)
+from ._readers.seurat import (
+    SeuratInspectResult,
+    SeuratReader,
+    inspect_seurat,
+)
 from .utils import logger, tqdmbar
 
 __all__ = [
     "CrH5Reader",
     "CrDirReader",
+    "MtxReader",
     "CrReader",
     "H5adReader",
+    "H5adInspectResult",
+    "inspect_h5ad",
     "NaboH5Reader",
     "LoomReader",
     "CSVReader",
+    "SeuratReader",
+    "inspect_seurat",
+    "SeuratInspectResult",
 ]
 
 # The most bytes that H5adReader holds, beside 32 for each cell and 8 for each
@@ -81,6 +109,46 @@ def read_file(fn: str):
     fh = get_file_handle(fn)
     for line in fh:
         yield line.rstrip()
+
+
+# What messages call the values of each dataset of a 10x HDF5 file, by its
+# `grpNames` key.
+_H5_VALUES = {
+    "cell_names": "Cell Ranger barcodes",
+    "feature_ids": "Cell Ranger feature IDs",
+    "feature_names": "Cell Ranger feature names",
+    "feature_types": "Cell Ranger feature types",
+}
+
+
+def _warn_about_ids(
+    label: str, place: str, ids: list[str], unique: list[str] | None = None
+) -> None:
+    """Warns about IDs that are blank, and about IDs that repeat.
+
+    An import stores such IDs as the file holds them, as it always has, so
+    they are reported and not refused.
+
+    Args:
+        label: What the IDs are, such as `Cell Ranger barcodes`.
+        place: Where the IDs are, such as a dataset of a file.
+        ids: Every ID, in the order of the file. One that is empty or holds
+             only white space is reported with its row.
+        unique: The IDs that are checked for repeats: the barcodes that are
+                read. No ID is checked without them.
+    """
+    if not all(map(str.strip, ids)):
+        try:
+            check_identifiers(np.asarray(ids, dtype=object), label, place)
+        except ValueError as refusal:
+            logger.warning(f"{refusal}. An import stores them as they are.")
+    if unique is not None and len(set(unique)) < len(unique):
+        repeated = [str(x) for x, count in Counter(unique).items() if count > 1]
+        logger.warning(
+            f"{label} must be unique, but {place} repeats {len(repeated)} of "
+            f"them, such as {repeated[0]!r}. An import stores them as they "
+            "are, so several cells have the same ID."
+        )
 
 
 class CrReader(ABC):
@@ -217,6 +285,9 @@ class CrH5Reader(CrReader):
 
     Subclass of CrReader.
 
+    Barcodes and feature IDs that are blank, and barcodes that repeat, are
+    reported in a warning and read as the file holds them.
+
     Args:
         h5_fn: File name for the h5 file.
 
@@ -228,18 +299,28 @@ class CrH5Reader(CrReader):
         assayFeats: A DataFrame with information about the features in the assay.
         h5obj: A File object from the h5py package.
         grp: Current active group in the hierarchy.
+
+    Raises:
+        ValueError: If a barcode, or the ID, name or type of a feature, is
+                    not UTF-8 text. The message names the dataset and the row.
     """
 
     def __init__(self, h5_fn, is_filtered: bool = True, filtering_cutoff: int = 500):
         self.h5obj = h5py.File(h5_fn, mode="r")
         self.grp = None
         self.validBarcodeIdx = None
-        super().__init__(self._handle_version())
-        if is_filtered:
-            self.validBarcodeIdx = np.array(range(self.nCells))
-        else:
-            self.validBarcodeIdx = self._get_valid_barcodes(filtering_cutoff)
-        self.nCells = len(self.validBarcodeIdx)
+        try:
+            super().__init__(self._handle_version())
+            if is_filtered:
+                self.validBarcodeIdx = np.array(range(self.nCells))
+            else:
+                self.validBarcodeIdx = self._get_valid_barcodes(filtering_cutoff)
+            self.nCells = len(self.validBarcodeIdx)
+            self._warn_about_ids()
+        except BaseException:
+            # A reader that is not created leaves no open file behind.
+            self.h5obj.close()
+            raise
 
     def _handle_version(self):
         root_key = list(self.h5obj.keys())[0]
@@ -284,7 +365,35 @@ class CrH5Reader(CrReader):
         return np.where(np.hstack(valid_idx))[0]
 
     def _read_dataset(self, key: Optional[str] = None):
-        return [x.decode("UTF-8") for x in self.grp[self.grpNames[key]][:]]
+        return utf8_texts(
+            self.grp[self.grpNames[key]][:],
+            f"{_H5_VALUES[key]} must be UTF-8 text",
+            self._dataset_place(key),
+        )
+
+    def _dataset_place(self, key: str) -> str:
+        """Names the dataset of a `grpNames` key as messages name it."""
+        name = self.grp[self.grpNames[key]].name
+        return dataset_place(self.h5obj.filename, name.lstrip("/"))
+
+    def _warn_about_ids(self) -> None:
+        """Warns about blank feature IDs, and about barcodes that are blank
+        or that repeat among the ones that are read."""
+        _warn_about_ids(
+            _H5_VALUES["feature_ids"],
+            self._dataset_place("feature_ids"),
+            self._read_dataset("feature_ids"),
+        )
+        barcodes = self._read_dataset("cell_names")
+        kept = barcodes
+        if len(self.validBarcodeIdx) != len(barcodes):
+            kept = [barcodes[x] for x in self.validBarcodeIdx]
+        _warn_about_ids(
+            _H5_VALUES["cell_names"],
+            self._dataset_place("cell_names"),
+            barcodes,
+            unique=kept,
+        )
 
     def cell_names(self) -> List[str]:
         """Returns a list of names of the cells in the dataset."""
@@ -316,15 +425,293 @@ class CrH5Reader(CrReader):
         self.h5obj.close()
 
 
-class CrDirReader(CrReader):
-    """A class to read in CellRanger (Cr) data, in the form of a directory.
+class MtxReader(CrReader):
+    """A class to read in a count matrix in Matrix Market format, with its
+    tables of features and barcodes.
 
     Subclass of CrReader.
 
+    The entries of the matrix may come in any order. A matrix whose entries
+    are grouped by barcode, as Cell Ranger writes them, is read straight from
+    the file. Any other matrix, such as one that `scipy.io.mmwrite` wrote, is
+    first sorted by barcode into temporary files in the temporary directory
+    of the system, which are removed when reading ends. Entries that repeat a
+    coordinate are summed, and a barcode without entries is a cell without
+    counts.
+
+    The rows of the matrix are its features and its columns the barcodes. A
+    matrix whose rows are the barcodes is read as such when only that fits
+    the number of features and barcodes of the two tables. Creating the
+    reader reads the matrix once, to check its entries and their order.
+
+    The tables are tab-separated without a header. The table of features
+    holds an ID, a name and a type in each row; without names the IDs are
+    used, and without types every feature is `Gene Expression`. A table of
+    features whose name ends in `.bed` holds a chromosome, a start and an end
+    in each row, and each peak is named `chrom:start-end` with the type
+    `Peaks`. Tables whose first lines name their columns, as Parse
+    Biosciences writes them, are read as comma-separated tables with a
+    header: the genes in the columns `gene_id` and `gene_name` and the cell
+    IDs in `bc_wells` or `bc_index`. The names of the files do not matter.
+    Each file may be gzip-compressed, whatever its name.
+
+    Barcodes and feature IDs that are blank, and barcodes that repeat, are
+    reported in a warning and read as the tables hold them.
+
+    Args:
+        matrix_path: Path of the Matrix Market file. It must hold a general
+                     matrix of integer or real values, the number of entries
+                     that it declares, and no entry outside the features and
+                     barcodes of the two tables.
+        feature_path: Path of the table of features.
+        cell_path: Path of the table of barcodes.
+        cell_id_key: Column of a Parse cell table that holds the cell IDs.
+                     Needed only when the table holds both `bc_wells` and
+                     `bc_index`.
+        mtx_separator (str): Column delimiter in the MTX file. A space stands
+                             for any white space. (Default value: ' ')
+        index_offset (int): This value is added to each feature index and
+                            each barcode index (Default value: -1)
+        is_filtered: Whether to read every barcode. When False, only the
+                     barcodes whose total count is above `filtering_cutoff`
+                     are read. (Default value: True)
+        filtering_cutoff: The total count that a barcode must exceed to be
+                          read when `is_filtered` is False.
+                          (Default value: 500)
+
+    Attributes:
+        matFn: The file name for the matrix file.
+        sep (str): Column delimiter in the MTX file (Default value: ' ')
+        indexOffset (int): This value is added to each feature index (Default value: -1)
+        validBarcodeIdx: The number, in the matrix file, of each barcode that is read.
+    """
+
+    def __init__(
+        self,
+        matrix_path,
+        feature_path,
+        cell_path,
+        *,
+        cell_id_key: str | None = None,
+        mtx_separator: str = " ",
+        index_offset: int = -1,
+        is_filtered: bool = True,
+        filtering_cutoff: int = 500,
+    ):
+        self._open(
+            explicit_triplet(
+                matrix_path, feature_path, cell_path, cell_id_key=cell_id_key
+            ),
+            cell_id_key=cell_id_key,
+            mtx_separator=mtx_separator,
+            index_offset=index_offset,
+            is_filtered=is_filtered,
+            filtering_cutoff=filtering_cutoff,
+            lenient=False,
+        )
+
+    def _open(
+        self,
+        triplet: MtxTriplet,
+        *,
+        cell_id_key: str | None,
+        mtx_separator: str,
+        index_offset: int,
+        is_filtered: bool,
+        filtering_cutoff: int,
+        lenient: bool,
+    ) -> None:
+        """Reads the tables and scans the matrix.
+
+        Args:
+            triplet: The matrix and its two tables.
+            lenient: What to do with a matrix that is not what it declares
+                     and that earlier releases read anyway: True reads what
+                     it holds with a warning, and False refuses it.
+        """
+        self.matFn = triplet.matrix
+        self.sep = mtx_separator
+        self.indexOffset = index_offset
+        self.validBarcodeIdx = None
+        self._engine = None
+        tables = read_tables(
+            triplet.features,
+            triplet.cells,
+            parse_layout=triplet.parseLayout,
+            cell_id_key=cell_id_key,
+        )
+        self._header = count_matrix_header(self.matFn, self.sep, pattern=lenient)
+        cell_names = tables.cellNames
+        if lenient:
+            listed = listed_barcodes(
+                self._header,
+                len(tables.featureIds),
+                cell_names,
+                cell_path=triplet.cells,
+                is_filtered=bool(is_filtered),
+            )
+            if listed < len(cell_names):
+                cell_names = cell_names[:listed]
+        self._featureColumns = {
+            "feature_ids": tables.featureIds,
+            "feature_names": tables.featureNames,
+            "feature_types": tables.featureTypes,
+        }
+        self._tableColumns = tables.columns
+        # Every barcode of the table until the matrix is scanned, then the
+        # ones that are read.
+        self._cellNames = np.asarray(cell_names, dtype=str)
+        _warn_about_ids("Feature IDs", tables.featureIdPlace, tables.featureIds)
+        _warn_about_ids("Barcodes", tables.cellIdPlace, cell_names)
+        cell_id_place = tables.cellIdPlace
+        # The array holds the barcodes from here on, and the lists are let go.
+        del tables, cell_names
+        super().__init__(self._handle_version())
+        self._orientation = matrix_orientation(
+            self._header,
+            self.nFeatures,
+            self.nCells,
+            parse_layout=triplet.parseLayout,
+            feature_path=triplet.features,
+            cell_path=triplet.cells,
+            as_listed=lenient,
+        )
+        if not is_filtered:
+            self.read_header()
+        self._engine = MtxEngine(
+            self.matFn,
+            self._header,
+            n_features=self.nFeatures,
+            n_cells=self.nCells,
+            orientation=self._orientation,
+            lenient=lenient,
+            separator=self.sep,
+            index_offset=self.indexOffset,
+            is_filtered=bool(is_filtered),
+            filtering_cutoff=filtering_cutoff,
+        )
+        self.validBarcodeIdx = self._engine.validCellIndexes - self.indexOffset
+        self._cellNames = self._cellNames[self._engine.validCellIndexes]
+        self.nCells = self._engine.nCells
+        _warn_about_ids("Barcodes", cell_id_place, [], unique=self._cellNames.tolist())
+
+    def _handle_version(self):
+        return dict(self._tableColumns)
+
+    def _read_dataset(self, key: str | None = None):
+        if key == "cell_names":
+            return list(self._cellNames)
+        vals = self._featureColumns[key]
+        return None if vals is None else list(vals)
+
+    def read_header(self) -> pd.DataFrame:
+        """Returns the number of features, barcodes and entries that the
+        matrix file declares.
+
+        Raises:
+            ValueError: If the matrix file declares no barcodes, or the
+                        reader reads none.
+        """
+        n_features, n_cells = self._header.n_rows, self._header.n_columns
+        if self._orientation == "cellsByFeatures":
+            n_features, n_cells = n_cells, n_features
+        header = pd.DataFrame(
+            {
+                "nFeatures": [n_features],
+                "nCells": [n_cells],
+                "nCounts": [self._header.n_entries],
+            }
+        )
+        if header["nCells"][0] == 0 and self.nCells > 0:
+            raise ValueError(
+                "ERROR: Barcode count in MTX header is 0 but barcodes are present in the barcodes file"
+            )
+        if header["nCells"][0] > 0 and self.nCells == 0:
+            raise ValueError(
+                "ERROR: Barcode count in MTX header is greater than 0 but no barcodes are present in the barcodes file"
+            )
+        if header["nCells"][0] == 0 and self.nCells == 0:
+            raise ValueError(
+                "ERROR: Barcode count in MTX header and barcodes file is 0. No data to read"
+            )
+        return header
+
+    def consume(
+        self,
+        batch_size: int,
+        lines_in_mem: int = int(1e5),
+        dtype=np.uint32,
+    ) -> Generator[coo_matrix, None, None]:
+        """Yields chunks of data from the MTX file.
+
+        Each chunk holds the next `batch_size` cells as rows, in the order of
+        `cell_names`, and the last chunk holds the rest.
+
+        Args:
+            batch_size: The number of barcodes to process in each batch.
+            lines_in_mem: The number of lines to read into memory.
+            dtype: The data type of the matrix.
+        """
+        batch_size, lines_in_mem = int(batch_size), int(lines_in_mem)
+        if batch_size < 1:
+            raise ValueError(
+                f"batch_size must be a number of cells of at least 1, not {batch_size}"
+            )
+        if lines_in_mem < 1:
+            raise ValueError(
+                f"lines_in_mem must be a number of lines of at least 1, not {lines_in_mem}"
+            )
+        return self._engine.consume(batch_size, lines_in_mem, dtype)
+
+    def close(self) -> None:
+        """Removes the temporary files of a matrix that is still being read."""
+        self._engine.release()
+
+
+class CrDirReader(MtxReader):
+    """A class to read in CellRanger (Cr) data, in the form of a directory.
+
+    Subclass of MtxReader, which reads the matrix and its tables, and of
+    CrReader.
+
+    The directory holds a count matrix in Matrix Market format with its
+    tables of features and barcodes. The names that Cell Ranger gives the
+    three files are looked for first: `matrix.mtx`, then `features.tsv`,
+    `genes.tsv` or `peaks.bed`, and `barcodes.tsv`, each plain or with `.gz`.
+    Other files in the directory are ignored.
+
+    Only when one of the three is absent does the reader look for a matrix
+    under another name: `<prefix>matrix.mtx` with `<prefix>features.tsv`,
+    `<prefix>genes.tsv` or `<prefix>peaks.bed` and `<prefix>barcodes.tsv`, or
+    the files of Parse Biosciences, `count_matrix.mtx` or `DGE.mtx` with
+    `all_genes.csv` and `cell_metadata.csv`. The directory must then hold
+    exactly one such matrix; MtxReader reads a matrix that is named.
+
+    A matrix under the names of Cell Ranger that is not what it declares is
+    read, since earlier releases read it too, with a warning for each of
+    these: a number of entries other than the declared one, entries without a
+    value and entries of barcodes that the table does not list, which are
+    left out, and a pattern matrix, whose entries are read as counts of 1. A
+    matrix under another name raises a ValueError for each of them. A matrix
+    that declares entries and holds none raises a ValueError under any name.
+    Blank lines at the end of `barcodes.tsv`, past the barcodes that the
+    matrix declares, are left out. A table that lists more barcodes than
+    that otherwise raises a ValueError when every barcode is read, since a
+    header line in it would shift every barcode by one; above a cutoff it is
+    read with a warning, as earlier releases read it.
+
     Args:
         loc (str): Path for the directory containing the cellranger output.
-        mtx_separator (str): Column delimiter in the MTX file (Default value: ' ')
-        index_offset (int): This value is added to each feature index (Default value: -1)
+        mtx_separator (str): Column delimiter in the MTX file. A space stands
+                             for any white space. (Default value: ' ')
+        index_offset (int): This value is added to each feature index and
+                            each barcode index (Default value: -1)
+        is_filtered: Whether to read every barcode. When False, only the
+                     barcodes whose total count is above `filtering_cutoff`
+                     are read. (Default value: True)
+        filtering_cutoff: The total count that a barcode must exceed to be
+                          read when `is_filtered` is False.
+                          (Default value: 500)
 
     Attributes:
         loc: Path for the directory containing the cellranger output.
@@ -342,273 +729,82 @@ class CrDirReader(CrReader):
         filtering_cutoff: int = 500,
     ):
         self.loc: str = loc.rstrip("/") + "/"
-        self.matFn = None
-        self.sep = mtx_separator
-        self.indexOffset = index_offset
-        self.validBarcodeIdx = None
-        super().__init__(self._handle_version())
-        if is_filtered:
-            self.validBarcodeIdx = np.array(range(self.nCells))
-            self.validBarcodeIdx -= self.indexOffset
-        else:
-            self.validBarcodeIdx = self._get_valid_barcodes(filtering_cutoff)
-        self.nCells = len(self.validBarcodeIdx)
-
-    def _handle_version(self):
-        show_error = False
-        if os.path.isfile(self.loc + "matrix.mtx.gz"):
-            self.matFn = self.loc + "matrix.mtx.gz"
-        elif os.path.isfile(self.loc + "matrix.mtx"):
-            self.matFn = self.loc + "matrix.mtx"
-        else:
-            show_error = True
-        if os.path.isfile(self.loc + "features.tsv.gz"):
-            feat_fn = "features.tsv.gz"
-        elif os.path.isfile(self.loc + "features.tsv"):
-            feat_fn = "features.tsv"
-        elif os.path.isfile(self.loc + "genes.tsv.gz"):
-            feat_fn = "genes.tsv.gz"
-        elif os.path.isfile(self.loc + "genes.tsv"):
-            feat_fn = "genes.tsv"
-        elif os.path.isfile(self.loc + "peaks.bed"):
-            feat_fn = "peaks.bed"
-        elif os.path.isfile(self.loc + "peaks.bed.gz"):
-            feat_fn = "peaks.bed.gz"
-        else:
-            feat_fn = None
-            show_error = True
-        if os.path.isfile(self.loc + "barcodes.tsv.gz"):
-            cell_fn = "barcodes.tsv.gz"
-        elif os.path.isfile(self.loc + "barcodes.tsv"):
-            cell_fn = "barcodes.tsv"
-        else:
-            cell_fn = None
-            show_error = True
-        if show_error:
-            raise IOError(
-                "ERROR: Couldn't find either of these expected combinations of files:\n"
-                "\t- matrix.mtx, barcodes.tsv and genes.tsv\n"
-                "\t- matrix.mtx.gz, barcodes.tsv.gz and features.tsv.gz\n"
-                "Please make sure that you have not compressed or uncompressed the Cellranger output files "
-                "manually"
-            )
-        return {
-            "feature_ids": (feat_fn, 0),
-            "feature_names": (feat_fn, 1),
-            "feature_types": (feat_fn, 2),
-            "cell_names": (cell_fn, 0),
-        }
-
-    def _read_dataset(self, key: Optional[str] = None):
-        try:
-            vals = [
-                x.split("\t")[self.grpNames[key][1]]
-                for x in read_file(self.loc + self.grpNames[key][0])
-            ]
-        except IndexError:
-            logger.warning(
-                f"{key} extraction failed from {self.grpNames[key][0]} "
-                f"in column {self.grpNames[key][1]}",
-                flush=True,
-            )
-            vals = None
-        return vals
-
-    def read_header(self) -> pd.DataFrame:
-        header = pd.read_csv(
-            self.matFn,
-            comment="%",
-            sep=self.sep,
-            header=None,
-            nrows=1,
-            names=["nFeatures", "nCells", "nCounts"],
-        )
-        if header["nCells"][0] == 0 and self.nCells > 0:
-            raise ValueError(
-                "ERROR: Barcode count in MTX header is 0 but barcodes are present in the barcodes file"
-            )
-        if header["nCells"][0] > 0 and self.nCells == 0:
-            raise ValueError(
-                "ERROR: Barcode count in MTX header is greater than 0 but no barcodes are present in the barcodes file"
-            )
-        if header["nCells"][0] == 0 and self.nCells == 0:
-            raise ValueError(
-                "ERROR: Barcode count in MTX header and barcodes file is 0. No data to read"
-            )
-        return header
-
-    def process_batch(self, dfs: List[pd.DataFrame], filtering_cutoff: int) -> np.array:
-        """Returns a list of valid barcodes after filtering out background barcodes for a given batch.
-
-        Args:
-            dfs: A Polar DataFrame containing a chunk of data from the MTX file.
-            filtering_cutoff: The cutoff value for filtering out background barcodes
-        """
-        pl_dfs = [pl.DataFrame(df) for df in dfs]
-        pl_dfs = pl.concat(pl_dfs)
-        dfs_ = pl_dfs.group_by("barcode").agg(pl.sum("count"))
-        dfs_ = dfs_.filter(pl.col("count") > filtering_cutoff)
-        return np.sort(dfs_["barcode"])
-
-    def _get_valid_barcodes(
-        self,
-        filtering_cutoff: int,
-        batch_size: int = int(10e3),
-        lines_in_mem: int = int(10e5),
-    ) -> np.ndarray:
-        """Returns a list of valid barcodes after filtering out background barcodes.
-
-        Args:
-            filtering_cutoff: The cutoff value for filtering out background barcodes.
-            batch_size: The number of barcodes to process in each batch.
-            lines_in_mem: The number of lines to read into memory
-        """
-        test_counter = 0
-        matrixIO = pd.read_csv(
-            self.matFn,
-            comment="%",
-            sep=self.sep,
-            header=0,
-            chunksize=lines_in_mem,
-            names=["gene", "barcode", "count"],
+        triplet, named_by_cellranger = self._find_files()
+        self._open(
+            triplet,
+            cell_id_key=None,
+            mtx_separator=mtx_separator,
+            index_offset=index_offset,
+            is_filtered=is_filtered,
+            filtering_cutoff=filtering_cutoff,
+            lenient=named_by_cellranger,
         )
 
-        header = self.read_header()
-        nChunks = math.ceil(header["nCounts"][0] / lines_in_mem)
-        test_counter = 0
-        valid_idx = []
-        start = 1
+    def _find_files(self) -> tuple[MtxTriplet, bool]:
+        """Finds the matrix and its two tables in the directory.
 
-        dfs = []
-        for chunk in tqdmbar(
-            # range(nChunks),
-            matrixIO,
-            total=nChunks,
-            desc="Filtering out background barcodes",
-        ):
-            if (
-                (chunk.iloc[-1]["barcode"] - start) >= batch_size
-            ):  # If the last "cell id" is greater than the start + batch size
-                # Filter rows in the current chunk that belong to the current batch
-                idx = np.array(
-                    chunk["barcode"].values < (batch_size + start)
-                )  # This is the crucial line. This makes sure that if any cell ID is spread over multiple chunks, it is not missed, as any cell ID that is less than the batch size + start is included.
-                # If no rows belong to the current batch, move to the next batch.
-                if idx.sum() == 0:
-                    dfs.append(chunk)
-                    start += batch_size
-                    test_counter += len(chunk)
-                    continue
-                # Process the rows belonging to the current batch
-                mask_pos = np.where(idx)[0]
-                mask_neg = np.where(~idx)[0]
-                dfs.append(chunk.iloc[mask_pos])
-                valid_idx.append(self.process_batch(dfs, filtering_cutoff))
-                # Prepare for the next batch
-                del dfs
-                dfs = [chunk.iloc[mask_neg]]
-                start += batch_size
-            else:
-                # If we haven't reached the batch boundary, accumulate the chunk
-                dfs.append(chunk)
-            test_counter += len(chunk)
-        # Process any remaining data after the main loop
-        if len(dfs) > 0:
-            valid_idx.append(self.process_batch(dfs, filtering_cutoff))
-        # Verify that all rows were processed
-        assert test_counter == header["nCounts"][0]
-        return np.sort(np.unique(np.hstack(valid_idx)))
-
-    def to_sparse(self, a: np.ndarray, dtype) -> coo_matrix:
-        """Returns the input data as a sparse (COO) matrix.
-
-        Args:
-            a: Sparse matrix, contains a chunk of data from the MTX file.
-            dtype:
+        Returns:
+            The three files, and whether they have the names that Cell Ranger
+            gives them.
         """
-        c = (a[:, 1] - a[0, 1]).astype(int)
-        return coo_matrix(
-            (
-                a[:, 2],
+        found = [
+            next((x for x in names if os.path.isfile(self.loc + x)), None)
+            for names in (
+                ("matrix.mtx.gz", "matrix.mtx"),
                 (
-                    c,
-                    (a[:, 0] + self.indexOffset).astype(int),
+                    "features.tsv.gz",
+                    "features.tsv",
+                    "genes.tsv.gz",
+                    "genes.tsv",
+                    "peaks.bed",
+                    "peaks.bed.gz",
                 ),
-            ),
-            shape=(c[-1] + 1, self.nFeatures),
-            dtype=dtype,
-        )
-
-    def cell_names(self) -> List[str]:
-        """Returns a list of names of the cells in the dataset."""
-        vals = np.array(self._read_dataset("cell_names"))
-        if self.validBarcodeIdx is not None:
-            vals = vals[(self.validBarcodeIdx + self.indexOffset)]
-        return list(vals)
-
-    def rename_batches(self, collect: List[pd.DataFrame]) -> List:
-        collect = [pl.DataFrame(df) for df in collect]
-        df = pl.concat(collect)
-        barcodes = np.array(df["barcode"])
-        count_hash = {}
-        for i, x in enumerate(np.unique(barcodes)):
-            count_hash[x] = i
-        cell_idx = np.array([count_hash[x] for x in barcodes])
-        df = df.with_columns([pl.Series("barcode", cell_idx)])
-        return np.array(df)
-
-    # noinspection DuplicatedCode
-    def consume(
-        self,
-        batch_size: int,
-        lines_in_mem: int = int(1e5),
-        dtype=np.uint32,
-    ) -> Generator[coo_matrix, None, None]:
-        """Yields chunks of data from the MTX file.
-
-        Args:
-            batch_size: The number of barcodes to process in each batch.
-            lines_in_mem: The number of lines to read into memory.
-            dtype: The data type of the matrix.
-        """
-        matrixIO = pd.read_csv(
-            self.matFn,
-            comment="%",
-            sep=self.sep,
-            header=0,
-            chunksize=lines_in_mem,
-            names=["gene", "barcode", "count"],
-        )
-        # Rows read but not yet yielded, in file order. Barcodes come in
-        # increasing order, so the last barcode of a read may continue in the
-        # next one: a batch is complete only when more barcodes are pending.
-        pending = None
-        for chunk in matrixIO:
-            chunk = chunk[chunk["barcode"].isin(self.validBarcodeIdx)]
-            pending = chunk if pending is None else pd.concat([pending, chunk])
-            barcodes = np.unique(pending["barcode"].values)
-            # A read can hold several batches when cells have few entries.
-            while len(barcodes) > batch_size:
-                in_batch = pending["barcode"].isin(barcodes[:batch_size])
-                yield self.to_sparse(
-                    np.array(self.rename_batches([pending[in_batch]])), dtype=dtype
-                )
-                pending = pending[~in_batch]
-                barcodes = barcodes[batch_size:]
-        if pending is not None and len(pending) > 0:
-            yield self.to_sparse(
-                np.array(self.rename_batches([pending])), dtype=dtype
+                ("barcodes.tsv.gz", "barcodes.tsv"),
             )
+        ]
+        if None not in found:
+            return (
+                MtxTriplet(
+                    matrix=self.loc + found[0],
+                    features=self.loc + found[1],
+                    cells=self.loc + found[2],
+                    parseLayout=False,
+                ),
+                True,
+            )
+        triplets = matrix_triplets(self.loc) if os.path.isdir(self.loc) else ()
+        if len(triplets) == 1:
+            return triplets[0], False
+        if len(triplets) > 1:
+            raise ValueError(
+                f"{self.loc} holds {len(triplets)} matrices with their tables: "
+                f"{', '.join(os.path.basename(x.matrix) for x in triplets)}. "
+                "Read one of them with MtxReader."
+            )
+        raise OSError(
+            f"No count matrix with its tables of features and barcodes was found in {self.loc}. "
+            "The reader looks for matrix.mtx with features.tsv, genes.tsv or peaks.bed and barcodes.tsv, "
+            "for the same names after a shared prefix, and for count_matrix.mtx or DGE.mtx with "
+            "all_genes.csv and cell_metadata.csv. Each file may end in .gz."
+        )
 
 
 class H5adReader:
     """A class to read in data from a H5ad file (h5 file with AnnData
     information).
 
+    The reader reads the matrix that `matrix_key` names, which is `X` by
+    default. `H5adReader.from_inspect(inspect_h5ad(h5ad_fn))` opens a reader
+    on the matrix that holds the counts instead, which can be `raw/X` or a
+    layer.
+
     Args:
         h5ad_fn: Path to H5AD file
         cell_attrs_key: H5 group under which cell attributes are saved.(Default value: 'obs')
         feature_attrs_key: H5 group under which feature attributes are saved.(Default value: 'var')
+                           With the default and a matrix under `raw` (`raw/X`, or `raw.X` in files written
+                           before anndata 0.7), `raw/var` (`raw.var`) is read when it has one row for each
+                           column of the matrix and `var` has not.
         cell_ids_key: Key in `obs` group that contains unique cell IDs. By default the index will be used.
         feature_ids_key: Key in `var` group that contains unique feature IDs. By default the index will be used.
         feature_name_key: Key in `var` group that contains feature names. (Default: gene_short_name)
@@ -656,6 +852,17 @@ class H5adReader:
             feature_attrs_key,
             obsm_attrs_key,
         )
+        if feature_attrs_key == "var":
+            raw_table = raw_feature_table(self.h5, matrix_key)
+            if raw_table is not None:
+                # `raw` can hold more features than `X`, and `var` then has
+                # no row for some columns of a matrix under `raw`.
+                logger.info(
+                    f"`var` does not hold one row for each column of the matrix "
+                    f"`{matrix_key}`, and `{raw_table}` does. The feature "
+                    f"attributes are read from `{raw_table}`."
+                )
+                self.featureAttrsKey = raw_table
         self.groupCodes = {
             self.cellAttrsKey: self._validate_group(self.cellAttrsKey),
             self.featureAttrsKey: self._validate_group(self.featureAttrsKey),
@@ -677,6 +884,26 @@ class H5adReader:
             # A file that the reader refuses is closed, so it can be replaced.
             self.h5.close()
             raise
+
+    @classmethod
+    def from_inspect(cls, inspection: H5adInspectResult, **overrides) -> "H5adReader":
+        """Opens a reader on the matrix and with the keys that `inspect_h5ad` found.
+
+        `inspect_h5ad` chooses the matrix that holds the counts, which can be
+        `X`, `raw/X` or a layer, and finds the feature table and the columns
+        of IDs and names that belong to it. `H5adReader(h5ad_fn)` reads `X`.
+
+        Args:
+            inspection: The result of `inspect_h5ad`.
+            **overrides: Arguments of `H5adReader` that replace the inspected
+                         ones or add to them, such as `dtype`. To read another
+                         matrix, pass `matrix_key` to `inspect_h5ad` instead,
+                         so that the feature table and the keys are found for
+                         that matrix.
+        """
+        reader_kwargs = inspection.to_reader_kwargs()
+        reader_kwargs.update(overrides)
+        return cls(**reader_kwargs)
 
     def _validate_group(self, group: str) -> int:
         if group not in self.h5:

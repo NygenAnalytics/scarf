@@ -71,6 +71,13 @@ lists GPL-licensed packages that Scarf can use but does not install by default.
 - License: BSD-3-Clause
 - Used in: `scarf/_readers/_text.py` (the renaming of repeated feature ids at import and at merge, which follows `make_index_unique`, the function behind `var_names_make_unique`).
 
+### BPCells
+
+- Source: <https://github.com/bnprks/BPCells>
+- Copyright (c) 2021-2023 BPCells contributors
+- License: BPCells is licensed under the Apache-2.0 or the MIT License, at the recipient's choice. Scarf uses it under the MIT License.
+- Used in: `scarf/_readers/_seurat/operations.py` (`_rank_values` follows `ColwiseRank`).
+
 ## Optional packages that Scarf does not install by default
 
 Scarf contains no code from these GPL-licensed packages. The default installation leaves them out,
@@ -82,6 +89,14 @@ and the extras named below install them:
 - [leidenalg](https://github.com/vtraag/leidenalg) (GPL-3.0-or-later) and
   [igraph](https://github.com/igraph/python-igraph) (GPL-2.0-or-later), with the `leiden` extra.
   They compute Leiden clustering (`DataStore.run_leiden_clustering`).
+
+## Test datasets
+
+The tests read the third-party files below, which are not part of the Scarf package.
+
+| File | Source | License |
+| --- | --- | --- |
+| `tests/data/seurat_assay5_synthetic.rds` | `tests/data/synthetic.rds` from <https://github.com/harryhaller001/readseurat> at commit 8a688b47df27f90e98a4c57ddd9e47c0e5ded01e, unmodified | MIT, Copyright (c) 2026 harryhaller001. The license text is under "readseurat" below. |
 
 ## License texts
 
@@ -272,4 +287,54 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### BPCells
+
+```text
+Copyright (c) 2021-2023 BPCells contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### readseurat
+
+```text
+MIT License
+
+Copyright (c) 2026 harryhaller001
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```

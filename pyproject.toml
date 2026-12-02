@@ -77,6 +77,9 @@ testpaths = [
     "scarf/tests",
     "tests",
 ]
+markers = [
+    "slow: tests that take longer than about ten seconds",
+]
 
 [tool.interrogate]
 ignore-init-method = true
