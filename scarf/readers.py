@@ -13,6 +13,7 @@
 
 import os
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Callable
 from typing import IO, Dict, Generator, List, Optional, Tuple
 
@@ -38,6 +39,7 @@ from ._readers._h5ad_inspect import (
     raw_feature_table,
 )
 from ._readers._sparse import ROW_BYTES, SparseRowStore
+from ._readers._text import check_identifiers, dataset_place, utf8_texts
 from ._readers.mtx import (
     MtxEngine,
     MtxTriplet,
@@ -106,6 +108,46 @@ def read_file(fn: str):
     fh = get_file_handle(fn)
     for line in fh:
         yield line.rstrip()
+
+
+# What messages call the values of each dataset of a 10x HDF5 file, by its
+# `grpNames` key.
+_H5_VALUES = {
+    "cell_names": "Cell Ranger barcodes",
+    "feature_ids": "Cell Ranger feature IDs",
+    "feature_names": "Cell Ranger feature names",
+    "feature_types": "Cell Ranger feature types",
+}
+
+
+def _warn_about_ids(
+    label: str, place: str, ids: list[str], unique: list[str] | None = None
+) -> None:
+    """Warns about IDs that are blank, and about IDs that repeat.
+
+    An import stores such IDs as the file holds them, as it always has, so
+    they are reported and not refused.
+
+    Args:
+        label: What the IDs are, such as `Cell Ranger barcodes`.
+        place: Where the IDs are, such as a dataset of a file.
+        ids: Every ID, in the order of the file. One that is empty or holds
+             only white space is reported with its row.
+        unique: The IDs that are checked for repeats: the barcodes that are
+                read. No ID is checked without them.
+    """
+    if not all(map(str.strip, ids)):
+        try:
+            check_identifiers(np.asarray(ids, dtype=object), label, place)
+        except ValueError as refusal:
+            logger.warning(f"{refusal}. An import stores them as they are.")
+    if unique is not None and len(set(unique)) < len(unique):
+        repeated = [str(x) for x, count in Counter(unique).items() if count > 1]
+        logger.warning(
+            f"{label} must be unique, but {place} repeats {len(repeated)} of "
+            f"them, such as {repeated[0]!r}. An import stores them as they "
+            "are, so several cells have the same ID."
+        )
 
 
 class CrReader(ABC):
@@ -242,6 +284,9 @@ class CrH5Reader(CrReader):
 
     Subclass of CrReader.
 
+    Barcodes and feature IDs that are blank, and barcodes that repeat, are
+    reported in a warning and read as the file holds them.
+
     Args:
         h5_fn: File name for the h5 file.
 
@@ -253,18 +298,28 @@ class CrH5Reader(CrReader):
         assayFeats: A DataFrame with information about the features in the assay.
         h5obj: A File object from the h5py package.
         grp: Current active group in the hierarchy.
+
+    Raises:
+        ValueError: If a barcode, or the ID, name or type of a feature, is
+                    not UTF-8 text. The message names the dataset and the row.
     """
 
     def __init__(self, h5_fn, is_filtered: bool = True, filtering_cutoff: int = 500):
         self.h5obj = h5py.File(h5_fn, mode="r")
         self.grp = None
         self.validBarcodeIdx = None
-        super().__init__(self._handle_version())
-        if is_filtered:
-            self.validBarcodeIdx = np.array(range(self.nCells))
-        else:
-            self.validBarcodeIdx = self._get_valid_barcodes(filtering_cutoff)
-        self.nCells = len(self.validBarcodeIdx)
+        try:
+            super().__init__(self._handle_version())
+            if is_filtered:
+                self.validBarcodeIdx = np.array(range(self.nCells))
+            else:
+                self.validBarcodeIdx = self._get_valid_barcodes(filtering_cutoff)
+            self.nCells = len(self.validBarcodeIdx)
+            self._warn_about_ids()
+        except BaseException:
+            # A reader that is not created leaves no open file behind.
+            self.h5obj.close()
+            raise
 
     def _handle_version(self):
         root_key = list(self.h5obj.keys())[0]
@@ -309,7 +364,35 @@ class CrH5Reader(CrReader):
         return np.where(np.hstack(valid_idx))[0]
 
     def _read_dataset(self, key: Optional[str] = None):
-        return [x.decode("UTF-8") for x in self.grp[self.grpNames[key]][:]]
+        return utf8_texts(
+            self.grp[self.grpNames[key]][:],
+            f"{_H5_VALUES[key]} must be UTF-8 text",
+            self._dataset_place(key),
+        )
+
+    def _dataset_place(self, key: str) -> str:
+        """Names the dataset of a `grpNames` key as messages name it."""
+        name = self.grp[self.grpNames[key]].name
+        return dataset_place(self.h5obj.filename, name.lstrip("/"))
+
+    def _warn_about_ids(self) -> None:
+        """Warns about blank feature IDs, and about barcodes that are blank
+        or that repeat among the ones that are read."""
+        _warn_about_ids(
+            _H5_VALUES["feature_ids"],
+            self._dataset_place("feature_ids"),
+            self._read_dataset("feature_ids"),
+        )
+        barcodes = self._read_dataset("cell_names")
+        kept = barcodes
+        if len(self.validBarcodeIdx) != len(barcodes):
+            kept = [barcodes[x] for x in self.validBarcodeIdx]
+        _warn_about_ids(
+            _H5_VALUES["cell_names"],
+            self._dataset_place("cell_names"),
+            barcodes,
+            unique=kept,
+        )
 
     def cell_names(self) -> List[str]:
         """Returns a list of names of the cells in the dataset."""
@@ -369,6 +452,9 @@ class MtxReader(CrReader):
     Parse Biosciences: comma-separated with a header, the genes in the
     columns `gene_id` and `gene_name` and the cell IDs in `bc_wells` or
     `bc_index`. Each file may be gzip-compressed, whatever its name.
+
+    Barcodes and feature IDs that are blank, and barcodes that repeat, are
+    reported in a warning and read as the tables hold them.
 
     Args:
         matrix_path: Path of the Matrix Market file.
@@ -456,6 +542,11 @@ class MtxReader(CrReader):
         # Every barcode of the table until the matrix is scanned, then the
         # ones that are read.
         self._cellNames = np.asarray(tables.cellNames, dtype=str)
+        _warn_about_ids("Feature IDs", tables.featureIdPlace, tables.featureIds)
+        _warn_about_ids("Barcodes", tables.cellIdPlace, tables.cellNames)
+        cell_id_place = tables.cellIdPlace
+        # The array holds the barcodes from here on, and the list is let go.
+        del tables
         self._header = count_matrix_header(self.matFn, self.sep)
         super().__init__(self._handle_version())
         self._orientation, check_listed = matrix_orientation(
@@ -484,6 +575,7 @@ class MtxReader(CrReader):
         self.validBarcodeIdx = self._engine.validCellIndexes - self.indexOffset
         self._cellNames = self._cellNames[self._engine.validCellIndexes]
         self.nCells = self._engine.nCells
+        _warn_about_ids("Barcodes", cell_id_place, [], unique=self._cellNames.tolist())
 
     def _handle_version(self):
         return dict(self._tableColumns)

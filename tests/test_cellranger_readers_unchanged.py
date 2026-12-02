@@ -657,6 +657,94 @@ def test_last_feature_type_of_a_single_feature_gets_no_assay(tmp_path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        (
+            {},
+            (892, "19c98fa73d53794d", "f444e42a3a9971ab", 8671085, 2017078),
+        ),
+        (
+            {"is_filtered": False, "filtering_cutoff": 5000},
+            (776, "266c2f602c5f4202", "d3ecef721948f295", 8266868, 1918048),
+        ),
+    ],
+    ids=["every barcode", "barcodes above 5000 counts"],
+)
+def test_h5_file_of_cell_ranger_reads_what_0_32_5_read(options, expected) -> None:
+    reader = scarf.CrH5Reader(str(DATASETS / "1K_pbmc_citeseq.h5"), **options)
+    try:
+        assert reader.nFeatures == 36611
+        assert list(reader.assayFeats.columns) == ["RNA", "ADT"]
+        assert reader.assayFeats.loc["nFeatures"].tolist() == [36601, 10]
+        # Digests of what Scarf 0.32.5 read from the same file.
+        assert text_digest(reader.feature_ids()) == "aad1ea06704b8124"
+        assert text_digest(reader.feature_names()) == "bc9fadc6496cb292"
+        assert text_digest(reader.feature_types()) == "a6edd3d538802a5c"
+        batches = list(reader.consume(250))
+        assert (
+            reader.nCells,
+            text_digest(reader.cell_names()),
+            array_digest(np.asarray(reader.validBarcodeIdx, dtype=np.int64)),
+            sum(int(batch.data.sum()) for batch in batches),
+            sum(batch.nnz for batch in batches),
+        ) == expected
+        assert all(type(value) is str for value in reader.feature_ids()[:5])
+    finally:
+        reader.close()
+
+
+# Each case: the arguments of write_10x_h5 and of the reader, and the store
+# that 0.32.5 wrote.
+H5_UNCHANGED = {
+    "counts alone": ({}, {}, rna(COUNTS)),
+    "barcodes above a total of 4": (
+        {},
+        {"is_filtered": False, "filtering_cutoff": 4},
+        rna([COUNTS[0], COUNTS[2]], cells=["c0", "c2"]),
+    ),
+    "a blank feature id": (
+        {"feature_ids": ["f0", "", "f2"]},
+        {},
+        rna(COUNTS, ids=["f0", "", "f2"]),
+    ),
+    "a blank barcode": (
+        {"barcodes": ["c0", "  ", "c2"]},
+        {},
+        rna(COUNTS, cells=["c0", "  ", "c2"]),
+    ),
+    "a barcode that repeats": (
+        {"barcodes": ["c0", "c2", "c2"]},
+        {},
+        rna(COUNTS, cells=["c0", "c2", "c2"]),
+    ),
+    "text of several bytes to a character": (
+        {"barcodes": ["c0", "細胞", "c2"], "feature_names": ["g0", "Ünïcödé", "g2"]},
+        {},
+        rna(COUNTS, cells=["c0", "細胞", "c2"], names=["g0", "Ünïcödé", "g2"]),
+    ),
+}
+
+
+@pytest.mark.parametrize("layout", ["v3", "v2"])
+@pytest.mark.parametrize("case", list(H5_UNCHANGED))
+def test_h5_file_that_0_32_5_imports_gives_the_same_store(
+    tmp_path, case, layout
+) -> None:
+    file_options, options, expected = H5_UNCHANGED[case]
+    path = write_10x_h5(
+        tmp_path / "counts.h5", np.array(COUNTS), layout=layout, **file_options
+    )
+    reader = scarf.CrH5Reader(str(path), **options)
+    try:
+        assert reader.cell_names() == expected["cells"]
+        assert reader.grp.name == ("/matrix" if layout == "v3" else "/GRCh38")
+        root = import_store(reader, tmp_path / "imported.zarr")
+    finally:
+        reader.close()
+    assert store_content(root) == expected
+
+
 def hashtag_types(hto_indices: list[int], feat_types: np.ndarray) -> np.ndarray:
     """Return feature types in which the antibodies at ``hto_indices`` are hashtags."""
     if set(feat_types[hto_indices]) == {ANTIBODY}:
