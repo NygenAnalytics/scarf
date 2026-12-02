@@ -92,7 +92,9 @@ def create_zarr_dataset(
 
 def dtype_fix(dtype, data: np.ndarray):
     if dtype is None or dtype == object:
-        return "U" + str(max([len(str(x)) for x in data]))
+        # At least one character wide: zarr cannot read back a text array of
+        # zero width, which values that are all empty strings would give.
+        return "U" + str(max(1, max([len(str(x)) for x in data])))
     if np.issubdtype(data.dtype, np.dtype("S")):
         try:
             adata = data.astype("U")
@@ -160,6 +162,18 @@ def create_zarr_obj_array(
             overwrite=overwrite,
             compressor=compressor,
         )
+
+
+def read_zarr_obj_array(array: zarr.Array) -> np.ndarray:
+    """Returns all values of an array created by `create_zarr_obj_array`.
+
+    Releases up to 0.32.5 stored text values that were all empty strings in
+    an array of zero width (`<U0`), which zarr cannot read back. Such an array
+    is returned as empty strings.
+    """
+    if array.dtype.kind == "U" and array.dtype.itemsize == 0:
+        return np.full(array.shape, "", dtype="U1")
+    return array[:]
 
 
 def create_zarr_count_assay(
@@ -1140,7 +1154,7 @@ class SubsetZarr:
             if i in ["I"] and self.resetCells:
                 create_zarr_obj_array(g, "I", [True for _ in range(n_cells)], "bool")
                 continue
-            v = cell_data[i][:][self.cellIdx]
+            v = read_zarr_obj_array(cell_data[i])[self.cellIdx]
             create_zarr_obj_array(g, i, v, dtype=v.dtype)
 
     def _prep_counts(self):

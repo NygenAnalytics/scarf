@@ -1,12 +1,14 @@
 from contextlib import contextmanager
 
 import anndata as ad
+import numpy as np
 import pandas as pd
 import pytest
 import zarr
 
 import scarf
 from scarf.utils import logger
+from scarf.writers import create_cell_data, create_zarr_count_assay
 
 
 def pytest_report_header(config):
@@ -62,6 +64,53 @@ def open_h5ad():
             reader.h5.close()
 
     return _open
+
+
+@pytest.fixture
+def write_store(tmp_path):
+    """Returns a function that writes a store below `tmp_path` and returns its path.
+
+    The store is written with the functions that every Scarf writer uses.
+    `assays` maps an assay name to its dense counts, feature ids and feature
+    names.
+    """
+
+    def _write(name, cell_ids, assays, chunk_size=(5, 4)):
+        path = tmp_path / name
+        root = zarr.open(str(path), mode="w")
+        ids = np.array(cell_ids)
+        create_cell_data(root, None, ids, ids)
+        for assay_name, (x, feature_ids, feature_names) in assays.items():
+            counts = create_zarr_count_assay(
+                root,
+                assay_name,
+                None,
+                chunk_size,
+                x.shape[0],
+                feature_ids,
+                feature_names,
+                dtype=str(x.dtype),
+            )
+            counts[:] = x
+        return path
+
+    return _write
+
+
+@pytest.fixture
+def load_datastore():
+    """Returns a function that opens a store without filtering cells or features."""
+
+    def _load(path, **kwargs):
+        return scarf.DataStore(
+            str(path),
+            nthreads=1,
+            min_features_per_cell=0,
+            min_cells_per_feature=0,
+            **kwargs,
+        )
+
+    return _load
 
 
 @pytest.fixture

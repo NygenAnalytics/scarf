@@ -11,7 +11,7 @@ from zarr import hierarchy as z_hierarchy
 
 from .feat_utils import fit_lowess
 from .utils import logger
-from .writers import create_zarr_obj_array
+from .writers import create_zarr_obj_array, read_zarr_obj_array
 
 zarrGroup = z_hierarchy.Group
 
@@ -231,7 +231,7 @@ class MetaData:
         Returns:
 
         """
-        return self._get_array(column)[:]
+        return read_zarr_obj_array(self._get_array(column))
 
     def active_index(self, key: str) -> np.ndarray:
         """
