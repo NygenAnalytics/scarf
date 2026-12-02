@@ -734,6 +734,54 @@ def count_matrix_header(
         return header
 
 
+def listed_barcodes(
+    header: MatrixMarketHeader,
+    n_features: int,
+    barcodes: list[str],
+    *,
+    cell_path: str,
+) -> int:
+    """Return how many barcodes of the table a matrix read as Scarf 0.32 read
+    it holds.
+
+    The barcodes are the columns of the matrix, or its rows when only the
+    rows are as many as the features of the table. Blank lines at the end of
+    the table, past the barcodes that the matrix declares, hold no barcode:
+    Scarf 0.32 left them out when it kept the barcodes above a cutoff, and
+    refused the table otherwise. The table is left as it is when the matrix
+    declares no barcodes, for the checks that Scarf 0.32 made of such a
+    matrix, and when the first line of the file is its dimensions line: such
+    a file has no banner, and its first line may be an entry, which Scarf 0.32
+    read as the line of names of a table.
+
+    Args:
+        header: The matrix's header.
+        n_features: The features that the table of features lists.
+        barcodes: Each barcode of the table, in its order.
+        cell_path: The table of barcodes, as messages name it.
+
+    Raises:
+        ValueError: If the table lists more barcodes than the matrix
+            declares and a line past them is not blank. A header line in the
+            table gives that count, and Scarf 0.32 then stored every barcode
+            shifted by one, or refused the table.
+    """
+    if n_features != header.n_rows and n_features == header.n_columns:
+        declared = header.n_rows
+    else:
+        declared = header.n_columns
+    if len(barcodes) <= declared or declared == 0 or header.header_lines == 1:
+        return len(barcodes)
+    if all(not barcode.strip() for barcode in barcodes[declared:]):
+        return declared
+    raise ValueError(
+        f"{quoted_value(cell_path)} lists {len(barcodes):,} barcodes, but "
+        f"{header.path} declares {declared:,}. The table may hold a header "
+        "line, which would shift every barcode by one: a table of barcodes "
+        "holds one barcode in each line and no header"
+    )
+
+
 def matrix_orientation(
     header: MatrixMarketHeader,
     n_features: int,

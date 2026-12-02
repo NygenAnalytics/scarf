@@ -1406,27 +1406,19 @@ def test_everything_that_a_matrix_is_read_on_from_is_named_once(
     body = "1 1 5\n3 1\n2 9 4\n2 2 4\n3 2 nan\n2 6 1\n1 3 1\n3 3 9\n1 0 2\n3 3\n2 7 7\n"
     folder = write_mex(tmp_path, ENTRIES)
     write_text(folder / "matrix.mtx", entry_file(body, sizes="3 3 20"))
-    write_text(folder / "barcodes.tsv", "c0\nc1\nc2\nc3\n")
     reader = scarf.CrDirReader(str(folder))
-    assert [warning.split("matrix.mtx", 1)[1] for warning in scarf_warnings[1:]] == [
+    assert [warning.split("matrix.mtx", 1)[1] for warning in scarf_warnings] == [
         " declares 20 entries, but holds 11. The entries that it holds are read.",
         (
             " holds 3 entries without a number for a value. No count is stored for "
             "such an entry."
         ),
         (
-            " holds 4 entries of barcodes outside the 4 barcodes that the table lists, "
+            " holds 4 entries of barcodes outside the 3 barcodes that the table lists, "
             "up to barcode 9. No such entry is read."
         ),
     ]
-    assert "lists 3 features and" in scarf_warnings[0]
-    assert "lists 4 barcodes" in scarf_warnings[0]
-    assert read_dense(reader).tolist() == [
-        [5, 0, 0],
-        [0, 4, 0],
-        [1, 0, 9],
-        [0, 0, 0],
-    ]
+    assert read_dense(reader).tolist() == [[5, 0, 0], [0, 4, 0], [1, 0, 9]]
 
 
 def test_matrix_read_by_its_dimensions_leaves_out_what_the_tables_do_not_list(
@@ -1650,16 +1642,9 @@ def test_banner_that_0_32_ignored_is_read_with_a_warning(
             [row + [0] for row in COUNTS],
             "lists 4 features and .* lists 3 barcodes",
         ),
-        (
-            3,
-            5,
-            "3 3 5",
-            COUNTS + [[0, 0, 0], [0, 0, 0]],
-            "lists 3 features and .* lists 5 barcodes",
-        ),
         (3, 3, "7 9 5", COUNTS, "declares 7 rows and 9 columns, but"),
     ],
-    ids=["more features", "more barcodes", "larger matrix"],
+    ids=["more features", "larger matrix"],
 )
 def test_tables_that_list_other_numbers_than_the_matrix_are_read_with_a_warning(
     tmp_path, scarf_warnings, features, barcodes, sizes, expected, said
@@ -1677,6 +1662,96 @@ def test_tables_that_list_other_numbers_than_the_matrix_are_read_with_a_warning(
         "The rows are read as the listed features and the columns as the "
         "listed barcodes, in the order of the tables."
     )
+
+
+@pytest.mark.parametrize(
+    "barcodes",
+    [
+        "barcode\nc0\nc1\nc2\n",
+        "barcode\nc0\nc1\nc2\n\n",
+        "c0\nc1\nc2\nc3\n",
+        "c0\nc1\nc2\n\nc3\n",
+    ],
+    ids=[
+        "a header line",
+        "a header line and a blank last line",
+        "a barcode past the matrix",
+        "a barcode after a blank line",
+    ],
+)
+@pytest.mark.parametrize("is_filtered", [True, False], ids=["every barcode", "cutoff"])
+def test_table_of_more_barcodes_than_the_matrix_declares_is_refused(
+    tmp_path, barcodes, is_filtered
+) -> None:
+    # With a header line, Scarf 0.32.5 stored every barcode shifted by one
+    # when it kept the barcodes above a cutoff, and refused the table when it
+    # read every barcode. It read a barcode past the matrix above a cutoff
+    # too, which no count tells apart from a header line.
+    folder = write_mex(tmp_path, ENTRIES)
+    write_text(folder / "barcodes.tsv", barcodes)
+    listed = len(barcodes.splitlines())
+    with pytest.raises(
+        ValueError,
+        match=(
+            rf"barcodes.tsv' lists {listed} barcodes, but .*matrix.mtx declares 3\. "
+            "The table may hold a header line, which would shift every barcode"
+        ),
+    ):
+        scarf.CrDirReader(str(folder), is_filtered=is_filtered, filtering_cutoff=0)
+
+
+@pytest.mark.parametrize("is_filtered", [True, False], ids=["every barcode", "cutoff"])
+def test_barcodes_of_a_matrix_whose_rows_are_barcodes_are_held_against_its_rows(
+    tmp_path, is_filtered
+) -> None:
+    # Three barcodes by two features: the rows of the matrix are its barcodes.
+    write_text(
+        tmp_path / "matrix.mtx", entry_file("1 1 5\n3 1 2\n2 2 4\n3 2 9\n", "3 2 4")
+    )
+    write_text(tmp_path / "genes.tsv", f"f0\tg0\t{GENE}\nf1\tg1\t{GENE}\n")
+    write_text(tmp_path / "barcodes.tsv", "c0\nc1\nc2\n\n")
+    reader = scarf.CrDirReader(
+        str(tmp_path), is_filtered=is_filtered, filtering_cutoff=0
+    )
+    assert reader.cell_names() == ["c0", "c1", "c2"]
+    # Entries (barcode, feature, count): (1, 1, 5), (3, 1, 2), (2, 2, 4), (3, 2, 9).
+    assert read_dense(reader).tolist() == [[5, 0], [0, 4], [2, 9]]
+    write_text(tmp_path / "barcodes.tsv", "barcode\nc0\nc1\nc2\n")
+    with pytest.raises(
+        ValueError, match=r"barcodes.tsv' lists 4 barcodes, but .*matrix.mtx declares 3"
+    ):
+        scarf.CrDirReader(str(tmp_path), is_filtered=is_filtered, filtering_cutoff=0)
+
+
+@pytest.mark.parametrize(
+    "barcodes", ["c0\nc1\nc2\n\n", "c0\nc1\nc2\n\n\t\n"], ids=["one", "two"]
+)
+def test_blank_lines_past_the_barcodes_of_the_matrix_are_left_out(
+    tmp_path, scarf_warnings, barcodes
+) -> None:
+    # Scarf 0.32.5 refused such a table when it read every barcode: "All
+    # cells might not have been successfully written".
+    folder = write_mex(tmp_path, ENTRIES)
+    write_text(folder / "barcodes.tsv", barcodes)
+    reader = scarf.CrDirReader(str(folder))
+    assert reader.nCells == 3
+    root = import_store(reader, tmp_path / "imported.zarr")
+    assert store_content(root) == {
+        "cells": ["c0", "c1", "c2"],
+        "assays": {
+            "RNA": {
+                "ids": ["f0", "f1", "f2"],
+                "names": ["g0", "g1", "g2"],
+                "counts": COUNTS,
+            }
+        },
+    }
+    assert scarf_warnings == []
+    # A reader of named files holds the tables to the matrix as they are.
+    with pytest.raises(ValueError, match=r"lists 3 features and .* lists \d barcodes"):
+        scarf.MtxReader(
+            folder / "matrix.mtx", folder / "genes.tsv", folder / "barcodes.tsv"
+        )
 
 
 def test_directory_of_cell_ranger_is_read_without_a_warning(

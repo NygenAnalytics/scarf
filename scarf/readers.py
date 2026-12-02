@@ -45,6 +45,7 @@ from ._readers.mtx import (
     MtxTriplet,
     count_matrix_header,
     explicit_triplet,
+    listed_barcodes,
     matrix_orientation,
     matrix_triplets,
     read_tables,
@@ -536,6 +537,17 @@ class MtxReader(CrReader):
             parse_layout=triplet.parseLayout,
             cell_id_key=cell_id_key,
         )
+        self._header = count_matrix_header(self.matFn, self.sep, pattern=lenient)
+        cell_names = tables.cellNames
+        if lenient:
+            listed = listed_barcodes(
+                self._header,
+                len(tables.featureIds),
+                cell_names,
+                cell_path=triplet.cells,
+            )
+            if listed < len(cell_names):
+                cell_names = cell_names[:listed]
         self._featureColumns = {
             "feature_ids": tables.featureIds,
             "feature_names": tables.featureNames,
@@ -544,13 +556,12 @@ class MtxReader(CrReader):
         self._tableColumns = tables.columns
         # Every barcode of the table until the matrix is scanned, then the
         # ones that are read.
-        self._cellNames = np.asarray(tables.cellNames, dtype=str)
+        self._cellNames = np.asarray(cell_names, dtype=str)
         _warn_about_ids("Feature IDs", tables.featureIdPlace, tables.featureIds)
-        _warn_about_ids("Barcodes", tables.cellIdPlace, tables.cellNames)
+        _warn_about_ids("Barcodes", tables.cellIdPlace, cell_names)
         cell_id_place = tables.cellIdPlace
-        # The array holds the barcodes from here on, and the list is let go.
-        del tables
-        self._header = count_matrix_header(self.matFn, self.sep, pattern=lenient)
+        # The array holds the barcodes from here on, and the lists are let go.
+        del tables, cell_names
         super().__init__(self._handle_version())
         self._orientation = matrix_orientation(
             self._header,
@@ -679,6 +690,10 @@ class CrDirReader(MtxReader):
     left out, and a pattern matrix, whose entries are read as counts of 1. A
     matrix under another name raises a ValueError for each of them. A matrix
     that declares entries and holds none raises a ValueError under any name.
+    Blank lines at the end of `barcodes.tsv`, past the barcodes that the
+    matrix declares, are left out; a table that lists more barcodes than that
+    otherwise raises a ValueError, since a header line in it would shift
+    every barcode by one.
 
     Args:
         loc (str): Path for the directory containing the cellranger output.
