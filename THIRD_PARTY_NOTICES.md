@@ -92,7 +92,7 @@ and the extras named below install them:
 
 ## Test datasets
 
-The repository holds one third-party file for its tests. The file is not part of the Scarf package.
+The tests read the third-party files below, which are not part of the Scarf package.
 
 | File | Source | License |
 | --- | --- | --- |
