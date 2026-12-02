@@ -283,6 +283,79 @@ def create_cell_data(
     return g
 
 
+def write_cell_batch(
+    store: zarr.Array,
+    first_cell: int,
+    n_cells: int,
+    rows: np.ndarray,
+    cols: np.ndarray,
+    values: np.ndarray,
+) -> None:
+    """Writes the sparse entries of a batch of consecutive cells into a counts array.
+
+    A batch that covers whole row chunks is written one stored chunk at a
+    time: the entries of a chunk are placed in an array of zeros that has the
+    shape of the chunk, and that array replaces the chunk. Zarr then writes
+    the chunk without reading it first. Only a chunk at the last row or column
+    of an array whose size is not a multiple of the chunk size is still read
+    before the write. Chunks without an entry are not written. Memory holds
+    the coordinates and values of the batch, a sorted copy of them, and one
+    chunk of dense values.
+
+    Any other batch is written by coordinates, which reads and rewrites each
+    chunk that the batch touches. Both ways store the same chunks.
+
+    Args:
+        store: The counts array, with cells as rows.
+        first_cell: Row of the first cell of the batch.
+        n_cells: Number of cells in the batch.
+        rows: Row of each entry in `store`.
+        cols: Column of each entry.
+        values: Value of each entry.
+    """
+    row_chunk, col_chunk = store.chunks
+    last_cell = first_cell + n_cells
+    covers_whole_row_chunks = first_cell % row_chunk == 0 and (
+        last_cell % row_chunk == 0 or last_cell == store.shape[0]
+    )
+    if (
+        not covers_whole_row_chunks
+        or len(values) == 0
+        or rows.min() < first_cell
+        or rows.max() >= last_cell
+        or cols.min() < 0
+        or cols.max() >= store.shape[1]
+    ):
+        # Coordinates outside the batch are left to zarr, which wraps negative
+        # ones and refuses the others, as before.
+        store.set_coordinate_selection((rows, cols), values)
+        return
+    # Entries are grouped by chunk exactly as zarr groups them for a write by
+    # coordinates, so the same entry of a repeated coordinate is stored.
+    chunk_of_entry = np.ravel_multi_index(
+        (rows // row_chunk, cols // col_chunk), store.cdata_shape
+    )
+    if np.any(np.diff(chunk_of_entry) < 0):
+        order = np.argsort(chunk_of_entry)
+        rows, cols, values = rows[order], cols[order], values[order]
+        chunk_of_entry = chunk_of_entry[order]
+    bounds = np.flatnonzero(np.diff(chunk_of_entry)) + 1
+    for start, end in zip([0, *bounds], [*bounds, len(chunk_of_entry)]):
+        row_start = int(rows[start]) // row_chunk * row_chunk
+        col_start = int(cols[start]) // col_chunk * col_chunk
+        row_end = min(row_start + row_chunk, store.shape[0])
+        col_end = min(col_start + col_chunk, store.shape[1])
+        chunk = np.full(
+            (row_end - row_start, col_end - col_start),
+            store.fill_value,
+            dtype=store.dtype,
+        )
+        chunk[rows[start:end] - row_start, cols[start:end] - col_start] = values[
+            start:end
+        ]
+        store[row_start:row_end, col_start:col_end] = chunk
+
+
 def sparse_writer(store: zarr.Array, data_stream, n_cells: int, batch_size: int) -> int:
     (
         s,
@@ -294,7 +367,7 @@ def sparse_writer(store: zarr.Array, data_stream, n_cells: int, batch_size: int)
     n_chunks = n_cells // batch_size + 1
     for a in tqdmbar(data_stream, total=n_chunks):
         e += a.shape[0]
-        store.set_coordinate_selection((a.row + s, a.col), a.data)
+        write_cell_batch(store, s, a.shape[0], a.row + s, a.col, a.data)
         s = e
     return e
 
@@ -375,11 +448,13 @@ class CrToZarr:
                 lv += j[1] - j[0]
         return feat_offset
 
-    def dump(self, batch_size: int = 1000, lines_in_mem: int = 100000) -> None:
+    def dump(self, batch_size: int | None = None, lines_in_mem: int = 100000) -> None:
         """Writes the count values into the Zarr matrix.
 
         Args:
-            batch_size: Number of cells to save at a time. (Default value: 1000)
+            batch_size: Number of cells to save at a time. By default, the number of cells in one chunk of the
+                        count matrix (the first value of `chunk_size`), so that each chunk is written once. Any
+                        batch size stores the same values.
             lines_in_mem: Number of lines to read at a time from MTX file (only used for CrDirReader)
                           (Default value: 100000)
 
@@ -392,6 +467,9 @@ class CrToZarr:
         input_ranges = self._prep_assay_input_ranges(self.cr.assayFeats)
         stores = {x: load_count_store(self.z, x, self.workspace) for x in input_ranges}
         feat_offset = self._prep_feat_index_offset(input_ranges)
+        if batch_size is None:
+            # Every assay is created with the same chunk size
+            batch_size = int(next(iter(stores.values())).chunks[0])
         s = 0
         n_chunks = self.cr.nCells // batch_size + 1
         for a in tqdmbar(self.cr.consume(batch_size, lines_in_mem), total=n_chunks):
@@ -406,8 +484,13 @@ class CrToZarr:
                         )  # of is already a negative value
                     idx = idx | temp
                 if idx.sum() > 0:
-                    stores[assay].set_coordinate_selection(
-                        (s + a.row[idx], feat_coords[idx]), a.data[idx]
+                    write_cell_batch(
+                        stores[assay],
+                        s,
+                        a.shape[0],
+                        s + a.row[idx],
+                        feat_coords[idx],
+                        a.data[idx],
                     )
                 else:
                     logger.warning(
@@ -554,9 +637,14 @@ class H5adToZarr:
         ):
             create_zarr_obj_array(g, i, j, j.dtype)
 
-    def dump(self, batch_size: int = 1000) -> None:
-        # TODO: add informed description to docstring
-        """
+    def dump(self, batch_size: int | None = None) -> None:
+        """Writes the count values into the Zarr matrix.
+
+        Args:
+            batch_size: Number of cells to save at a time. By default, the number of cells in one chunk of the
+                        count matrix (the first value of `chunk_size`), so that each chunk is written once. Any
+                        batch size stores the same values.
+
         Raises:
             AssertionError: Catches eventual bugs in the class, if number of cells does not match after transformation.
 
@@ -564,6 +652,8 @@ class H5adToZarr:
             None
         """
         store = load_count_store(self.z, self.assayName, self.workspace)
+        if batch_size is None:
+            batch_size = int(store.chunks[0])
         data_stream = self.h5ad.consume(batch_size)
         try:
             total_cells_written = sparse_writer(
@@ -645,9 +735,14 @@ class NaboH5ToZarr:
             names=np.array(ids),
         )
 
-    def dump(self, batch_size: int = 500) -> None:
-        # TODO: add informed description to docstring
-        """
+    def dump(self, batch_size: int | None = None) -> None:
+        """Writes the count values into the Zarr matrix.
+
+        Args:
+            batch_size: Number of cells to save at a time. By default, the number of cells in one chunk of the
+                        count matrix (the first value of `chunk_size`), so that each chunk is written once. Any
+                        batch size stores the same values.
+
         Raises:
             AssertionError: Catches eventual bugs in the class, if number of cells does not match after transformation.
 
@@ -655,6 +750,8 @@ class NaboH5ToZarr:
             None
         """
         store = load_count_store(self.z, self.assayName, self.workspace)
+        if batch_size is None:
+            batch_size = int(store.chunks[0])
         (
             s,
             e,
@@ -753,9 +850,14 @@ class LoomToZarr:
         ):
             create_zarr_obj_array(g, i, j, j.dtype)
 
-    def dump(self, batch_size: int = 1000) -> None:
-        # TODO: add informed description to docstring
-        """
+    def dump(self, batch_size: int | None = None) -> None:
+        """Writes the count values into the Zarr matrix.
+
+        Args:
+            batch_size: Number of cells to save at a time. By default, the number of cells in one chunk of the
+                        count matrix (the first value of `chunk_size`), so that each chunk is written once. Any
+                        batch size stores the same values.
+
         Raises:
             AssertionError: Catches eventual bugs in the class, if number of cells does not match after transformation.
 
@@ -763,6 +865,8 @@ class LoomToZarr:
             None
         """
         store = load_count_store(self.z, self.assayName, self.workspace)
+        if batch_size is None:
+            batch_size = int(store.chunks[0])
         total_cells_written = sparse_writer(
             store=store,
             data_stream=self.loom.consume(batch_size),
@@ -895,8 +999,8 @@ class SparseToZarr:
             if e > self.nCells:
                 e = self.nCells
             a = self.mat[s:e].tocoo()  # type: ignore
-            store.set_coordinate_selection(
-                (a.row + s, a.col), a.data.astype(self.matrixDtype)
+            write_cell_batch(
+                store, s, e - s, a.row + s, a.col, a.data.astype(self.matrixDtype)
             )
             s = e
         if e != self.nCells:
