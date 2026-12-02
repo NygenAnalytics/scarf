@@ -238,3 +238,98 @@ def test_ordinary_file_imports_to_the_same_store(tmp_path, import_h5ad):
     assert counts.dtype == np.float32
     np.testing.assert_array_equal(counts[:], x)
     assert dict(store["RNA"].attrs) == {"is_assay": True, "misc": {}}
+
+
+def test_dense_obsm_entries_import_one_column_per_component(
+    tmp_path, import_h5ad, scarf_warnings
+):
+    n_cells = 13
+    x = make_counts(n_cells)
+    pca = np.arange(n_cells * 3, dtype=np.float64).reshape(n_cells, 3) - 7.5
+    umap = np.arange(n_cells * 2, dtype=np.float32).reshape(n_cells, 2) / 8
+    path = write_h5ad(
+        tmp_path / "dense_obsm.h5ad",
+        sp.csr_matrix(x),
+        obsm={"X_pca": pca, "X_umap": umap},
+    )
+
+    cells = import_h5ad(path)["cellData"]
+
+    assert sorted(cells.keys()) == sorted(
+        ["I", "ids", "names", "X_pca1", "X_pca2", "X_pca3", "X_umap1", "X_umap2"]
+    )
+    for component in range(3):
+        column = cells[f"X_pca{component + 1}"]
+        assert column.dtype == np.float64
+        np.testing.assert_array_equal(column[:], pca[:, component])
+    for component in range(2):
+        column = cells[f"X_umap{component + 1}"]
+        assert column.dtype == np.float32
+        np.testing.assert_array_equal(column[:], umap[:, component])
+    assert not [message for message in scarf_warnings if "Skipping" in message]
+
+
+@pytest.mark.parametrize("kind", ["sparse matrix", "dataframe"])
+def test_obsm_entry_stored_as_a_group_is_skipped_with_a_warning(
+    tmp_path, open_h5ad, import_h5ad, scarf_warnings, kind
+):
+    n_cells = 13
+    x = make_counts(n_cells)
+    cell_ids = [f"cell{i}" for i in range(n_cells)]
+    umap = np.arange(n_cells * 2, dtype=np.float32).reshape(n_cells, 2) / 8
+    values = np.arange(n_cells * 3, dtype=np.float64).reshape(n_cells, 3)
+    if kind == "sparse matrix":
+        entry = sp.csr_matrix(values)
+    else:
+        entry = pd.DataFrame(values, index=cell_ids, columns=["u", "v", "w"])
+    # HDF5 lists `A_grouped` before `X_umap`, so the dense entry is read after
+    # the skipped one.
+    path = write_h5ad(
+        tmp_path / "group_obsm.h5ad",
+        sp.csr_matrix(x),
+        obsm={"A_grouped": entry, "X_umap": umap},
+    )
+    with h5py.File(path, "r") as h5:
+        assert isinstance(h5["obsm/A_grouped"], h5py.Group)
+
+    with open_h5ad(path) as reader:
+        column_names = [name for name, _ in reader.get_cell_columns()]
+    assert column_names == ["X_umap1", "X_umap2"]
+
+    cells = import_h5ad(path)["cellData"]
+    assert sorted(cells.keys()) == sorted(["I", "ids", "names", "X_umap1", "X_umap2"])
+    np.testing.assert_array_equal(cells["X_umap1"][:], umap[:, 0])
+    np.testing.assert_array_equal(cells["X_umap2"][:], umap[:, 1])
+    skipped = [message for message in scarf_warnings if "A_grouped" in message]
+    # The reader was read twice above: once directly and once by the import.
+    assert len(skipped) == 2
+    assert "group" in skipped[0]
+    assert not [message for message in scarf_warnings if "X_umap" in message]
+
+
+def test_obsm_datasets_of_the_wrong_shape_are_skipped_with_a_warning(
+    tmp_path, import_h5ad, scarf_warnings
+):
+    n_cells = 13
+    x = make_counts(n_cells)
+    umap = np.arange(n_cells * 2, dtype=np.float32).reshape(n_cells, 2) / 8
+    path = write_h5ad(
+        tmp_path / "odd_obsm.h5ad", sp.csr_matrix(x), obsm={"X_umap": umap}
+    )
+    with h5py.File(path, "a") as h5:
+        h5["obsm"].create_dataset("one_dim", data=np.arange(n_cells, dtype=np.float64))
+        h5["obsm"].create_dataset("three_dim", data=np.zeros((n_cells, 2, 2)))
+        h5["obsm"].create_dataset("too_short", data=np.zeros((n_cells - 1, 2)))
+
+    cells = import_h5ad(path)["cellData"]
+
+    assert sorted(cells.keys()) == sorted(["I", "ids", "names", "X_umap1", "X_umap2"])
+    np.testing.assert_array_equal(cells["X_umap2"][:], umap[:, 1])
+    for entry, reason in [
+        ("one_dim", f"shape ({n_cells},)"),
+        ("three_dim", f"shape ({n_cells}, 2, 2)"),
+        ("too_short", f"{n_cells - 1} rows for {n_cells} cells"),
+    ]:
+        messages = [message for message in scarf_warnings if f"'{entry}'" in message]
+        assert len(messages) == 1, entry
+        assert reason in messages[0], entry

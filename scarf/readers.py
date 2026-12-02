@@ -850,15 +850,25 @@ class H5adReader:
                 self.h5[group].keys(), desc=f"Reading attributes from group {group}"
             ):
                 g = self.h5[group][i]
-                if g.shape[0] != self.nCells:
-                    logger.error(
-                        f"Dimension of {i}({g.shape}) is not correct."
-                        f" Will not save this specific slot into Zarr."
+                if not isinstance(g, h5py.Dataset):
+                    reason = (
+                        f"it is stored as a group with keys {sorted(g.keys())}, "
+                        "as sparse matrices and dataframes are"
+                    )
+                elif g.ndim != 2:
+                    reason = f"it has shape {g.shape}"
+                elif g.shape[0] != self.nCells:
+                    reason = f"it has {g.shape[0]} rows for {self.nCells} cells"
+                else:
+                    reason = None
+                if reason is not None:
+                    logger.warning(
+                        f"Skipping `{group}` entry '{i}': {reason}. Only dense "
+                        f"2-D arrays with one row per cell are imported."
                     )
                     continue
-                if isinstance(g, h5py.Dataset):
-                    for j in range(g.shape[1]):
-                        yield f"{i}{j+1}", g[:, j]
+                for j in range(g.shape[1]):
+                    yield f"{i}{j+1}", g[:, j]
         else:
             logger.warning(
                 f"Reading of obsm failed because it either does not exist or is not in expected format"  # noqa: F541
