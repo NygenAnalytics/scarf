@@ -1,15 +1,18 @@
-"""The helpers that the Seurat matrix sources take from ``scarf/_readers/_support``.
+"""The helpers that the ported readers take from ``scarf/_readers/_support``.
 
-``has_duplicates`` is checked against ``np.unique``, and the admission of a
-step whose need grows with its budget against budgets worked out by hand.
+``has_duplicates`` is checked against ``np.unique``, the admission of a step
+whose need grows with its budget against budgets worked out by hand, and the
+largest window of rows against a sum of each window.
 """
 
 from collections.abc import Callable
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from scarf._readers._support import arrays
+from scarf._readers._support.arguments import bool_argument
 from scarf._readers._support.memory_budget import (
     MemoryBudgetError,
     admitted_need,
@@ -164,3 +167,76 @@ def test_an_admitted_need_of_a_step_that_never_passes_is_its_first_need() -> Non
     # and 2, then 14 and 3, 18 and 4.
     assert checked[:3] == [13, 17, 22]
     assert all(later > earlier for earlier, later in zip(checked, checked[1:]))
+
+
+def test_max_window_nnz_is_the_most_values_of_any_run_of_rows() -> None:
+    # Rows of 2, 0, 5 and 1 values.
+    cumulative = np.asarray([0, 2, 2, 7, 8], dtype=np.int64)
+    assert arrays.max_window_nnz(cumulative, 1) == 5
+    assert arrays.max_window_nnz(cumulative, 2) == 6
+    assert arrays.max_window_nnz(cumulative, 3) == 7
+    assert arrays.max_window_nnz(cumulative, 4) == 8
+    # A window of more rows than there are is all the rows.
+    assert arrays.max_window_nnz(cumulative, 99) == 8
+    assert type(arrays.max_window_nnz(cumulative, 2)) is int
+    # No rows hold no values, whatever the window.
+    assert arrays.max_window_nnz(np.asarray([0]), 3) == 0
+    # The pointers of a CSR matrix are such sums, in the dtype SciPy gave them.
+    assert arrays.max_window_nnz(np.asarray([0, 3, 3, 4], dtype=np.int32), 2) == 3
+    for window_rows in (0, -1):
+        with pytest.raises(ValueError, match="window_rows must be positive"):
+            arrays.max_window_nnz(cumulative, window_rows)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_max_window_nnz_equals_the_largest_sum_of_each_window(seed: int) -> None:
+    rng = np.random.default_rng(seed)
+    counts = rng.integers(0, 40, size=int(rng.integers(1, 30)))
+    cumulative = arrays.cumulative_nnz(counts)
+    for window_rows in (1, 2, 5, len(counts), len(counts) + 3):
+        expected = max(
+            int(counts[start : start + window_rows].sum())
+            for start in range(max(1, len(counts) - window_rows + 1))
+        )
+        assert arrays.max_window_nnz(cumulative, window_rows) == expected
+
+
+def test_assay_feature_ranges_groups_the_spans_of_each_assay() -> None:
+    # The table that readers expose in `assayFeats`: one column for each span,
+    # whose bounds can be NumPy integers.
+    assay_feats = pd.DataFrame(
+        [
+            ["Gene Expression", "Antibody Capture", "Gene Expression", "Custom"],
+            [np.int64(start) for start in (0, 3, 5, 6)],
+            [np.int64(end) for end in (3, 5, 6, 8)],
+            [3, 2, 1, 2],
+        ],
+        index=["type", "start", "end", "nFeatures"],
+        columns=["RNA", "ADT", "RNA", "ASSAY4"],
+    )
+
+    ranges = arrays.assay_feature_ranges(assay_feats)
+
+    assert ranges == {"RNA": ((0, 3), (5, 6)), "ADT": ((3, 5),), "ASSAY4": ((6, 8),)}
+    # Assays come in the order of their first span.
+    assert list(ranges) == ["RNA", "ADT", "ASSAY4"]
+    assert all(
+        type(bound) is int
+        for spans in ranges.values()
+        for span in spans
+        for bound in span
+    )
+
+
+@pytest.mark.parametrize("value", [True, False, np.True_, np.bool_(False)])
+def test_bool_argument_gives_a_python_boolean(value: object) -> None:
+    found = bool_argument(value, "is_filtered")
+    assert type(found) is bool
+    assert found == bool(value)
+
+
+@pytest.mark.parametrize("value", [1, 0, 1.0, "true", None, np.int64(1), [True]])
+def test_bool_argument_refuses_what_is_not_a_boolean(value: object) -> None:
+    with pytest.raises(TypeError) as refused:
+        bool_argument(value, "is_filtered")
+    assert str(refused.value) == "is_filtered must be a boolean"

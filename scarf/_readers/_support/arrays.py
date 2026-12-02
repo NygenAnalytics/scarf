@@ -1,6 +1,9 @@
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 def has_duplicates(values: Any) -> bool:
@@ -122,6 +125,47 @@ def cumulative_nnz(row_nnz: np.ndarray) -> np.ndarray:
     cumulative[0] = 0
     np.cumsum(counts, dtype=np.int64, out=cumulative[1:])
     return cumulative
+
+
+def max_window_nnz(cumulative: np.ndarray, window_rows: int) -> int:
+    """Return the largest stored-value count of any contiguous row window.
+
+    Args:
+        cumulative: Row-count prefix sums, such as a CSR ``indptr`` or the
+            result of :func:`cumulative_nnz`.
+        window_rows: Rows per window; windows are clipped to the row count.
+    """
+    if window_rows <= 0:
+        raise ValueError("window_rows must be positive")
+    width = min(int(window_rows), cumulative.size - 1)
+    if width <= 0:
+        return 0
+    return int(np.max(cumulative[width:] - cumulative[:-width]))
+
+
+def assay_feature_ranges(
+    assay_feats: "pd.DataFrame",
+) -> dict[str, tuple[tuple[int, int], ...]]:
+    """Return the source feature ranges of each assay in first-seen order.
+
+    Args:
+        assay_feats: Assay table with one column per contiguous feature-type
+            span and ``start`` and ``end`` rows, as readers expose it in
+            ``assayFeats``. Spans that share an assay name belong to the same
+            assay.
+
+    Returns:
+        Half-open ``(start, end)`` feature index ranges keyed by assay name.
+    """
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    for name, start, end in zip(
+        assay_feats.columns,
+        assay_feats.loc["start"],
+        assay_feats.loc["end"],
+        strict=True,
+    ):
+        ranges.setdefault(str(name), []).append((int(start), int(end)))
+    return {name: tuple(spans) for name, spans in ranges.items()}
 
 
 def _ragged_bounds(offsets: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
