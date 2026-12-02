@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from numpy.linalg import LinAlgError
 from sklearn.decomposition import IncrementalPCA
+from sklearn.decomposition import _incremental_pca as incremental_pca
 
 from scarf.ann import AnnStream
 
@@ -60,26 +61,36 @@ def loadings_of(batches):
     return pca.components_[:-1, :].T
 
 
-def fail_on(monkeypatch, failing_batch):
-    """Makes the PCA raise LinAlgError for the batch equal to `failing_batch`."""
-    fit = IncrementalPCA.partial_fit
+def fail_on(monkeypatch, failing_call):
+    """Makes the SVD inside IncrementalPCA raise LinAlgError on call `failing_call`.
 
-    def partial_fit(self, X, y=None, check_input=True):
-        if X.shape == failing_batch.shape and np.array_equal(X, failing_batch):
+    The error comes from where scikit-learn decomposes a batch, after
+    `partial_fit` has set up its attributes, as a real failure does. AnnStream
+    fits one batch per call, and the first batch last.
+    """
+    svd = incremental_pca.linalg.svd
+    calls = []
+
+    def failing_svd(*args, **kwargs):
+        calls.append(None)
+        if len(calls) == failing_call:
             raise LinAlgError("SVD did not converge")
-        return fit(self, X, y, check_input=check_input)
+        return svd(*args, **kwargs)
 
-    monkeypatch.setattr(IncrementalPCA, "partial_fit", partial_fit)
+    monkeypatch.setattr(incremental_pca.linalg, "svd", failing_svd)
+    return calls
 
 
 def test_failed_last_batch_is_skipped_with_a_warning(monkeypatch, scarf_warnings):
     values = make_data()
     first, second, third = values[:10], values[10:20], values[20:]
     expected = loadings_of([second, third])
-    # The first batch is the one that is fitted last.
-    fail_on(monkeypatch, first)
+    # The first batch is the one that is fitted last, in the third call.
+    calls = fail_on(monkeypatch, 3)
 
     stream = fit_stream(values)
+
+    assert len(calls) == 3
 
     assert stream.loadings.shape == (N_FEATURES, DIMS)
     np.testing.assert_allclose(stream.loadings, expected)
@@ -102,7 +113,7 @@ def test_every_batch_is_fitted_when_none_fails(scarf_warnings):
 
 def test_failure_of_the_only_batch_is_raised(monkeypatch):
     values = make_data(n_cells=BATCH_SIZE)
-    fail_on(monkeypatch, values)
+    fail_on(monkeypatch, 1)
 
     with pytest.raises(LinAlgError, match="SVD did not converge"):
         fit_stream(values)

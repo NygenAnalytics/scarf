@@ -249,8 +249,10 @@ class AnnStream:
         try:
             self._pca.partial_fit(i, check_input=False)
         except LinAlgError:
-            if not hasattr(self._pca, "components_"):
+            if getattr(self._pca, "components_", None) is None:
                 # No batch was fitted, so there are no components to keep.
+                # scikit-learn sets `components_` to None before the first
+                # decomposition, so the attribute exists after a failure.
                 raise
             logger.warning(
                 f"The last batch of {i.shape[0]} cells was not used to fit the "
