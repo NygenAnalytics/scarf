@@ -132,6 +132,35 @@ def test_counts_in_a_layer_import_with_the_features_of_var(tmp_path) -> None:
     assert store["RNA/featureData/names"][:].tolist() == list(adata.var_names)
 
 
+def test_counts_stored_by_columns_in_a_layer_import_like_their_csr_copy(
+    tmp_path,
+) -> None:
+    """Inspection names a CSC matrix, and the reader it opens reads it by columns."""
+    counts = make_counts()
+    normalized = sparse.csr_matrix(log_normalise(counts))
+    csc_path = write_h5ad(
+        tmp_path / "csc.h5ad", normalized, layers={"counts": sparse.csc_matrix(counts)}
+    )
+    csr_path = write_h5ad(
+        tmp_path / "csr.h5ad", normalized, layers={"counts": sparse.csr_matrix(counts)}
+    )
+
+    inspection = inspect_h5ad(csc_path)
+    assert (inspection.matrixKey, inspection.matrixEncoding) == ("layers/counts", "csc")
+    reader = H5adReader.from_inspect(inspection)
+    assert reader.matrixOrientation == "csc"
+    from_csc = import_reader(reader, tmp_path / "csc.zarr")
+    from_csr = import_inspected(csr_path, tmp_path / "csr.zarr")
+
+    # make_counts gives every cell and gene a count, so an import of the
+    # transposed matrix or of the normalized values would not pass.
+    np.testing.assert_array_equal(from_csc["RNA/counts"][:], counts)
+    np.testing.assert_array_equal(from_csr["RNA/counts"][:], counts)
+    assert from_csc["RNA/counts"].dtype == from_csr["RNA/counts"].dtype
+    assert from_csc["cellData/ids"][:].tolist() == list(CELLS)
+    assert from_csc["RNA/featureData/names"][:].tolist() == list(GENES)
+
+
 def test_a_file_of_normalized_values_imports_what_the_caller_asks_for(
     tmp_path,
 ) -> None:
