@@ -7,6 +7,7 @@ import numpy as np
 from numpy.typing import DTypeLike, NDArray
 from scipy.sparse import csr_matrix, issparse
 
+from .bpcells import _checked_integer
 from .errors import (
     MatrixSourceError,
     ResourceLimitError,
@@ -153,6 +154,23 @@ _BINARY_KERNELS: dict[str, Any] = {
     "logical_or": np.logical_or,
     "|": np.logical_or,
 }
+
+
+# The kernels that NumPy 2 runs in the dtype of an integer array that meets a
+# Python integer, which it converts to that dtype first. Division and the
+# comparisons hold any Python integer.
+_INTEGER_OPERAND_KERNELS = frozenset(
+    {
+        np.add,
+        np.subtract,
+        np.multiply,
+        np.floor_divide,
+        np.remainder,
+        np.power,
+        np.minimum,
+        np.maximum,
+    }
+)
 
 
 def _result_dtype(
@@ -360,6 +378,15 @@ class BinaryTransformMatrixSource(BaseMatrixSource):
             zero_preserving = bool(np.isfinite(zero_value) and zero_value == 0)
             sparse = left.is_sparse and right.is_sparse and zero_preserving
         else:
+            if (
+                isinstance(right, int)
+                and left.dtype.kind in "iu"
+                and self.kernel in _INTEGER_OPERAND_KERNELS
+            ):
+                # NumPy 1.26 would choose a wider dtype by the value, in which
+                # the result wraps: uint8 [200, 3] * 1000 gives uint16
+                # [3392, 3000]. NumPy 2 refuses the integer instead.
+                _checked_integer(right, left.dtype.type)
             right_sample = right
             zero_preserving = (
                 _zero_result(self.kernel, right)

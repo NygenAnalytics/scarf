@@ -975,6 +975,89 @@ def test_binary_matrix_operations_cover_sparse_and_reverse_paths() -> None:
         )
 
 
+# What NumPy 2.5 does with a Python integer that an integer array's dtype
+# cannot hold: the operation, the dtype, the integer, whether the integer is
+# the left operand, and the error that NumPy 2.5 raised.
+_INTEGERS_THAT_NUMPY_2_REFUSES = [
+    ("multiply", np.uint8, 1000, False, "Python integer 1000 out of bounds for uint8"),
+    ("*", np.uint8, 1000, True, "Python integer 1000 out of bounds for uint8"),
+    ("add", np.uint8, -1, False, "Python integer -1 out of bounds for uint8"),
+    ("subtract", np.int8, 200, True, "Python integer 200 out of bounds for int8"),
+    (
+        "minimum",
+        np.uint16,
+        70000,
+        False,
+        "Python integer 70000 out of bounds for uint16",
+    ),
+    ("pmax", np.uint32, -1, False, "Python integer -1 out of bounds for uint32"),
+    ("%/%", np.int16, 40000, False, "Python integer 40000 out of bounds for int16"),
+    ("%%", np.int32, 2**31, False, "Python integer 2147483648 out of bounds for int32"),
+    ("^", np.uint64, -1, False, "Python integer -1 out of bounds for uint64"),
+]
+
+
+@pytest.mark.parametrize(
+    ("operation", "dtype", "integer", "reverse", "message"),
+    _INTEGERS_THAT_NUMPY_2_REFUSES,
+)
+@pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
+def test_an_integer_that_the_seed_dtype_cannot_hold_is_refused_as_numpy_2_does(
+    operation, dtype, integer, reverse, message, sparse
+) -> None:
+    # NumPy 1.26 chose a wider dtype by the value, in which the result
+    # wrapped: uint8 [200, 3] * 1000 gave uint16 [3392, 3000].
+    values = np.asarray([[100, 3]], dtype=dtype)
+    matrix = csc_matrix(values)
+    left = (
+        CscMatrixSource(matrix.data, matrix.indices, matrix.indptr, matrix.shape)
+        if sparse
+        else DenseMatrixSource(values)
+    )
+    assert left.dtype == np.dtype(dtype)
+    with pytest.raises(OverflowError, match=f"^{re.escape(message)}$"):
+        BinaryTransformMatrixSource(left, integer, operation, reverse=reverse)
+    with pytest.raises(OverflowError, match=f"^{re.escape(message)}$"):
+        build_matrix_operation(
+            {
+                "operation": "binary",
+                "source": left,
+                "right": integer,
+                "function": operation,
+                "reverse": reverse,
+            }
+        )
+
+
+def test_integers_that_numpy_2_holds_give_the_values_of_numpy_2() -> None:
+    left = DenseMatrixSource(np.asarray([[100, 3]], dtype=np.uint8))
+    # Values and dtypes that NumPy 2.5 gave for uint8 [100, 3].
+    cases = [
+        ("divide", 1000, False, np.float64, [[0.1], [0.003]]),
+        ("/", 1000, True, np.float64, [[10.0], [1000 / 3]]),
+        ("greater", 1000, False, np.bool_, [[False], [False]]),
+        ("<", -1, False, np.bool_, [[False], [False]]),
+        ("==", 1000, True, np.bool_, [[False], [False]]),
+        ("multiply", 2, False, np.uint8, [[200], [6]]),
+        ("add", 255, False, np.uint8, [[99], [2]]),
+        ("maximum", 3.5, False, np.float64, [[100.0], [3.5]]),
+    ]
+    for operation, scalar, reverse, dtype, expected in cases:
+        transformed = BinaryTransformMatrixSource(
+            left, scalar, operation, reverse=reverse
+        )
+        assert transformed.dtype == np.dtype(dtype), operation
+        block = transformed.read_cells(0, 2)
+        dense = block.toarray() if issparse(block) else np.asarray(block)
+        np.testing.assert_allclose(dense, expected)
+    # An int64 seed holds 1000.
+    wide = DenseMatrixSource(np.asarray([[100, 3]], dtype=np.int64))
+    np.testing.assert_array_equal(
+        BinaryTransformMatrixSource(wide, 1000, "*").read_cells(0, 2),
+        [[100_000], [3_000]],
+    )
+
+
 def test_sparse_transpose_bind_and_cast_operations() -> None:
     values = np.asarray([[1, 0, 2], [0, 3, 4]], dtype=np.int16)
     matrix = csc_matrix(values)
