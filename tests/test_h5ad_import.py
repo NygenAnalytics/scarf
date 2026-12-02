@@ -10,6 +10,9 @@ import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
+import zarr
+
+import scarf
 
 N_FEATURES = 7
 BATCH_SIZE = 10
@@ -535,3 +538,56 @@ def test_index_name_that_is_not_utf8_is_ignored_with_a_warning(
 
     assert ids == expected
     assert any("`_index` attribute of `obs` is not UTF-8" in m for m in scarf_warnings)
+
+
+def test_reader_subclass_that_supplies_its_own_feature_ids_and_names(
+    write_h5ad, tmp_path
+):
+    """Pins how the platform uses the reader: it subclasses it.
+
+    The subclass overrides `feat_ids` and `feat_names`, reads `h5`,
+    `featureAttrsKey`, `featIdsKey` and `featNamesKey`, passes `dtype`, and
+    imports with a batch size that does not divide the cell count.
+    """
+
+    class OwnFeatures(scarf.H5adReader):
+        def _column(self, key):
+            return self.h5[self.featureAttrsKey][key][:]
+
+        def feat_ids(self):
+            return np.array(
+                [f"own_{x.decode()}" for x in self._column(self.featIdsKey)]
+            )
+
+        def feat_names(self):
+            return np.array(
+                [x.decode().upper() for x in self._column(self.featNamesKey)]
+            )
+
+    rng = np.random.default_rng(7)
+    x = rng.poisson(1.0, size=(23, 6)).astype(np.float32)
+    var = pd.DataFrame(
+        {"symbol": [f"gene{i}" for i in range(6)]}, index=[f"g{i}" for i in range(6)]
+    )
+    path = write_h5ad(sp.csr_matrix(x), var=var)
+    zarr_path = tmp_path / "subclass.zarr"
+
+    reader = OwnFeatures(str(path), feature_name_key="symbol", dtype="uint32")
+    try:
+        assert (reader.featureAttrsKey, reader.featIdsKey, reader.featNamesKey) == (
+            "var",
+            "_index",
+            "symbol",
+        )
+        scarf.H5adToZarr(reader, zarr_loc=str(zarr_path), chunk_size=(8, 4)).dump(
+            batch_size=7
+        )
+    finally:
+        reader.h5.close()
+
+    store = zarr.open(str(zarr_path), mode="r")
+    features = store["RNA/featureData"]
+    assert features["ids"][:].tolist() == [f"own_g{i}" for i in range(6)]
+    assert features["names"][:].tolist() == [f"GENE{i}" for i in range(6)]
+    assert store["RNA/counts"].dtype == np.dtype("uint32")
+    np.testing.assert_array_equal(store["RNA/counts"][:], x.astype(np.uint32))
