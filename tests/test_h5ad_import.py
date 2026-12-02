@@ -543,7 +543,7 @@ def test_index_name_that_is_not_utf8_is_ignored_with_a_warning(
 def test_reader_subclass_that_supplies_its_own_feature_ids_and_names(
     write_h5ad, tmp_path
 ):
-    """Pins how the platform uses the reader: it subclasses it.
+    """Pins that a subclass of the reader keeps working.
 
     The subclass overrides `feat_ids` and `feat_names`, reads `h5`,
     `featureAttrsKey`, `featIdsKey` and `featNamesKey`, passes `dtype`, and
