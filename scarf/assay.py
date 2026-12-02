@@ -9,6 +9,7 @@
                 method for feature selection.
 """
 
+import copy
 from typing import Generator, List, Optional, Tuple, Union
 
 import numpy as np
@@ -16,6 +17,7 @@ import pandas as pd
 import zarr
 from dask.array.core import Array as daskArrayType
 from dask.array.core import from_zarr
+from dask.base import tokenize
 from scipy.sparse import csr_matrix, vstack
 from zarr import hierarchy as z_hierarchy
 
@@ -23,6 +25,63 @@ from .metadata import MetaData
 from .utils import controlled_compute, logger, show_dask_progress
 
 __all__ = ["Assay", "RNAassay", "ATACassay", "ADTassay"]
+
+# Bytes of stored count values that one task reads in a pass that computes
+# summary statistics. A task reads the stored column chunks of one row chunk
+# that fit in this size with one request to the store. Each thread holds a few
+# arrays of this many values, so memory grows with this size times the number
+# of threads.
+STATISTICS_BLOCK_BYTES = 16 * 1024 * 1024
+
+
+def wide_column_blocks(
+    n_cols: int,
+    col_chunk: int,
+    chunks_per_block: int,
+    feat_idx: np.ndarray | None = None,
+) -> tuple[int, ...]:
+    """Groups the stored column chunks of a matrix into wider blocks.
+
+    A block holds up to `chunks_per_block` neighboring stored chunks, so that
+    one task reads them with one request.
+
+    With `feat_idx`, the blocks suit a matrix that is reduced along its rows
+    after these columns and then rows are selected, as `Assay.normed` selects
+    them, and the reductions give the results of blocks of one stored chunk
+    bit for bit. numpy adds the rows of such a block of two or more columns
+    one after the other, and adds a block of a single column in pairs, which
+    rounds float values differently. A stored chunk with exactly one selected
+    column therefore stays a block of its own. A chunk without selected
+    columns is kept apart from the chunks with them, so that it is not read.
+
+    Args:
+        n_cols: Number of columns of the matrix.
+        col_chunk: Number of columns in a stored chunk.
+        chunks_per_block: Largest number of stored chunks in a block.
+        feat_idx: Indices of the columns that will be selected. By default,
+            all columns.
+
+    Returns: The number of columns of each block
+    """
+    n_chunks = -(-n_cols // col_chunk)
+    if feat_idx is None:
+        n_selected = np.full(n_chunks, 2)
+    else:
+        n_selected = np.bincount(np.asarray(feat_idx) // col_chunk, minlength=n_chunks)
+    # 0: no selected column, 1: a single one, 2: two or more
+    kind = np.minimum(n_selected, 2)
+    blocks = []
+    start = 0
+    for chunk in range(1, n_chunks + 1):
+        if (
+            chunk == n_chunks
+            or kind[chunk] != kind[start]
+            or kind[chunk] == 1
+            or chunk - start == chunks_per_block
+        ):
+            blocks.append(min(chunk * col_chunk, n_cols) - start * col_chunk)
+            start = chunk
+    return tuple(blocks)
 
 
 def norm_dummy(_, counts: daskArrayType) -> daskArrayType:
@@ -134,13 +193,14 @@ class Assay:
         self.cells = cell_data
         self.nthreads = nthreads
         if workspace is None:
-            self.rawData = from_zarr(z[f"{name}/counts"], inline_array=True)
+            self._counts: zarr.Array = z[f"{name}/counts"]  # type: ignore
             self.feats = MetaData(z[f"{name}/featureData"])  # type: ignore
             self.z: zarr.Group = z[self.name]  # type: ignore
         else:
-            self.rawData = from_zarr(z[f"matrices/{name}/counts"], inline_array=True)
+            self._counts = z[f"matrices/{name}/counts"]  # type: ignore
             self.feats = MetaData(z[f"{workspace}/{name}/featureData"])  # type: ignore
             self.z = z[f"{workspace}/{name}"]
+        self.rawData = from_zarr(self._counts, inline_array=True)
         self.attrs = self.z.attrs
         if "percentFeatures" not in self.attrs:
             self.attrs["percentFeatures"] = {}
@@ -168,6 +228,68 @@ class Assay:
         assay._feature_props_deferred = True
         assay.__init__(**kwargs)
         return assay
+
+    def _wide_raw_data(self, feat_idx: np.ndarray | None = None) -> daskArrayType:
+        """Returns the raw counts in blocks that span several stored column chunks.
+
+        `rawData` has one block for each stored chunk, which makes one task
+        and one request to the store per chunk. A block of this array spans
+        the stored column chunks that fit in `STATISTICS_BLOCK_BYTES`, and
+        zarr fetches them with one request. The rows of a block are those of
+        a stored chunk, as in `rawData`. The array is meant for passes that
+        read the whole matrix: selecting a few columns from it reads every
+        stored chunk of their blocks.
+
+        These results equal those from `rawData` bit for bit:
+
+        - values computed one by one, such as a comparison or a normalization,
+        - sums of integer and boolean values along either axis,
+        - reductions of float values along cells (axis 0), when `feat_idx`
+          is given and the reduction follows the selection of these features
+          and of cells that `normed` makes.
+
+        A sum of float values along features (axis 1) depends on how the
+        columns are grouped into blocks. Take it from
+        `_in_stored_column_chunks` of this array.
+
+        Args:
+            feat_idx: Indices of the features that will be selected before a
+                      reduction along cells. See `wide_column_blocks`.
+
+        Returns: A dask array of the raw counts
+        """
+        row_chunk, col_chunk = self._counts.chunks
+        chunks_per_block = STATISTICS_BLOCK_BYTES // (
+            row_chunk * col_chunk * self._counts.dtype.itemsize
+        )
+        if chunks_per_block < 2 or 0 in self._counts.shape:
+            return self.rawData
+        blocks = wide_column_blocks(
+            self._counts.shape[1], col_chunk, chunks_per_block, feat_idx
+        )
+        return from_zarr(
+            self._counts,
+            chunks=(row_chunk, blocks),
+            name=f"{self.rawData.name}-{tokenize(blocks)}",
+            inline_array=True,
+        )
+
+    def _in_stored_column_chunks(self, wide: daskArrayType) -> daskArrayType:
+        """Cuts the blocks of `_wide_raw_data` back into the stored column chunks.
+
+        Sums of float values along features (axis 1) of the result equal
+        those from `rawData` bit for bit, and the counts are still read in
+        wide blocks. Integer and boolean sums do not depend on the blocks, so
+        an array of such values is returned as it is.
+
+        Args:
+            wide: An array from `_wide_raw_data`
+
+        Returns: A dask array of the raw counts
+        """
+        if wide is self.rawData or self._counts.dtype.kind in "biu":
+            return wide
+        return wide.rechunk(self.rawData.chunks)
 
     def normed(
         self,
@@ -234,7 +356,7 @@ class Assay:
         """
         if self._feature_props_pending():
             ncells = show_dask_progress(
-                (self.rawData > 0).sum(axis=0),
+                (self._wide_raw_data() > 0).sum(axis=0),
                 f"({self.name}) Computing nCells and dropOuts",
                 self.nthreads,
             )
@@ -968,8 +1090,12 @@ class RNAassay(Assay):
             if identifier in self.feats.locations:
                 del self.feats.locations[identifier]
         # The three statistics come from one normalized array and one compute
-        # call, so the counts are read once.
-        normed = self.normed(cell_idx, feat_idx)
+        # call, so the counts are read once. They are reductions along cells,
+        # which blocks of several stored chunks give bit for bit.
+        wide = copy.copy(self)
+        wide.rawData = self._wide_raw_data(feat_idx)
+        normed = wide.normed(cell_idx, feat_idx)
+        self.scalar = wide.scalar
         n_cells, tot, sigmas = show_dask_progress(
             [(normed > 0).sum(axis=0), normed.sum(axis=0), normed.var(axis=0)],
             f"({self.name}) Computing nCells, normed_tot and sigmas",

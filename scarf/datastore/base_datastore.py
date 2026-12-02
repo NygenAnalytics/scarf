@@ -358,12 +358,24 @@ class BaseDataStore:
             # The arrays to compute for this assay, by the name that the
             # progress bar shows
             lazy = {}
-            if assay._feature_props_pending():
-                lazy["nCells"] = (assay.rawData > 0).sum(axis=0)
-            if from_assay + "_nCounts" not in self.cells.columns:
-                lazy["nCounts"] = assay.rawData.sum(axis=1)
-            if from_assay + "_nFeatures" not in self.cells.columns:
-                lazy["nFeatures"] = (assay.rawData > 0).sum(axis=1)
+            n_cells_pending = assay._feature_props_pending()
+            n_counts_pending = from_assay + "_nCounts" not in self.cells.columns
+            n_feats_pending = from_assay + "_nFeatures" not in self.cells.columns
+            if n_cells_pending or n_counts_pending or n_feats_pending:
+                # These statistics read the whole matrix, so the pass reads
+                # several stored chunks per task. Sums of float counts along
+                # features keep the stored chunks, which fixes their rounding.
+                counts = assay._wide_raw_data()
+                counts_for_cell_sums = assay._in_stored_column_chunks(counts)
+                if n_cells_pending:
+                    lazy["nCells"] = (counts > 0).sum(axis=0)
+                if n_counts_pending:
+                    lazy["nCounts"] = counts_for_cell_sums.sum(axis=1)
+                if n_feats_pending:
+                    lazy["nFeatures"] = (counts > 0).sum(axis=1)
+            else:
+                # Percentages alone read only the chunks of their features
+                counts_for_cell_sums = assay.rawData
 
             # Pattern and feature indices of each percentage to compute or to
             # save without values
@@ -391,7 +403,9 @@ class BaseDataStore:
                     if feat_idx is not None:
                         percent_features[var_name] = pattern
                         if len(feat_idx) > 0:
-                            lazy[var_name] = assay.rawData[:, feat_idx].sum(axis=1)
+                            lazy[var_name] = counts_for_cell_sums[:, feat_idx].sum(
+                                axis=1
+                            )
 
             computed = {}
             if len(lazy) > 0:
