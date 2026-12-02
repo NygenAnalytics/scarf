@@ -223,6 +223,9 @@ def create_zarr_count_assay(
 ) -> zarr.Array:
     """Creates and returns a Zarr array with name 'counts'.
 
+    Feature ids that repeat are stored with a numbered suffix, as
+    `unique_feature_ids` renames them.
+
     Args:
         z (zarr.Group):
         assay_name (str):
