@@ -249,9 +249,12 @@ class AnnStream:
         try:
             self._pca.partial_fit(i, check_input=False)
         except LinAlgError:
+            if not hasattr(self._pca, "components_"):
+                # No batch was fitted, so there are no components to keep.
+                raise
             logger.warning(
-                "{i.shape[0]} samples were not used in PCA fitting due to LinAlgError",
-                flush=True,
+                f"The last batch of {i.shape[0]} cells was not used to fit the "
+                "PCA, because its decomposition raised a LinAlgError."
             )
         self.loadings = self._pca.components_[:-1, :].T
 
