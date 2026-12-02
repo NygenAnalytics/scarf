@@ -28,6 +28,7 @@ import polars as pl
 import zarr
 from scipy.sparse import csr_matrix, coo_matrix
 
+from ._readers._text import unique_feature_identifiers
 from .readers import CrReader, H5adReader, NaboH5Reader, LoomReader, CSVReader
 from .utils import (
     controlled_compute,
@@ -176,6 +177,40 @@ def read_zarr_obj_array(array: zarr.Array) -> np.ndarray:
     return array[:]
 
 
+def unique_feature_ids(
+    feat_ids: np.ndarray | list[str], label: str
+) -> np.ndarray | list[str]:
+    """Returns feature ids in which each repeated id is renamed.
+
+    The first occurrence of an id keeps it, and each later occurrence takes
+    the id followed by `-1`, `-2` and so on, skipping a name that is already
+    an id, as AnnData's `var_names_make_unique` does. One warning reports how
+    many ids were renamed. Applied to ids that are unique, the rule changes
+    nothing, so applying it again to its own result is safe.
+
+    Ids that are empty or missing, or that are not UTF-8 text, cannot be
+    renamed by this rule. The ids are then returned as they are, with a
+    warning that names the rows.
+
+    Args:
+        feat_ids: The feature ids of one assay.
+        label: What the ids are, for the warnings, such as
+            `Feature ids of the RNA assay`.
+
+    Returns:
+        `feat_ids` itself when no id repeats or the ids cannot be renamed.
+        Otherwise an object array with the text of every id.
+    """
+    try:
+        return unique_feature_identifiers(feat_ids, label, "make_unique")
+    except ValueError as refusal:
+        logger.warning(
+            f"{refusal}. The ids are kept as they are, and ids that repeat are "
+            "not renamed."
+        )
+        return feat_ids
+
+
 def create_zarr_count_assay(
     z: zarr.Group,
     assay_name: str,
@@ -207,6 +242,8 @@ def create_zarr_count_assay(
         g = z.create_group(f"{workspace}/{assay_name}", overwrite=True)
     g.attrs["is_assay"] = True
     g.attrs["misc"] = {}
+    # Ids that repeat break merges, which match features by id.
+    feat_ids = unique_feature_ids(feat_ids, f"Feature ids of the {assay_name} assay")
     create_zarr_obj_array(g, "featureData/ids", feat_ids)
     create_zarr_obj_array(g, "featureData/names", feat_names)
     create_zarr_obj_array(

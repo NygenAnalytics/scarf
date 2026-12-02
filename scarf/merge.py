@@ -27,7 +27,11 @@ from .utils import (
     permute_into_chunks,
     tqdmbar,
 )
-from .writers import create_zarr_count_assay, create_zarr_obj_array
+from .writers import (
+    create_zarr_count_assay,
+    create_zarr_obj_array,
+    unique_feature_ids,
+)
 
 __all__ = [
     "DatasetMerge",
@@ -120,7 +124,7 @@ class AssayMerge:
             reset_cell_filter, prepend_text
         )
         self.nCells: int = self.mergedCells.shape[0]
-        self.featCollection: List[Dict[str, str]] = self._get_feat_ids(assays)
+        self.featCollection: list[dict[str, str]] = self._get_feat_ids(assays, names)
         self.feat_name_ids_same: bool = self.check_feat_ids(self.featCollection)
 
         if self.feat_name_ids_same is True:
@@ -330,20 +334,38 @@ class AssayMerge:
         return ret_val_df
 
     @staticmethod
-    def _get_feat_ids(assays) -> List[Dict[str, str]]:
+    def _get_feat_ids(assays, names: list[str] | None = None) -> list[dict[str, str]]:
         """Fetches ID->names mapping of features from each assay.
+
+        Ids that repeat within an assay are renamed by the rule that import
+        applies, so a store written before import made ids unique lines up
+        with one written after.
 
         Args:
             assays: List of Assay objects
+            names: Name of the dataset of each assay, for messages.
 
         Returns:
             A list of dictionaries. Each dictionary is a id to name
             mapping for each feature in the corresponding assay
+
+        Raises:
+            ValueError: If ids of an assay repeat and cannot be renamed.
         """
         ret_val = []
-        for i in assays:
+        for n, i in enumerate(assays):
             df = i.feats.to_polars_dataframe(["names", "ids"])
-            ret_val.append(dict(zip(df["ids"].to_numpy(), df["names"].to_numpy())))
+            label = f"Feature ids of the {i.name} assay"
+            if names is not None:
+                label = f"{label} of {names[n]}"
+            ids = unique_feature_ids(df["ids"].to_numpy(), label)
+            id_to_name = dict(zip(ids, df["names"].to_numpy()))
+            if len(id_to_name) != len(ids):
+                raise ValueError(
+                    f"{label} repeat and could not be renamed, so the assay cannot "
+                    "be merged. Expected ids that are not empty."
+                )
+            ret_val.append(id_to_name)
         return ret_val
 
     def check_feat_ids(self, featCollection: List[Dict[str, str]]) -> bool:

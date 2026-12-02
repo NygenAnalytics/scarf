@@ -2,11 +2,13 @@
 
 The merged assay holds the union of the feature ids in the order in which the
 inputs list them. Each test writes down that order and builds the expected
-counts of every merged cell by hand from the matrices that went in.
+counts of every merged cell by hand from the matrices that went in. The last
+part covers inputs in which a feature id repeats.
 """
 
 import numpy as np
 import pytest
+import scipy.sparse as sp
 import zarr
 
 import scarf
@@ -36,7 +38,11 @@ def make_dataset(name, n_cells, seed, **assays):
 
 
 def expected_rows(datasets, assay, merged_ids):
-    """Returns the hand-built counts of each merged cell, by merged cell id."""
+    """Returns the hand-built counts of each merged cell, by merged cell id.
+
+    The ids of a dataset say which merged feature each of its columns goes to.
+    Columns that go to the same merged feature add up.
+    """
     rows = {}
     for name, cell_ids, tables in datasets:
         if assay in tables:
@@ -47,7 +53,7 @@ def expected_rows(datasets, assay, merged_ids):
         for cell_id, values in zip(cell_ids, counts.tolist()):
             row = [0] * len(merged_ids)
             for column, value in zip(columns, values):
-                row[column] = value
+                row[column] += value
             rows[f"{name}__{cell_id}"] = row
     return rows
 
@@ -316,3 +322,264 @@ def test_one_assay_merges_without_a_warning(tmp_path, open_datasets, scarf_warni
         path, datasets, "RNA", merged_ids=ids, merged_names=[f"{i} name" for i in ids]
     )
     assert not shared_none(scarf_warnings)
+
+
+# Feature ids as a file holds them, and after each later occurrence of an id
+# is renamed with a numbered suffix.
+REPEATED_IDS = ["E1", "E2", "E1", "E3", "E1"]
+RENAMED_IDS = ["E1", "E2", "E1-1", "E3", "E1-2"]
+GENE_NAMES = ["Actb", "Gapdh", "Actb2", "Lyz2", "Actb3"]
+
+
+def renamed(messages):
+    return [m for m in messages if "renamed with a numbered suffix" in m]
+
+
+def stored_ids(path, assay="RNA"):
+    return zarr.open(str(path), mode="r")[f"{assay}/featureData/ids"][:].tolist()
+
+
+@pytest.fixture
+def open_older_store(write_store, load_datastore):
+    """Returns a function that writes a store as 0.32.5 imported it and opens it.
+
+    0.32.5 stored the feature ids of a file as they were. The ids of the
+    dataset say where each column is expected in the merged assay, and
+    `ids_in_store` are written into `featureData/ids` with zarr.
+    """
+
+    def _open(dataset, ids_in_store, assay="RNA", **kwargs):
+        name, cell_ids, tables = dataset
+        path = write_store(f"{name}.zarr", cell_ids, tables)
+        features = zarr.open(str(path), mode="r+")[f"{assay}/featureData"]
+        features.create_dataset("ids", data=np.array(ids_in_store), overwrite=True)
+        assert stored_ids(path, assay) == ids_in_store
+        return load_datastore(path, **kwargs)
+
+    return _open
+
+
+@pytest.fixture
+def import_dataset(tmp_path, load_datastore):
+    """Returns a function that imports a dataset from a sparse matrix."""
+
+    def _import(dataset, feature_ids, feature_names=None, assay="RNA"):
+        name, cell_ids, tables = dataset
+        path = tmp_path / f"{name}.zarr"
+        scarf.SparseToZarr(
+            sp.csr_matrix(tables[assay][0]),
+            zarr_loc=str(path),
+            cell_ids=cell_ids,
+            feature_ids=feature_ids,
+            feature_names=feature_names,
+            assay_name=assay,
+            chunk_size=CHUNKS,
+        ).dump()
+        return load_datastore(path)
+
+    return _import
+
+
+@pytest.mark.parametrize("first", ["older", "newer"])
+def test_store_with_repeated_ids_lines_up_with_a_new_import_of_the_same_ids(
+    tmp_path, open_older_store, import_dataset, scarf_warnings, first
+):
+    older = make_dataset("older", 12, seed=1, RNA=(RENAMED_IDS, GENE_NAMES))
+    newer = make_dataset("newer", 7, seed=2, RNA=(RENAMED_IDS, GENE_NAMES))
+    stores = {
+        "older": open_older_store(older, REPEATED_IDS),
+        "newer": import_dataset(newer, REPEATED_IDS, GENE_NAMES),
+    }
+    datasets = [older, newer] if first == "older" else [newer, older]
+    path = tmp_path / "merged.zarr"
+
+    merge_assays(path, [stores[name] for name, _, _ in datasets], datasets, "RNA")
+
+    assert_merged_assay(
+        path, datasets, "RNA", merged_ids=RENAMED_IDS, merged_names=GENE_NAMES
+    )
+    # The two inputs hold different ids for the same features.
+    assert stored_ids(tmp_path / "older.zarr") == REPEATED_IDS
+    assert stored_ids(tmp_path / "newer.zarr") == RENAMED_IDS
+    at_merge = [m for m in renamed(scarf_warnings) if "RNA assay of older" in m]
+    assert len(at_merge) == 1
+    assert not [m for m in renamed(scarf_warnings) if "RNA assay of newer" in m]
+
+
+def test_repeated_ids_that_are_also_the_names_line_up(
+    tmp_path, open_older_store, import_dataset
+):
+    """Without a names column the ids are the names, and only ids are renamed."""
+    symbols = ["Actb", "Gapdh", "Actb", "Lyz2"]
+    unique = ["Actb", "Gapdh", "Actb-1", "Lyz2"]
+    older = make_dataset("older", 12, seed=1, RNA=(unique, symbols))
+    newer = make_dataset("newer", 7, seed=2, RNA=(unique, symbols))
+    stores = [open_older_store(older, symbols), import_dataset(newer, symbols)]
+    path = tmp_path / "merged.zarr"
+
+    merge_assays(path, stores, [older, newer], "RNA")
+
+    assert_merged_assay(
+        path, [older, newer], "RNA", merged_ids=unique, merged_names=symbols
+    )
+
+
+def test_repeated_ids_merge_with_other_feature_sets(
+    tmp_path, open_older_store, open_datasets
+):
+    older = make_dataset("older", 12, seed=1, RNA=(RENAMED_IDS, GENE_NAMES))
+    other = make_dataset("other", 7, seed=2, RNA=["E3", "E9", "E1", "E1-1"])
+    stores = [open_older_store(older, REPEATED_IDS), *open_datasets([other])]
+    path = tmp_path / "merged.zarr"
+
+    merge_assays(path, stores, [older, other], "RNA")
+
+    assert_merged_assay(
+        path,
+        [older, other],
+        "RNA",
+        merged_ids=[*RENAMED_IDS, "E9"],
+        merged_names=[*GENE_NAMES, "E9 name"],
+    )
+
+
+def test_two_stores_with_repeated_ids_merge(tmp_path, open_older_store):
+    first = make_dataset("first", 12, seed=1, RNA=(RENAMED_IDS, GENE_NAMES))
+    second = make_dataset("second", 7, seed=2, RNA=["E2", "E1", "E2-1", "E1-1", "E2-2"])
+    stores = [
+        open_older_store(first, REPEATED_IDS),
+        open_older_store(second, ["E2", "E1", "E2", "E1", "E2"]),
+    ]
+    path = tmp_path / "merged.zarr"
+
+    merge_assays(path, stores, [first, second], "RNA")
+
+    assert_merged_assay(
+        path,
+        [first, second],
+        "RNA",
+        merged_ids=[*RENAMED_IDS, "E2-1", "E2-2"],
+        merged_names=[*GENE_NAMES, "E2-1 name", "E2-2 name"],
+    )
+
+
+def test_dataset_without_the_assay_merges_with_repeated_ids(
+    tmp_path, open_older_store, open_datasets
+):
+    """The zeros that stand in for a missing assay take its feature table."""
+    genes = ["ENSG1", "ENSG2", "ENSG3", "ENSG4"]
+    antibodies = (["CD3", "CD4", "CD3-1"], ["CD3", "CD4", "CD3 clone 2"])
+    with_adt = make_dataset("a", 12, seed=1, RNA=genes, ADT=antibodies)
+    without_adt = make_dataset("b", 7, seed=4, RNA=genes)
+    stores = [
+        open_older_store(
+            with_adt, ["CD3", "CD4", "CD3"], assay="ADT", default_assay="RNA"
+        ),
+        *open_datasets([without_adt]),
+    ]
+    path = tmp_path / "merged.zarr"
+
+    scarf.merge.DatasetMerge(
+        datasets=stores, zarr_path=str(path), names=["a", "b"], chunk_size=CHUNKS
+    ).dump(nthreads=1)
+
+    datasets = [with_adt, without_adt]
+    assert_merged_assay(
+        path, datasets, "ADT", merged_ids=antibodies[0], merged_names=antibodies[1]
+    )
+    assert_merged_assay(
+        path,
+        datasets,
+        "RNA",
+        merged_ids=genes,
+        merged_names=[f"{g} name" for g in genes],
+    )
+
+
+def test_merge_by_name_adds_up_features_with_the_same_name(tmp_path, open_datasets):
+    """Pins 0.32.5: when an input has ids equal to names, features merge by name.
+
+    The second input has ids that are its names. The merge then matches every
+    feature by name, and the two `Actb` features of the first input add up.
+    """
+    by_id = make_dataset(
+        "by_id", 12, seed=1, RNA=(["E1", "E2", "E3"], ["Actb", "Gapdh", "Actb"])
+    )
+    by_name = make_dataset(
+        "by_name", 7, seed=2, RNA=(["Actb", "Gapdh", "Lyz2"], ["Actb", "Gapdh", "Lyz2"])
+    )
+    stores = open_datasets([by_id, by_name])
+    path = tmp_path / "merged.zarr"
+
+    merge_assays(path, stores, [by_id, by_name], "RNA")
+
+    # Each column of the first input goes to the merged feature of its name.
+    by_id[2]["RNA"] = (by_id[2]["RNA"][0], ["Actb", "Gapdh", "Actb"], None)
+    names = ["Actb", "Gapdh", "Lyz2"]
+    assert_merged_assay(
+        path, [by_id, by_name], "RNA", merged_ids=names, merged_names=names
+    )
+
+
+def test_merge_by_name_adds_up_features_whose_id_repeats(
+    tmp_path, open_older_store, open_datasets
+):
+    symbols = ["Actb", "Gapdh", "Actb", "Lyz2"]
+    older = make_dataset("older", 12, seed=1, RNA=(symbols, symbols))
+    by_name = make_dataset(
+        "by_name", 7, seed=2, RNA=(["Actb", "Gapdh", "Cd3e"], ["Actb", "Gapdh", "Cd3e"])
+    )
+    older_for_store = (
+        older[0],
+        older[1],
+        {"RNA": (older[2]["RNA"][0], ["f0", "f1", "f2", "f3"], symbols)},
+    )
+    stores = [open_older_store(older_for_store, symbols), *open_datasets([by_name])]
+    path = tmp_path / "merged.zarr"
+
+    merge_assays(path, stores, [older, by_name], "RNA")
+
+    names = ["Actb", "Gapdh", "Lyz2", "Cd3e"]
+    assert_merged_assay(
+        path, [older, by_name], "RNA", merged_ids=names, merged_names=names
+    )
+
+
+def test_repeated_ids_beside_an_empty_id_are_refused_at_merge(
+    tmp_path, open_older_store, open_datasets, scarf_warnings
+):
+    older = make_dataset("older", 12, seed=1, RNA=["f0", "f1", "f2", "f3"])
+    other = make_dataset("other", 7, seed=2, RNA=["E1", "E2"])
+    stores = [open_older_store(older, ["E1", "", "E1", "E2"]), *open_datasets([other])]
+
+    with pytest.raises(
+        ValueError, match="Feature ids of the RNA assay of older repeat and could not"
+    ):
+        scarf.AssayMerge(
+            zarr_path=str(tmp_path / "merged.zarr"),
+            assays=[ds.RNA for ds in stores],
+            names=["older", "other"],
+            merge_assay_name="RNA",
+        )
+
+    assert [m for m in scarf_warnings if "row 2 is missing or blank" in m]
+    assert not (tmp_path / "merged.zarr").exists()
+
+
+def test_empty_id_among_unique_ids_merges_as_before(
+    tmp_path, open_older_store, open_datasets
+):
+    older = make_dataset("older", 12, seed=1, RNA=["E1", "", "E2"])
+    other = make_dataset("other", 7, seed=2, RNA=["E2", "E1"])
+    stores = [open_older_store(older, ["E1", "", "E2"]), *open_datasets([other])]
+    path = tmp_path / "merged.zarr"
+
+    merge_assays(path, stores, [older, other], "RNA")
+
+    assert_merged_assay(
+        path,
+        [older, other],
+        "RNA",
+        merged_ids=["E1", "", "E2"],
+        merged_names=["E1 name", " name", "E2 name"],
+    )
