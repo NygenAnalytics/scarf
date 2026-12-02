@@ -591,3 +591,110 @@ def test_reader_subclass_that_supplies_its_own_feature_ids_and_names(
     assert features["names"][:].tolist() == [f"GENE{i}" for i in range(6)]
     assert store["RNA/counts"].dtype == np.dtype("uint32")
     np.testing.assert_array_equal(store["RNA/counts"][:], x.astype(np.uint32))
+
+
+def write_obs_with_index_attribute(path, attribute, extra=None):
+    """Writes a file whose obs has no `_index` dataset and `attribute` as `_index`.
+
+    `extra(obs)` adds members to obs. The ids 0.32.5 reads are `cell_0`, ...
+    """
+    with h5py.File(path, "w") as h5:
+        h5.create_dataset("X", data=np.arange(12, dtype=np.float32).reshape(3, 4))
+        obs = h5.create_group("obs")
+        obs.create_dataset("depth", data=np.array([1.0, 2.0, 3.0]))
+        obs.attrs["_index"] = attribute
+        if extra is not None:
+            extra(obs)
+        var = h5.create_group("var")
+        var.attrs["_index"] = "_index"
+        var.create_dataset("_index", data=np.array([b"g1", b"g2", b"g3", b"g4"]))
+
+
+def nested_levels(obs):
+    obs.create_group("a").create_dataset("b", data=np.arange(3))
+
+
+def short_column(obs):
+    # Named after `depth`, which gives the number of cells.
+    obs.create_dataset("zz_barcode", data=np.array([b"c1", b"c2"]))
+
+
+def table_column(obs):
+    obs.create_dataset("pairs", data=np.arange(6).reshape(3, 2))
+
+
+@pytest.mark.parametrize(
+    "attribute, extra",
+    [
+        ("/", None),
+        (".", None),
+        ("/X", None),
+        ("a", nested_levels),
+        ("zz_barcode", short_column),
+        ("pairs", table_column),
+    ],
+    ids=[
+        "root",
+        "dot",
+        "a path to X",
+        "nested levels",
+        "a column of another length",
+        "a table",
+    ],
+)
+def test_index_attribute_that_names_no_column_of_ids_is_ignored(
+    tmp_path, import_h5ad, scarf_warnings, attribute, extra
+):
+    """Pins 0.32.5: such a file imports with numbered cell ids."""
+    path = tmp_path / "attribute.h5ad"
+    write_obs_with_index_attribute(path, attribute, extra)
+
+    store = import_h5ad(path)
+
+    assert store["cellData/ids"][:].tolist() == ["cell_0", "cell_1", "cell_2"]
+    np.testing.assert_array_equal(store["cellData/depth"][:], [1.0, 2.0, 3.0])
+    if extra in (short_column, table_column):
+        assert any(
+            f"names '{attribute}', which is not a column of 3 values" in m
+            for m in scarf_warnings
+        )
+
+
+def test_obs_member_that_is_a_committed_datatype_is_not_a_column(tmp_path, import_h5ad):
+    """Pins 0.32.5: a named HDF5 datatype in obs is skipped."""
+    path = tmp_path / "datatype.h5ad"
+    write_obs_with_index_attribute(
+        path, "_index", lambda obs: obs.__setitem__("kind", np.dtype("f8"))
+    )
+    with h5py.File(path, "a") as h5:
+        h5["obs"].create_dataset("_index", data=np.array([b"c1", b"c2", b"c3"]))
+
+    store = import_h5ad(path)
+
+    assert store["cellData/ids"][:].tolist() == ["c1", "c2", "c3"]
+    assert "kind" not in store["cellData"]
+
+
+def test_group_column_that_fails_to_decode_is_skipped_with_a_warning(
+    tmp_path, import_h5ad, scarf_warnings, monkeypatch
+):
+    """Releases up to 0.32.5 skipped every group column, so no failure stops the import."""
+    obs = pd.DataFrame(
+        {"kind": pd.Categorical(["a", "b", "a"]), "depth": [1.0, 2.0, 3.0]},
+        index=["c1", "c2", "c3"],
+    )
+    path = tmp_path / "undecodable.h5ad"
+    ad.AnnData(X=np.ones((3, 2), dtype=np.float32), obs=obs).write_h5ad(path)
+
+    def failing_decode(node):
+        raise TypeError("an unexpected layout")
+
+    monkeypatch.setattr(scarf.readers, "decode_column", failing_decode)
+    store = import_h5ad(path)
+
+    assert "kind" not in store["cellData"]
+    np.testing.assert_array_equal(store["cellData/depth"][:], [1.0, 2.0, 3.0])
+    assert any(
+        "Skipping column 'kind' of `obs`: TypeError: an unexpected layout" in m
+        for m in scarf_warnings
+    )

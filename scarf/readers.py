@@ -732,7 +732,9 @@ class H5adReader:
                 # that name in the `_index` attribute of the table.
                 try:
                     named = index_key(self.h5[group])
-                    found = named is not None and self._check_exists(group, named)
+                    if named is not None:
+                        # h5py gives text that is not UTF-8 as lone surrogates.
+                        named.encode("utf-8")
                 except ValueError:
                     # A name that is not UTF-8 text names no column that can
                     # be read. Earlier releases never read the attribute.
@@ -740,14 +742,38 @@ class H5adReader:
                         f"The `_index` attribute of `{group}` is not UTF-8 text "
                         f"and is ignored."
                     )
-                    found = False
-                if found:
+                    named = None
+                if named is not None and self._is_index_column(group, named):
                     return named
             if key.startswith("_"):
                 temp_key = key[1:]
                 if self._check_exists(group, temp_key):
                     return temp_key
         return key
+
+    def _is_index_column(self, group: str, name: str) -> bool:
+        """Returns whether `name` is a column of `group` that can hold its ids.
+
+        The `_index` attribute names a member of the table. A name that is a
+        path, a group of nested levels, or a column of another length names no
+        ids; such a name is ignored with a warning, as earlier releases never
+        read the attribute.
+        """
+        table = self.h5[group]
+        # The names of the members themselves, so that `/`, `.` or a path
+        # is not resolved to another node of the file.
+        if name not in list(table.keys()):
+            return False
+        n_rows = self.nCells if group == self.cellAttrsKey else self.nFeatures
+        node = table[name]
+        one_value_per_row = not isinstance(node, h5py.Dataset) or node.ndim == 1
+        if one_value_per_row and column_length(node) == n_rows:
+            return True
+        logger.warning(
+            f"The `_index` attribute of `{group}` names '{name}', which is not a "
+            f"column of {n_rows} values, and is ignored."
+        )
+        return False
 
     def _get_n(self, group: str) -> int:
         if self.groupCodes[group] == 0:
@@ -942,14 +968,20 @@ class H5adReader:
                     values = decode_non_ascii_text(
                         self._replace_category_values(node[:], i, group)
                     )
-                elif i == self.catNamesKey:
-                    # Holds the categories of other columns, not a column.
+                elif i == self.catNamesKey or not isinstance(node, h5py.Group):
+                    # The categories of other columns, or a member such as a
+                    # committed datatype, which holds no column.
                     continue
                 else:
                     try:
                         values = decode_column(node)
-                    except ValueError as e:
-                        logger.warning(f"Skipping column '{i}' of `{group}`: {e}")
+                    except Exception as e:
+                        # Releases up to 0.32.5 skipped every group column, so
+                        # a group that cannot be decoded is skipped, not fatal.
+                        logger.warning(
+                            f"Skipping column '{i}' of `{group}`: "
+                            f"{type(e).__name__}: {e}"
+                        )
                         continue
                 if values.shape[0] != n_rows:
                     logger.warning(
