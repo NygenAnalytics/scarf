@@ -33,7 +33,11 @@ from ._readers._h5ad_columns import (
     read_column,
     sparse_encoding,
 )
-from ._readers._h5ad_inspect import H5adInspectResult, inspect_h5ad
+from ._readers._h5ad_inspect import (
+    H5adInspectResult,
+    inspect_h5ad,
+    raw_feature_table,
+)
 from ._readers._sparse import ROW_BYTES, SparseRowStore
 from ._readers.seurat import (
     SeuratInspectResult,
@@ -617,10 +621,18 @@ class H5adReader:
     """A class to read in data from a H5ad file (h5 file with AnnData
     information).
 
+    The reader reads the matrix that `matrix_key` names, which is `X` by
+    default. `H5adReader.from_inspect(inspect_h5ad(h5ad_fn))` opens a reader
+    on the matrix that holds the counts instead, which can be `raw/X` or a
+    layer.
+
     Args:
         h5ad_fn: Path to H5AD file
         cell_attrs_key: H5 group under which cell attributes are saved.(Default value: 'obs')
         feature_attrs_key: H5 group under which feature attributes are saved.(Default value: 'var')
+                           With the default and a matrix under `raw` (`raw/X`, or `raw.X` in files written
+                           before anndata 0.7), `raw/var` (`raw.var`) is read when it has one row for each
+                           column of the matrix and `var` has not.
         cell_ids_key: Key in `obs` group that contains unique cell IDs. By default the index will be used.
         feature_ids_key: Key in `var` group that contains unique feature IDs. By default the index will be used.
         feature_name_key: Key in `var` group that contains feature names. (Default: gene_short_name)
@@ -668,6 +680,17 @@ class H5adReader:
             feature_attrs_key,
             obsm_attrs_key,
         )
+        if feature_attrs_key == "var":
+            raw_table = raw_feature_table(self.h5, matrix_key)
+            if raw_table is not None:
+                # `raw` can hold more features than `X`, and `var` then has
+                # no row for some columns of a matrix under `raw`.
+                logger.info(
+                    f"`var` does not hold one row for each column of the matrix "
+                    f"`{matrix_key}`, and `{raw_table}` does. The feature "
+                    f"attributes are read from `{raw_table}`."
+                )
+                self.featureAttrsKey = raw_table
         self.groupCodes = {
             self.cellAttrsKey: self._validate_group(self.cellAttrsKey),
             self.featureAttrsKey: self._validate_group(self.featureAttrsKey),
@@ -689,6 +712,26 @@ class H5adReader:
             # A file that the reader refuses is closed, so it can be replaced.
             self.h5.close()
             raise
+
+    @classmethod
+    def from_inspect(cls, inspection: H5adInspectResult, **overrides) -> "H5adReader":
+        """Opens a reader on the matrix and with the keys that `inspect_h5ad` found.
+
+        `inspect_h5ad` chooses the matrix that holds the counts, which can be
+        `X`, `raw/X` or a layer, and finds the feature table and the columns
+        of IDs and names that belong to it. `H5adReader(h5ad_fn)` reads `X`.
+
+        Args:
+            inspection: The result of `inspect_h5ad`.
+            **overrides: Arguments of `H5adReader` that replace the inspected
+                         ones or add to them, such as `dtype`. To read another
+                         matrix, pass `matrix_key` to `inspect_h5ad` instead,
+                         so that the feature table and the keys are found for
+                         that matrix.
+        """
+        reader_kwargs = inspection.to_reader_kwargs()
+        reader_kwargs.update(overrides)
+        return cls(**reader_kwargs)
 
     def _validate_group(self, group: str) -> int:
         if group not in self.h5:

@@ -1083,3 +1083,40 @@ def inspect_h5ad(
         nCells=n_cells,
         nFeatures=n_features,
     )
+
+
+def raw_feature_table(h5: h5py.File, matrix_key: str) -> str | None:
+    """Return the raw feature table of a matrix under ``raw`` when ``var`` does not describe the matrix.
+
+    AnnData keeps the features of ``raw/X`` in ``raw/var``, and wrote the two
+    as ``raw.X`` and ``raw.var`` before 0.7. ``raw`` can hold more features
+    than ``X``, and ``var`` then has no row for some columns of the matrix.
+    ``H5adReader`` reads ``var`` unless its caller names another table.
+
+    Returns:
+        ``raw/var`` or ``raw.var`` when that table has one row for each
+        column of the matrix and ``var`` has not. None for a matrix outside
+        ``raw``, when ``var`` fits, when the raw table does not fit either,
+        and when the matrix records no shape.
+    """
+    table = _feature_group_for(matrix_key)
+    if table == "var":
+        return None
+    var_length, table_length = (
+        _node_length(node) if isinstance(node, h5py.Group | h5py.Dataset) else None
+        for node in (h5.get("var"), h5.get(table))
+    )
+    # Tables of one length describe the matrix equally well, so the shape of
+    # the matrix is read only when they differ.
+    if table_length is None or table_length == var_length:
+        return None
+    matrix = h5.get(matrix_key)
+    if isinstance(matrix, h5py.Group):
+        shape = sparse_shape(matrix)
+    elif isinstance(matrix, h5py.Dataset) and matrix.shape is not None:
+        shape = tuple(int(extent) for extent in matrix.shape)
+    else:
+        shape = None
+    if shape is None or len(shape) != 2:
+        return None
+    return table if shape[1] == table_length else None
