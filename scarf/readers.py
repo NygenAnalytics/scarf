@@ -579,32 +579,26 @@ class CrDirReader(CrReader):
             chunksize=lines_in_mem,
             names=["gene", "barcode", "count"],
         )
-        unique_list = []
-        collect = []
+        # Rows read but not yet yielded, in file order. Barcodes come in
+        # increasing order, so the last barcode of a read may continue in the
+        # next one: a batch is complete only when more barcodes are pending.
+        pending = None
         for chunk in matrixIO:
             chunk = chunk[chunk["barcode"].isin(self.validBarcodeIdx)]
-            in_uniques = np.unique(chunk["barcode"].values)
-            unique_list.extend(in_uniques)
-            unique_list = list(set(unique_list))
-            if len(unique_list) > batch_size:
-                diff = batch_size - (len(unique_list) - len(in_uniques))
-                mask_pos = in_uniques[:diff]
-                mask_neg = in_uniques[diff:]
-                extra = chunk[chunk["barcode"].isin(mask_pos)]
-                collect.append(extra)
-                collect = self.rename_batches(collect)
-                mtx = self.to_sparse(np.array(collect), dtype=dtype)
-                yield mtx
-                left_out = chunk[chunk["barcode"].isin(mask_neg)]
-                collect = []
-                unique_list = list(mask_neg)
-                collect.append(left_out)
-            else:
-                collect.append(chunk)
-        if len(collect) > 0:
-            collect = self.rename_batches(collect)
-            mtx = self.to_sparse(np.array(collect), dtype=dtype)
-            yield mtx
+            pending = chunk if pending is None else pd.concat([pending, chunk])
+            barcodes = np.unique(pending["barcode"].values)
+            # A read can hold several batches when cells have few entries.
+            while len(barcodes) > batch_size:
+                in_batch = pending["barcode"].isin(barcodes[:batch_size])
+                yield self.to_sparse(
+                    np.array(self.rename_batches([pending[in_batch]])), dtype=dtype
+                )
+                pending = pending[~in_batch]
+                barcodes = barcodes[batch_size:]
+        if pending is not None and len(pending) > 0:
+            yield self.to_sparse(
+                np.array(self.rename_batches([pending])), dtype=dtype
+            )
 
 
 class H5adReader:
