@@ -22,12 +22,14 @@ import polars as pl
 from scipy.sparse import coo_matrix
 
 from ._readers._h5ad_columns import (
+    column_length,
     decode_categories,
     decode_column,
     decode_non_ascii_text,
     decode_text,
     index_key,
     present_column,
+    read_column,
 )
 from .utils import logger, tqdmbar
 
@@ -752,9 +754,16 @@ class H5adReader:
             for i in self.h5[group].keys():
                 if isinstance(self.h5[group][i], h5py.Dataset):
                     return self.h5[group][i].shape[0]
+            # AnnData stores categorical columns and columns of the pandas
+            # string dtype as groups, and a table can hold nothing else.
+            for i in self.h5[group]:
+                n = column_length(self.h5[group][i])
+                if n is not None:
+                    return n
             raise KeyError(
-                f"ERROR: `{group}` key doesn't contain any child node of Dataset type."
-                f"Aborting because unexpected H5ad format."
+                f"ERROR: `{group}` holds no column that gives its number of rows. "
+                f"Expected a dataset, a categorical group (`codes`, `categories`) "
+                f"or a nullable group (`values`, `mask`)."
             )
 
     def _read_ids(self, group: str, key: str) -> np.ndarray:
@@ -821,7 +830,12 @@ class H5adReader:
     ) -> np.ndarray:
         # check if v is a Group with codes + categories structure
         if isinstance(v, h5py.Group):
-            if "codes" in v and "categories" in v:
+            if (
+                "codes" in v
+                and "categories" in v
+                and isinstance(v["codes"], h5py.Dataset)
+                and isinstance(v["categories"], h5py.Dataset)
+            ):
                 codes = v["codes"][:]
                 categories = v["categories"][:]
                 # A negative code marks a missing name. Used as an index, it
@@ -838,11 +852,16 @@ class H5adReader:
                 filled = np.asarray(self.feat_ids()).astype(object)
                 filled[named] = names
                 return filled
-            else:
-                # It's a Group but doesn't have the expected structure, try to read it as dataset
-                logger.warning(f"{key} is a Group but missing 'codes' or 'categories', attempting to extract data")
-                return v[:]
-        
+            # AnnData stores text of the pandas string dtype as a group of
+            # `values` and `mask`, and the categories of such text as well.
+            try:
+                names, missing = read_column(v)
+            except ValueError as e:
+                raise ValueError(
+                    f"Could not read the feature names from `{group}/{key}`: {e}"
+                ) from e
+            return show_missing(names, missing)
+
         # if v is a Dataset
         if isinstance(v, h5py.Dataset):
             v = v[:]

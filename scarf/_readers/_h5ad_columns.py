@@ -18,6 +18,17 @@ def is_nullable(node: h5py.Group | h5py.Dataset) -> bool:
     return isinstance(node, h5py.Group) and NULLABLE_KEYS.issubset(node.keys())
 
 
+def column_length(node: h5py.Group | h5py.Dataset) -> int | None:
+    """Returns the number of rows of a decodable dataframe column."""
+    if isinstance(node, h5py.Dataset):
+        return int(node.shape[0]) if node.shape else None
+    if is_categorical(node):
+        return int(node["codes"].shape[0])
+    if is_nullable(node):
+        return int(node["values"].shape[0])
+    return None
+
+
 def index_key(table: h5py.Group) -> str | None:
     """Returns the dataframe index name that AnnData records in `_index`."""
     value = table.attrs.get("_index")
