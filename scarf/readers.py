@@ -730,8 +730,18 @@ class H5adReader:
             if key == "_index" and self.groupCodes[group] == 2:
                 # AnnData stores a named index under its name and records
                 # that name in the `_index` attribute of the table.
-                named = index_key(self.h5[group])
-                if named is not None and self._check_exists(group, named):
+                try:
+                    named = index_key(self.h5[group])
+                    found = named is not None and self._check_exists(group, named)
+                except ValueError:
+                    # A name that is not UTF-8 text names no column that can
+                    # be read. Earlier releases never read the attribute.
+                    logger.warning(
+                        f"The `_index` attribute of `{group}` is not UTF-8 text "
+                        f"and is ignored."
+                    )
+                    found = False
+                if found:
                     return named
             if key.startswith("_"):
                 temp_key = key[1:]

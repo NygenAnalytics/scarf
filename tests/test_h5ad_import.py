@@ -498,3 +498,40 @@ def test_missing_index_falls_back_to_numbered_ids_with_a_warning(
 
     assert cells["ids"][:].tolist() == [f"cell_{i}" for i in range(N_INDEXED_CELLS)]
     assert [message for message in scarf_warnings if "cells ids key" in message]
+
+
+@pytest.mark.parametrize("text", [False, True], ids=["fixed-width", "variable-length"])
+@pytest.mark.parametrize(
+    "dataset_name, expected",
+    [("index", ["c1", "c2", "c3"]), ("barcode", ["cell_0", "cell_1", "cell_2"])],
+)
+def test_index_name_that_is_not_utf8_is_ignored_with_a_warning(
+    tmp_path, open_h5ad, scarf_warnings, text, dataset_name, expected
+):
+    """Pins 0.32.5: an `_index` attribute that cannot be read as text names nothing.
+
+    0.32.5 never read the attribute, so such a file gets its ids from `index`,
+    or numbered ids when there is no such column.
+    """
+    path = tmp_path / "unreadable_name.h5ad"
+    with h5py.File(path, "w") as h5:
+        h5.create_dataset("X", data=np.arange(12, dtype=np.float32).reshape(3, 4))
+        obs = h5.create_group("obs")
+        obs.create_dataset(dataset_name, data=np.array([b"c1", b"c2", b"c3"]))
+        if text:
+            # h5py reads text of variable length that is not UTF-8 as lone
+            # surrogates, one for each byte.
+            obs.attrs.create("_index", b"barc\xf6de", dtype=h5py.string_dtype())
+        else:
+            obs.attrs["_index"] = np.bytes_(b"barc\xf6de")
+        var = h5.create_group("var")
+        var.attrs["_index"] = "_index"
+        var.create_dataset("_index", data=np.array([b"g1", b"g2", b"g3", b"g4"]))
+
+    with open_h5ad(path) as reader:
+        ids = [
+            x.decode() if isinstance(x, bytes) else str(x) for x in reader.cell_ids()
+        ]
+
+    assert ids == expected
+    assert any("`_index` attribute of `obs` is not UTF-8" in m for m in scarf_warnings)
