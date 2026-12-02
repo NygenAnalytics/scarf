@@ -142,7 +142,9 @@ def create_zarr_obj_array(
         chunks = (chunk_size,)
 
     if data is not None:
-        data = np.array(data)
+        # asarray, not array: a copy of a text column of millions of cells
+        # would double the memory that writing it takes.
+        data = np.asarray(data)
         dtype = dtype_fix(dtype, data)
 
         return g.create_dataset(

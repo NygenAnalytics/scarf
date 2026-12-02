@@ -239,3 +239,24 @@ def test_h5ad_categorical_of_empty_strings_imports(write_h5ad, import_h5ad):
 
     assert store["cellData/note"].dtype == np.dtype("<U1")
     assert store["cellData/note"][:].tolist() == [""] * N_CELLS
+
+
+def test_a_long_text_column_is_written_without_a_copy():
+    """Writing a text column holds it once: a copy of millions of labels doubles the memory."""
+    import tracemalloc
+
+    from scarf.writers import create_zarr_obj_array
+
+    values = np.full(400_000, "x" * 50)
+    group = zarr.group(zarr.MemoryStore())
+    tracemalloc.start()
+    try:
+        create_zarr_obj_array(group, "label", values, values.dtype)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # A copy alone would take values.nbytes (76 MiB); one chunk of 100,000
+    # values takes a quarter of it.
+    assert peak < values.nbytes / 2
+    assert group["label"][:].tolist() == values.tolist()
