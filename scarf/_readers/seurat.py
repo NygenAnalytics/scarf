@@ -2611,24 +2611,38 @@ def _data_frame(
 
 
 class SeuratReader:
-    """Open a serialized Seurat object.
+    """Open a Seurat object that R saved to an RDS file, without R.
+
+    The reader opens Seurat v3, v4 and v5 objects written by ``saveRDS``,
+    uncompressed or compressed with gzip, bzip2, xz or zstd. It reads the
+    raw counts of ``Assay``, ``Assay5`` (with layers), ``SCTAssay`` and
+    ``ChromatinAssay`` assays, the cell and feature metadata, the
+    reductions and the active identity, each in blocks. Normalized and
+    scaled data are not read. An RDS file that holds another object, such
+    as a SingleCellExperiment, is refused with the ``not_seurat`` error.
+
+    ``scarf.SeuratToZarr`` writes what the reader selected to a Zarr store,
+    and ``inspection`` reports what the object holds and what of it can be
+    imported.
 
     Args:
         source: Path, bytes, or seekable binary stream of an ``.rds`` file.
-        limits: Parser and scratch-space limits.
+        limits: Parser and scratch-space limits, an ``RdsLimits`` of
+            ``scarf._readers._rds``. None uses its defaults.
         temp_dir: Directory for scratch files. None uses the system
             temporary directory.
         assays: Assays to read. None selects every assay, and
-            ``SeuratToZarr`` then skips, with a notice, those that cannot
+            ``SeuratToZarr`` then skips, with a warning, those that cannot
             be imported; named assays must all be importable.
         assay_layers: Raw count layers to read, by assay.
         reductions: Reductions to read. None selects every reduction, and
-            ``SeuratToZarr`` then skips, with a notice, those that cannot
+            ``SeuratToZarr`` then skips, with a warning, those that cannot
             be imported; named reductions must all be importable.
         sidecar_root: Directory that sidecar files resolve inside.
         sidecar_path_remaps: Prefixes that replace absolute sidecar paths.
         matrix_limits: Memory limits of matrix sources and of metadata
-            indexes (``maxMetadataBytes``).
+            indexes (``maxMetadataBytes``), a ``SourceLimits`` of
+            ``scarf._readers._seurat``.
         cell_metadata: Cell metadata columns to read. None reads every
             column that can be decoded and leaves out the others with a
             ``skipped_metadata_column`` notice. A sequence of names reads
@@ -2643,7 +2657,10 @@ class SeuratReader:
             embedding when it has two or three columns and its DimReduc
             key names UMAP or t-SNE (such as ``UMAP_``, ``wnnUMAP_``,
             ``rnaUMAP_``, or ``tSNE_``) or its name is ``umap``, ``tsne``,
-            or ``t-sne``; other reductions are graph coordinates.
+            or ``t-sne``; other reductions are graph coordinates. The role
+            is reported by ``inspection`` and ``get_reduction``. It does not
+            change what ``SeuratToZarr`` stores, which is the cell
+            coordinates of every selected reduction.
 
     A reduction needs the assay that it was computed on (``assay.used``)
     only for its feature loadings. When that assay is not selected or
@@ -4426,6 +4443,345 @@ class SeuratReader:
             cellPositions=cell_positions,
         )
 
+    # Scarf's reader interface, which ``scarf.SeuratToZarr`` reads. The
+    # members above are CyteArc's reader.
+
+    _LONE_SURROGATES = re.compile("[\ud800-\udfff]")
+    # The dtype that stores the counts of each assay, by assay name.
+    _countDtypes: dict[str, np.dtype[Any]] | None = None
+
+    @property
+    def nCells(self) -> int:
+        """Number of cells of the object."""
+        return len(self.cellIds)
+
+    @staticmethod
+    def _text_array(values: Sequence[str]) -> NDArray[np.str_]:
+        """Return identifiers as a text array, read in blocks."""
+        blocks = [
+            np.asarray(values[start : start + _VECTOR_BLOCK_SIZE], dtype=np.str_)
+            for start in range(0, len(values), _VECTOR_BLOCK_SIZE)
+        ]
+        return np.concatenate(blocks) if blocks else np.empty(0, dtype="U1")
+
+    @staticmethod
+    def _batch_rows(batch_size: int) -> int:
+        if isinstance(batch_size, bool) or not isinstance(
+            batch_size, int | np.integer
+        ):
+            raise TypeError(
+                f"batch_size must be a positive integer, not {batch_size!r}"
+            )
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be at least 1, not {batch_size}")
+        return int(batch_size)
+
+    def cell_ids(self) -> NDArray[np.str_]:
+        """Return the ids of the object's cells, in the object's order."""
+        self._ensure_open()
+        return self._text_array(self.cellIds)
+
+    def assay_names(self) -> list[str]:
+        """Return the selected assays that can be imported, in the object's order.
+
+        Raises:
+            SeuratImportError: If an assay that ``assays`` names cannot be
+                imported.
+        """
+        self._ensure_open()
+        if self.requestedAssays is not None:
+            for name in self.requestedAssays:
+                self.get_assay(name)
+        return [name for name in self._assayNodes if name in self._assayModels]
+
+    def n_features(self, assay: str | None = None) -> int:
+        """Return the number of features of an assay; None is the active assay."""
+        return int(self.get_assay(assay).counts.shape[0])
+
+    def feat_ids(self, assay: str | None = None) -> NDArray[np.str_]:
+        """Return the feature ids of an assay; None is the active assay."""
+        return self._text_array(self.get_assay(assay).featureIds)
+
+    def feat_names(self, assay: str | None = None) -> NDArray[np.str_]:
+        """Return the feature names of an assay, which are its feature ids.
+
+        A Seurat assay names each feature once, by the row names of its
+        counts.
+        """
+        return self.feat_ids(assay)
+
+    def cell_membership(self, assay: str | None = None) -> NDArray[np.bool_]:
+        """Return which of the object's cells an assay holds; None is the active assay.
+
+        ``consume`` yields an empty row for each cell that the assay does not
+        hold.
+        """
+        return self.get_assay(assay).cellMembership.read_block(0, self.nCells)
+
+    def _count_blocks(
+        self, name: str, batch_size: int, dtype: np.dtype[Any] | None = None
+    ) -> Iterator[Any]:
+        """Yield the counts of an assay as canonical COO blocks of cells.
+
+        Counts at repeated coordinates are summed in 64-bit integers or in
+        the floating dtype of the source, and explicit zeros are dropped. The
+        sums are then cast to ``dtype``, unless it is None.
+        """
+        from scipy.sparse import coo_matrix
+
+        from ._support.arrays import canonicalize_sparse, checked_sparse_cast
+
+        counts = self.get_assay(name).counts
+        n_cells = int(counts.shape[1])
+        try:
+            for start in range(0, n_cells, batch_size):
+                block = canonicalize_sparse(
+                    coo_matrix(
+                        counts.read_cells(start, min(start + batch_size, n_cells))
+                    )
+                )
+                block.eliminate_zeros()
+                if dtype is not None:
+                    block.data = checked_sparse_cast(block.data, dtype)
+                yield block
+        finally:
+            if not self._document.closed:
+                self._release_cached_rows(name)
+
+    def count_dtype(
+        self, assay: str | None = None, batch_size: int = 1000
+    ) -> np.dtype[Any]:
+        """Return the dtype that stores every count of an assay exactly.
+
+        The dtype is ``uint32`` when every count is a whole number from 0 to
+        2**32 - 1, otherwise ``float32`` when float32 holds every count
+        exactly, otherwise ``float64``. Counts at repeated coordinates are
+        summed first. The first call for an assay reads its counts once, in
+        blocks of ``batch_size`` cells, and later calls return the same
+        dtype without reading.
+
+        Args:
+            assay: Name of the assay. None is the active assay.
+            batch_size: Number of cells read at a time.
+
+        Raises:
+            ValueError: If the counts hold integers that neither ``uint32``
+                nor ``float64`` holds exactly.
+        """
+        name = self.activeAssay if assay is None else assay
+        rows = self._batch_rows(batch_size)
+        if self._countDtypes is None:
+            self._countDtypes = {}
+        if name in self._countDtypes:
+            return self._countDtypes[name]
+        whole = single = double = True
+        blocks = self._count_blocks(name, rows)
+        try:
+            for block in blocks:
+                values = block.data
+                if not values.size:
+                    continue
+                lowest, highest = values.min(), values.max()
+                in_range = bool(lowest >= 0 and highest <= 2**32 - 1)
+                if values.dtype.kind == "f":
+                    integral = bool(np.all(values == np.trunc(values)))
+                else:
+                    integral = True
+                    # float64 holds every integer up to 2**53 exactly.
+                    largest = max(abs(int(lowest)), abs(int(highest)))
+                    double = double and largest <= 2**53
+                    single = single and double
+                    values = values.astype(np.float64)
+                whole = whole and in_range and integral
+                with np.errstate(over="ignore"):
+                    exact = np.all(values.astype(np.float32) == values)
+                single = single and bool(exact)
+                if double and not whole and not single:
+                    # float64 it is, whatever the other cells hold.
+                    break
+        finally:
+            # Closing the generator drops the rows that the assay keeps.
+            blocks.close()  # type: ignore[attr-defined]
+        if whole:
+            dtype = np.dtype(np.uint32)
+        elif single:
+            dtype = np.dtype(np.float32)
+        elif double:
+            dtype = np.dtype(np.float64)
+        else:
+            raise ValueError(
+                f"The counts of assay {name!r} hold integers beyond 2**53 that are "
+                "negative or larger than 2**32 - 1. Neither uint32 nor float64 "
+                "holds all of them exactly."
+            )
+        self._countDtypes[name] = dtype
+        return dtype
+
+    def consume(
+        self,
+        assay: str | None = None,
+        batch_size: int = 1000,
+        dtype: Any = None,
+    ) -> Iterator[Any]:
+        """Return a generator of the counts of an assay, as blocks of cells.
+
+        Each block is a cells x features ``scipy.sparse.coo_matrix`` of up to
+        ``batch_size`` cells. The blocks cover every cell of the object in
+        order, with an empty row for each cell that the assay does not hold.
+        Counts at repeated coordinates are summed before they are cast to
+        ``dtype``, and explicit zeros are dropped.
+
+        Args:
+            assay: Name of the assay. None is the active assay.
+            batch_size: Number of cells in a block.
+            dtype: dtype of the yielded counts. None uses ``count_dtype`` of
+                the assay, which reads the counts once more unless it was
+                called before.
+
+        Raises:
+            OverflowError: From the generator, if ``dtype`` is an integer
+                dtype that cannot hold a count.
+        """
+        name = self.activeAssay if assay is None else assay
+        rows = self._batch_rows(batch_size)
+        target = np.dtype(self.count_dtype(name, rows) if dtype is None else dtype)
+        return self._count_blocks(name, rows, target)
+
+    def _plain_column(self, column: SeuratMetadataColumn, table: str) -> NDArray[Any]:
+        """Return a metadata column in a plain dtype that every Scarf release reads.
+
+        Text and factors are text with ``nan`` for a missing value. Numbers
+        and logical values keep their dtype when no value is missing and are
+        float64 with NaN otherwise.
+        """
+        from ..utils import logger
+        from ._h5ad_columns import present_column
+
+        values_read: list[Any] = []
+        missing_read: list[NDArray[np.bool_]] = []
+        replaced = 0
+        for start in range(0, column.length, _VECTOR_BLOCK_SIZE) or (0,):
+            block = column.read_block(
+                start, min(column.length, start + _VECTOR_BLOCK_SIZE)
+            )
+            block_values = block.values
+            if column.kind == "character":
+                texts: list[str] = []
+                for value in block_values:
+                    if value is None:
+                        texts.append("")
+                        continue
+                    if isinstance(value, bytes):
+                        value = value.decode("utf-8", errors="surrogateescape")
+                    if not value.isascii():
+                        # A byte that could not be decoded is a lone surrogate.
+                        valid = self._LONE_SURROGATES.sub("\ufffd", value)
+                        replaced += valid != value
+                        value = valid
+                    texts.append(value)
+                block_values = np.asarray(texts, dtype=np.str_)
+            values_read.append(block_values)
+            missing_read.append(block.missing)
+        values = np.concatenate(values_read)
+        missing = np.concatenate(missing_read)
+        if replaced:
+            logger.warning(
+                f"The {table} metadata column {column.name!r} holds text that is "
+                f"not valid UTF-8 in {replaced} of its {column.length} values. Each "
+                "byte that cannot be decoded is stored as U+FFFD, the replacement "
+                "character."
+            )
+        if column.kind == "factor":
+            levels = np.asarray(column.levels or ("",), dtype=np.str_)
+            values = levels[np.where(missing, 0, values.astype(np.int64) - 1)]
+        elif (
+            values.dtype == np.dtype(np.int64)
+            and missing.any()
+            and int(np.abs(values[~missing]).max(initial=0)) > 2**53
+        ):
+            logger.warning(
+                f"The {table} metadata column {column.name!r} holds 64-bit "
+                "integers beyond 2**53 beside missing values. The column is "
+                "stored as float64, which rounds those integers."
+            )
+        return present_column(values, missing)
+
+    def _plain_columns(
+        self, metadata: SeuratMetadata, table: str
+    ) -> Iterator[tuple[str, NDArray[Any]]]:
+        from ..utils import logger
+
+        for notice in metadata.notices:
+            if notice.code == "skipped_metadata_column":
+                logger.warning(notice.message[:1].upper() + notice.message[1:])
+        for column in metadata.columns:
+            yield column.name, self._plain_column(column, table)
+
+    def get_cell_columns(self) -> Iterator[tuple[str, NDArray[Any]]]:
+        """Yield the name and values of each cell column that an import stores.
+
+        The cell metadata columns come first, in the object's order: text
+        and factors as text with ``nan`` for a missing value, and numbers
+        and logical values in their dtype, or as float64 with NaN when a
+        value is missing. The active identity (``Idents``) follows as the
+        text column ``active.ident``. Each selected reduction then gives one
+        float64 column for each of its dimensions, named ``<reduction><n>``
+        with n from 1, with NaN for a cell that the reduction does not hold.
+
+        A metadata column, an active identity or a reduction that cannot be
+        imported is left out with a warning.
+
+        Raises:
+            SeuratImportError: If a reduction that ``reductions`` names
+                cannot be imported.
+        """
+        from ..utils import logger
+
+        self._ensure_open()
+        yield from self._plain_columns(self._cellMetadata, "cell")
+        if self._activeIdentityError is None:
+            yield "active.ident", self._plain_column(self._activeIdentity, "cell")
+        else:
+            logger.warning(
+                "The active identity of the cells (Idents) is not imported: "
+                f"{self._activeIdentityError.message}."
+            )
+        n_cells = self.nCells
+        for name in self._selectedReductions:
+            error = self._reductionErrors.get(name)
+            if error is not None and self.requestedReductions is None:
+                logger.warning(f"Reduction {name!r} is not imported: {error.message}.")
+                continue
+            reduction = self.get_reduction(name)
+            embeddings = reduction.cellEmbeddings
+            n_rows, n_dimensions = embeddings.shape
+            for dimension in range(n_dimensions):
+                coordinates = np.empty(n_rows, dtype=np.float64)
+                first = dimension * n_rows
+                for start in range(0, n_rows, _VECTOR_BLOCK_SIZE):
+                    stop = min(n_rows, start + _VECTOR_BLOCK_SIZE)
+                    block_values = embeddings._values.read_block(
+                        first + start, first + stop
+                    )
+                    coordinates[start:stop] = block_values
+                    if block_values.dtype.kind == "i":
+                        coordinates[start:stop][block_values == R_INT_NA] = np.nan
+                if reduction.cellPositions is not None:
+                    aligned = np.full(n_cells, np.nan, dtype=np.float64)
+                    aligned[reduction.cellPositions] = coordinates
+                    coordinates = aligned
+                yield f"{name}{dimension + 1}", coordinates
+
+    def get_feat_columns(
+        self, assay: str | None = None
+    ) -> Iterator[tuple[str, NDArray[Any]]]:
+        """Yield the name and values of each feature metadata column of an assay.
+
+        The values use the plain dtypes of ``get_cell_columns``. None is the
+        active assay.
+        """
+        return self._plain_columns(self.get_assay(assay).featureMetadata, "feature")
+
 
 def inspect_seurat(
     source: Any,
@@ -4444,10 +4800,18 @@ def inspect_seurat(
 ) -> SeuratInspectResult:
     """Report what a Seurat object holds and what of it can be imported.
 
-    The arguments are those of :class:`~scarf.SeuratReader`. Each assay and
-    reduction reports whether it is importable, with the diagnostic that
-    blocks it and notices about what it leaves out; ``cellMetadata.notices``
-    lists the cell metadata columns that cannot be decoded.
+    The arguments are those of :class:`~scarf.readers.SeuratReader`, which says what
+    is supported: Seurat v3 to v5 objects in RDS files, uncompressed or
+    compressed with gzip, bzip2, xz or zstd, and no SingleCellExperiment
+    objects. Each assay and reduction reports whether it is importable, with
+    the diagnostic that blocks it and notices about what it leaves out;
+    ``cellMetadata.notices`` lists the cell metadata columns that cannot be
+    decoded.
+
+    Returns:
+        A ``SeuratInspectResult`` with the active assay, the number of cells,
+        and one ``SeuratItemInspection`` for each assay and reduction, for
+        the cell metadata and for the active identity.
     """
     with SeuratReader(
         source,

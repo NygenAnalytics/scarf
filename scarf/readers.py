@@ -33,6 +33,11 @@ from ._readers._h5ad_columns import (
     sparse_encoding,
 )
 from ._readers._sparse import ROW_BYTES, SparseRowStore
+from ._readers.seurat import (
+    SeuratInspectResult,
+    SeuratReader,
+    inspect_seurat,
+)
 from .utils import logger, tqdmbar
 
 __all__ = [
@@ -43,6 +48,9 @@ __all__ = [
     "NaboH5Reader",
     "LoomReader",
     "CSVReader",
+    "SeuratReader",
+    "inspect_seurat",
+    "SeuratInspectResult",
 ]
 
 # The most bytes that H5adReader holds, beside 32 for each cell and 8 for each
