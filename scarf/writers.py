@@ -1258,7 +1258,8 @@ def to_h5ad(
     import h5py
     from dask import array as da
 
-    def save_attr(group, col, scarf_col, md):
+    def save_attr(group, col, scarf_col, md) -> bool:
+        """Writes a column and returns whether the file holds it."""
         d = md.fetch_all(scarf_col)
         d_type = d.dtype
         if np.issubdtype(d_type, np.number) or np.issubdtype(d_type, bool):
@@ -1268,7 +1269,16 @@ def to_h5ad(
         try:
             h5[group].create_dataset(col, data=d.astype(d_type))  # type: ignore
         except TypeError:
-            logger.warning(f"Dtype issue in {col}, {d.type} ({d_type})")
+            # h5py can create the dataset before it fails to write the values.
+            if col in h5[group]:
+                del h5[group][col]
+            logger.warning(
+                f"Column '{scarf_col}' is left out of `{group}` in "
+                f"{h5ad_filename}: values of dtype {d.dtype} cannot be written "
+                f"to an H5AD file."
+            )
+            return False
+        return True
 
     h5 = h5py.File(h5ad_filename, "w")
     for i in ["X", "obs", "var", "obsm"]:
@@ -1321,6 +1331,8 @@ def to_h5ad(
     for i, j in attrs.items():
         h5["X"].attrs[i] = j
 
+    # `column-order` lists the columns that were written. AnnData names the
+    # index in the `_index` attribute and refuses a column of that name.
     out_cols = []
     emb_cols = []
     if embeddings_cols is None:
@@ -1328,7 +1340,6 @@ def to_h5ad(
     for i in assay.cells.columns:
         if i == "ids":
             save_attr("obs", "_index", "ids", assay.cells)
-            out_cols.append("_index")
         else:
             is_emb = False
             if len(embeddings_cols) > 0:
@@ -1337,8 +1348,7 @@ def to_h5ad(
                         emb_cols.append(i)
                         is_emb = True
                         break
-            if is_emb is False:
-                save_attr("obs", i, i, assay.cells)
+            if is_emb is False and save_attr("obs", i, i, assay.cells):
                 out_cols.append(i)
 
     attrs = {
@@ -1354,12 +1364,10 @@ def to_h5ad(
     for i in assay.feats.columns:
         if i == "ids":
             save_attr("var", "_index", "ids", assay.feats)
-            out_cols.append("_index")
         elif i == "names":
-            save_attr("var", "gene_short_name", "names", assay.feats)
-            out_cols.append("gene_short_name")
-        else:
-            save_attr("var", i, i, assay.feats)
+            if save_attr("var", "gene_short_name", "names", assay.feats):
+                out_cols.append("gene_short_name")
+        elif save_attr("var", i, i, assay.feats):
             out_cols.append(i)
 
     attrs = {
