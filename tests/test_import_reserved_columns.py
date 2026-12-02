@@ -223,6 +223,125 @@ def test_reserved_statistics_follow_the_assay_name(write_h5ad, import_h5ad):
     assert cells["RNA_nCounts"][:].tolist() == [8.0] * N_CELLS
 
 
+def test_h5ad_exported_from_a_store_imports_back(tmp_path, write_h5ad, import_h5ad):
+    """`to_h5ad` writes Scarf's own columns into obs and var."""
+    x = make_counts()
+    x[:, 9] = 0
+    path = write_h5ad(
+        sp.csr_matrix(x),
+        obs=pd.DataFrame(index=CELL_IDS),
+        var=pd.DataFrame(index=GENES),
+    )
+    ds = open_datastore(import_h5ad(path, batch_size=BATCH_SIZE))
+    kept_cells = np.arange(N_CELLS) % 4 != 0
+    ds.cells.update_key(kept_cells, "I")
+    exported_path = tmp_path / "exported.h5ad"
+    scarf.to_h5ad(ds.RNA, str(exported_path))
+    with h5py.File(exported_path, "r") as h5:
+        assert {"I", "names", "RNA_nCounts", "RNA_nFeatures"} <= set(h5["obs"].keys())
+        assert {"I", "nCells", "dropOuts"} <= set(h5["var"].keys())
+
+    reimported = open_datastore(import_h5ad(exported_path, batch_size=BATCH_SIZE))
+
+    assert reimported.cells.fetch_all("ids").tolist() == CELL_IDS
+    assert reimported.cells.fetch_all("I").sum() == N_CELLS
+    assert reimported.cells.fetch_all("I_imported").tolist() == kept_cells.tolist()
+    np.testing.assert_array_equal(
+        reimported.cells.fetch_all("RNA_nCounts"), x.sum(axis=1)
+    )
+    np.testing.assert_array_equal(reimported.RNA.rawData.compute(), x)
+    features = reimported.RNA.feats
+    assert features.fetch_all("ids").tolist() == GENES
+    np.testing.assert_array_equal(features.fetch_all("nCells"), (x > 0).sum(axis=0))
+    # Gene 9 has no counts. The store flags it only when it counts cells itself.
+    assert features.fetch_all("I").tolist() == [i != 9 for i in range(N_FEATURES)]
+    assert features.fetch_all("I_imported").tolist() == [
+        i != 9 for i in range(N_FEATURES)
+    ]
+
+
+def test_file_of_the_bug_report_imports_with_all_columns(write_h5ad, import_h5ad):
+    """A named index, group-encoded columns and reserved names in one file."""
+    rng = np.random.default_rng(1)
+    genes = [
+        "MTOR",
+        "MTHFR",
+        "MT1A",
+        "MT2A",
+        "MT-CO1",
+        "MT-ND1",
+        "RPL3",
+        "GAPDH",
+        "ACTB",
+        "CD3E",
+        "MS4A1",
+        "LYZ",
+    ]
+    x = rng.poisson(2, size=(N_CELLS, len(genes))).astype(np.float32)
+    x[:, 7] += 1
+    cat = rng.choice(["a", "b", "c"], N_CELLS)
+    obs = pd.DataFrame(index=pd.Index(CELL_IDS, name="barcode"))
+    obs["cat"] = pd.Categorical(cat)
+    obs["int_nullable"] = pd.array(np.arange(N_CELLS) % 5, dtype="Int64")
+    obs["bool_nullable"] = pd.array(np.arange(N_CELLS) % 2 == 0, dtype="boolean")
+    obs["empty_str"] = [""] * N_CELLS
+    obs["float_col"] = np.arange(N_CELLS) / 8
+    obs["I"] = False
+    obs["names"] = [f"nm{i}" for i in range(N_CELLS)]
+    obs["ids"] = [f"id{i}" for i in range(N_CELLS)]
+    obs["nCells"] = 3.0
+    obs["RNA_nCounts"] = 7.0
+    obs["RNA_nFeatures"] = 1.0
+    var = pd.DataFrame(index=genes)
+    var["I"] = False
+    var["names"] = [f"VN{i}" for i in range(len(genes))]
+    var["ids"] = [f"VI{i}" for i in range(len(genes))]
+    var["nCells"] = 99.0
+    var["gene_short_name"] = genes
+    path = write_h5ad(sp.csr_matrix(x), obs=obs, var=var)
+
+    store = import_h5ad(path, batch_size=BATCH_SIZE)
+    ds = open_datastore(store)
+
+    assert sorted(ds.cells.columns) == sorted(
+        [
+            "I",
+            "ids",
+            "names",
+            "cat",
+            "int_nullable",
+            "bool_nullable",
+            "empty_str",
+            "float_col",
+            "nCells",
+            "I_imported",
+            "names_imported",
+            "ids_imported",
+            "RNA_nCounts_imported",
+            "RNA_nFeatures_imported",
+            "RNA_nCounts",
+            "RNA_nFeatures",
+            "RNA_percentMito",
+            "RNA_percentRibo",
+        ]
+    )
+    assert ds.cells.fetch_all("ids").tolist() == CELL_IDS
+    assert ds.cells.fetch_all("I").sum() == N_CELLS
+    assert ds.cells.fetch_all("cat").tolist() == cat.tolist()
+    assert ds.cells.fetch_all("int_nullable").tolist() == [
+        i % 5 for i in range(N_CELLS)
+    ]
+    np.testing.assert_array_equal(ds.cells.fetch_all("RNA_nCounts"), x.sum(axis=1))
+    np.testing.assert_array_equal(
+        ds.cells.fetch_all("RNA_nFeatures"), (x > 0).sum(axis=1)
+    )
+    assert ds.cells.fetch_all("RNA_percentMito").max() <= 100
+    assert ds.RNA.feats.fetch_all("names").tolist() == genes
+    assert ds.RNA.feats.fetch_all("ids").tolist() == genes
+    np.testing.assert_array_equal(ds.RNA.feats.fetch_all("nCells"), (x > 0).sum(axis=0))
+    assert ds.RNA.feats.fetch_all("nCells_imported").tolist() == [99.0] * len(genes)
+
+
 def test_loom_attributes_with_reserved_names_are_renamed(tmp_path, scarf_warnings):
     x = make_counts()
     loom_path = tmp_path / "reserved.loom"
