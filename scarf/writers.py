@@ -30,6 +30,7 @@ from scipy.sparse import csr_matrix, coo_matrix
 
 from ._readers._text import unique_feature_identifiers
 from .readers import CrReader, H5adReader, NaboH5Reader, LoomReader, CSVReader
+from .readers import SeuratReader
 from .utils import (
     controlled_compute,
     logger,
@@ -48,6 +49,7 @@ __all__ = [
     "SubsetZarr",
     "CrToZarr",
     "H5adToZarr",
+    "SeuratToZarr",
     "NaboH5ToZarr",
     "LoomToZarr",
     "SparseToZarr",
@@ -673,6 +675,239 @@ class H5adToZarr:
                 "ERROR: This is a bug in H5adToZarr. All cells might not have been successfully "
                 "written into the zarr file. Please report this issue"
             )
+
+
+class SeuratToZarr:
+    """A class for converting a Seurat object, read from an RDS file, to a Zarr hierarchy.
+
+    Each assay that the reader selected becomes one assay of the store, under
+    its Seurat name, with its raw counts. Cell metadata columns, the active
+    identity (`Idents`, stored as `active.ident`) and reductions become cell
+    columns, and the feature metadata of each assay becomes feature columns.
+    A reduction such as `umap` is stored as the columns `umap1`, `umap2` and
+    so on. Normalized and scaled data, graphs, images and the other parts of
+    a Seurat object are not imported; `scarf.inspect_seurat` lists them.
+
+    The counts of an assay are stored as `uint32` when all of them are whole
+    numbers from 0 to 2**32 - 1, otherwise as `float32` or `float64`,
+    whichever holds every count exactly. An assay that holds only some of the
+    cells of the object stores zero counts for the other cells.
+
+    With the reader's default selection, an assay that cannot be imported,
+    such as an `integrated` assay without raw counts, is left out with a
+    warning. An assay that the reader's `assays` argument names must be
+    importable.
+
+    The counts of every assay are read once here, to find the dtype that
+    stores them, and once more in `dump`. `dump` closes the reader when the
+    counts are written, and a conversion that fails closes the reader as well,
+    which removes the temporary files of the reader. A store with more than
+    one assay opens with
+    `scarf.DataStore(zarr_loc, default_assay=reader.activeAssay)`.
+
+    Args:
+        reader: A SeuratReader object, opened on the RDS file.
+        zarr_loc: The file name for the Zarr hierarchy or a store
+        workspace: An optional workspace id.
+        chunk_size: The requested size of chunks to load into memory and process.
+
+    Raises:
+        TypeError: If `reader` is not a SeuratReader object.
+        ValueError: If no selected assay can be imported, or the name of an
+            assay cannot name a group of the store. An assay or a reduction
+            that the reader's `assays` or `reductions` argument names raises
+            its own error, which is a `ValueError`, when it cannot be imported.
+
+    Attributes:
+        reader: The SeuratReader object.
+        chunkSizes: The requested size of chunks to load into memory and process.
+        workspace: The workspace id, or None.
+        assayNames: The names of the imported assays, in the order of the Seurat object.
+        countDtypes: The dtype of the stored counts of each assay, by assay name.
+        z: The Zarr hierarchy (array or group).
+    """
+
+    def __init__(
+        self,
+        reader: SeuratReader,
+        zarr_loc: ZARRLOC,
+        workspace: str | None = None,
+        chunk_size=(1000, 1000),
+    ):
+        if not isinstance(reader, SeuratReader):
+            raise TypeError(
+                f"reader must be a SeuratReader object, not {type(reader).__name__}. "
+                "Open the RDS file with scarf.SeuratReader first."
+            )
+        self.reader = reader
+        self.chunkSizes = chunk_size
+        self.workspace = workspace
+        try:
+            # The selection is checked and the counts are read before the
+            # destination is opened, so that an object that cannot be imported
+            # leaves an existing store as it is.
+            self.assayNames = self._importable_assays()
+            for x in self.reader.requestedReductions or ():
+                self.reader.get_reduction(x)
+            self.countDtypes = {
+                x: self.reader.count_dtype(x, batch_size=int(chunk_size[0]))
+                for x in self.assayNames
+            }
+            self.z = load_zarr(zarr_loc=zarr_loc, mode="w")
+            self._ini_cell_data()
+            for assay_name in self.assayNames:
+                create_zarr_count_assay(
+                    z=self.z,
+                    assay_name=assay_name,
+                    workspace=workspace,
+                    chunk_size=chunk_size,
+                    n_cells=self.reader.nCells,
+                    feat_ids=self.reader.feat_ids(assay_name),
+                    feat_names=self.reader.feat_names(assay_name),
+                    dtype=self.countDtypes[assay_name],
+                )
+                self._ini_feature_data(assay_name)
+        except BaseException:
+            self.reader.close()
+            raise
+
+    def _importable_assays(self) -> list[str]:
+        """Returns the names of the assays to import, and warns about what they leave out."""
+        names = self.reader.assay_names()
+        for item in self.reader.inspection.assays:
+            if not item.importable:
+                logger.warning(
+                    f"The Seurat assay '{item.name}' is not imported: "
+                    f"{item.blockingDiagnostic.message}."
+                )
+        if len(names) == 0:
+            raise ValueError(
+                "None of the selected assays of the Seurat object can be imported. "
+                "`scarf.inspect_seurat` reports what blocks each assay."
+            )
+        for name in names:
+            if "/" in name or "\\" in name or name == "cellData":
+                raise ValueError(
+                    f"The Seurat assay '{name}' cannot be stored under its name, "
+                    "which would not name one group of the store. Select the "
+                    "other assays with the `assays` argument of SeuratReader."
+                )
+        if self.reader.activeAssay not in names:
+            logger.warning(
+                f"The active assay '{self.reader.activeAssay}' of the Seurat object "
+                f"is not imported. Open the store with one of {names} as "
+                "`default_assay`."
+            )
+        n_cells = self.reader.nCells
+        for name in names:
+            n_outside = int((~self.reader.cell_membership(name)).sum())
+            if n_outside > 0:
+                logger.warning(
+                    f"The Seurat assay '{name}' holds {n_cells - n_outside} of the "
+                    f"{n_cells} cells of the object. The other {n_outside} cells "
+                    "are stored with zero counts in this assay."
+                )
+        return names
+
+    def _store_columns(
+        self,
+        g: zarr.Group,
+        columns: Iterable[tuple[str, np.ndarray]],
+        reserved: Collection[str],
+        table: str,
+    ) -> None:
+        """Stores imported columns, each as one array under a name that is free.
+
+        A column whose name Scarf writes itself is renamed as for H5AD
+        imports. A `/` or `\\` in a name would nest the column in groups of the
+        store, and the names `.` and `..` are steps of a path, so each of
+        these characters is stored as `_`. Of columns that share a name the
+        first keeps it. A column whose name is changed or taken is stored
+        last, as `<name>_imported` when another column has its name.
+        """
+        stored = set()
+        stored_last = []
+        for name, values in _rename_reserved_columns(columns, reserved, table):
+            key = name.replace("/", "_").replace("\\", "_")
+            if key in (".", ".."):
+                key = "_" * len(key)
+            if key != name or key in stored:
+                stored_last.append((name, key, values))
+                continue
+            stored.add(key)
+            create_zarr_obj_array(g, key, values, values.dtype)
+        for name, key, values in stored_last:
+            new_name = key
+            n = 1
+            while new_name in stored or new_name in reserved:
+                new_name = f"{key}_imported" if n == 1 else f"{key}_imported_{n}"
+                n += 1
+            stored.add(new_name)
+            if key != name:
+                reason = f"'{name}' does not name one array of a store"
+            else:
+                reason = f"another imported column is stored as '{name}'"
+            logger.warning(
+                f"The imported {table} column '{name}' is stored as '{new_name}', "
+                f"because {reason}."
+            )
+            create_zarr_obj_array(g, new_name, values, values.dtype)
+
+    def _ini_cell_data(self):
+        ids = self.reader.cell_ids()
+        g = create_cell_data(z=self.z, workspace=self.workspace, ids=ids, names=ids)
+        reserved = [y for x in self.assayNames for y in _reserved_cell_columns(x)]
+        self._store_columns(g, self.reader.get_cell_columns(), reserved, "cell")
+
+    def _ini_feature_data(self, assay_name: str):
+        if self.workspace is None:
+            g: zarr.Group = self.z[f"{assay_name}/featureData"]  # type: ignore
+        else:
+            g: zarr.Group = self.z[f"{self.workspace}/{assay_name}/featureData"]  # type: ignore
+        self._store_columns(
+            g,
+            self.reader.get_feat_columns(assay_name),
+            _RESERVED_FEATURE_COLUMNS,
+            "feature",
+        )
+
+    def dump(self, batch_size: int | None = None) -> None:
+        """Writes the counts of every assay into the Zarr hierarchy and closes the reader.
+
+        Args:
+            batch_size: Number of cells to write at a time. By default, the
+                        height of one chunk of the count matrix, so that each
+                        chunk is written once.
+
+        Raises:
+            AssertionError: Catches eventual bugs in the class, if number of cells does not match after transformation.
+
+        Returns:
+            None
+        """
+        try:
+            for assay_name in self.assayNames:
+                store = load_count_store(self.z, assay_name, self.workspace)
+                n_rows = int(store.chunks[0]) if batch_size is None else batch_size
+                data_stream = self.reader.consume(assay_name, n_rows, store.dtype)
+                try:
+                    total_cells_written = sparse_writer(
+                        store=store,
+                        data_stream=data_stream,
+                        n_cells=self.reader.nCells,
+                        batch_size=n_rows,
+                    )
+                finally:
+                    # Closing the batches drops the rows that the reader keeps
+                    # in memory for the assay.
+                    data_stream.close()
+                if total_cells_written != self.reader.nCells:
+                    raise AssertionError(
+                        "ERROR: This is a bug in SeuratToZarr. All cells might not have been successfully "
+                        "written into the zarr file. Please report this issue"
+                    )
+        finally:
+            self.reader.close()
 
 
 class NaboH5ToZarr:
