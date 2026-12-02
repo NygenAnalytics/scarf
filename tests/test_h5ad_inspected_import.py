@@ -381,6 +381,41 @@ def test_a_column_named_categories_imports_as_a_column(tmp_path) -> None:
     assert columns == {"batch": ["x", "y", "x"], "categories": ["a", "b", "a"]}
 
 
+def test_a_categorical_column_named_categories_imports_as_a_column(
+    tmp_path,
+) -> None:
+    # AnnData 0.8 and later write a categorical column as a group that holds
+    # 'codes' and 'categories', so a column named 'categories' is a group.
+    cell_types = pd.Categorical(["T", "B", "T", "NK", "B"])
+    gene_kinds = pd.Categorical(["coding", "coding", "lncRNA"])
+    adata = ad.AnnData(
+        X=sparse.csr_matrix(np.arange(15, dtype=np.float32).reshape(5, 3)),
+        obs=pd.DataFrame(
+            {"categories": cell_types, "batch": pd.Categorical(["x"] * 5)},
+            index=[f"c{i}" for i in range(5)],
+        ),
+        var=pd.DataFrame(
+            {"gene_name": ["A", "B", "C"], "categories": gene_kinds},
+            index=[f"g{i}" for i in range(3)],
+        ),
+    )
+    path = str(tmp_path / "categories.h5ad")
+    adata.write_h5ad(path)
+
+    inspection = inspect_h5ad(path)
+    assert inspection.categoryNamesKey == "__categories"
+    assert inspection.featureNameKey == "gene_name"
+    root = import_reader(H5adReader.from_inspect(inspection), tmp_path / "c.zarr")
+    assert root["cellData/categories"][:].tolist() == ["T", "B", "T", "NK", "B"]
+    assert root["cellData/batch"][:].tolist() == ["x"] * 5
+    assert root["RNA/featureData/names"][:].tolist() == ["A", "B", "C"]
+    assert root["RNA/featureData/categories"][:].tolist() == [
+        "coding",
+        "coding",
+        "lncRNA",
+    ]
+
+
 def _bad_index_attribute(h5: h5py.File) -> None:
     h5["obs"].attrs["_index"] = np.bytes_(b"_ind\xe9")
 

@@ -830,7 +830,11 @@ def _category_names_key(
 ) -> str:
     for node in nodes:
         if isinstance(node, h5py.Group) and "categories" in node:
-            if isinstance(node["categories"], h5py.Group):
+            categories = node["categories"]
+            # A categorical column named 'categories' is a group too, and a
+            # reader that took it for the categories of the other columns
+            # would skip it.
+            if isinstance(categories, h5py.Group) and not is_column(categories):
                 return "categories"
     return "__categories"
 
