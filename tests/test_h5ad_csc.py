@@ -728,15 +728,64 @@ def test_memory_limit_that_holds_no_window_is_refused(
     ],
     ids=["encoding-type", "encoding-type as bytes", "h5sparse_format"],
 )
-def test_unknown_sparse_encoding_is_refused_by_name_and_the_file_is_closed(
-    write_h5ad, attribute, encoding
+def test_unknown_sparse_encoding_is_read_by_the_length_of_its_pointers(
+    write_h5ad, open_h5ad, scarf_warnings, attribute, encoding
 ):
+    """A file that names another encoding over CSR arrays imports as before."""
     x = make_counts(23)
     path = write_h5ad(sp.csr_matrix(x + 1))
     write_sparse_group(path, "X", sp.csr_matrix(x), {attribute: encoding})
 
+    with open_h5ad(path) as reader:
+        assert reader.matrixOrientation == "csr"
+        assert_batches_hold(list(reader.consume(BATCH_SIZE)), x)
+
+    (warning,) = [message for message in scarf_warnings if "encoding" in message]
+    assert "names the encoding `coo_matrix`, which is neither CSR nor CSC" in warning
+
+
+def test_unknown_sparse_encoding_over_column_arrays_is_read_by_columns(
+    write_h5ad, open_h5ad, scarf_warnings
+):
+    x = make_counts(23)
+    path = write_h5ad(sp.csr_matrix(x + 1))
+    write_sparse_group(path, "X", sp.csc_matrix(x), {"encoding-type": "coo_matrix"})
+
+    with open_h5ad(path) as reader:
+        assert reader.matrixOrientation == "csc"
+        assert_batches_hold(list(reader.consume(BATCH_SIZE)), x)
+
+    assert len([message for message in scarf_warnings if "encoding" in message]) == 1
+
+
+def test_row_arrays_under_the_csc_name_are_read_by_rows_with_a_warning(
+    write_h5ad, open_h5ad, conversions, scarf_warnings
+):
+    """0.32.5 read every sparse group by rows, so such a file imports today."""
+    x = make_counts(23)
+    path = write_h5ad(sp.csr_matrix(x + 1))
+    # The arrays of a CSR matrix under the name of the CSC layout.
+    write_sparse_group(path, "X", sp.csr_matrix(x), {"encoding-type": "csc_matrix"})
+
+    with open_h5ad(path) as reader:
+        assert reader.matrixOrientation == "csr"
+        assert_batches_hold(list(reader.consume(BATCH_SIZE)), x)
+
+    assert conversions == []
+    (warning,) = [message for message in scarf_warnings if "CSC layout" in message]
+    assert "`indptr` of 24 entries fits the 23 cells and not the 7 features" in warning
+
+
+def test_csc_matrix_whose_pointers_fit_neither_layout_is_refused_and_closed(
+    write_h5ad,
+):
+    x = make_counts(25)
+    path = write_h5ad(sp.csr_matrix(x[:20] + 1))
+    # 26 pointers for a file of 20 cells and 7 features.
+    write_sparse_group(path, "X", sp.csr_matrix(x), {"encoding-type": "csc_matrix"})
+
     with pytest.raises(
-        ValueError, match="encoding `coo_matrix`.*`csr_matrix` or"
+        ValueError, match="`indptr` of 26 entries. Expected an `indptr` of 8 entries"
     ) as refusal:
         scarf.H5adReader(str(path))
 
@@ -745,23 +794,6 @@ def test_unknown_sparse_encoding_is_refused_by_name_and_the_file_is_closed(
     assert refusal.value.__traceback__ is not None
     with h5py.File(path, "a") as h5:
         h5["X"].attrs["encoding-type"] = "csr_matrix"
-    reader = scarf.H5adReader(str(path))
-    try:
-        assert_batches_hold(list(reader.consume(BATCH_SIZE)), x)
-    finally:
-        reader.h5.close()
-
-
-def test_csc_matrix_whose_pointers_do_not_fit_the_features_is_refused(write_h5ad):
-    x = make_counts(23)
-    path = write_h5ad(sp.csr_matrix(x))
-    # The arrays of a CSR matrix under the name of the CSC layout.
-    write_sparse_group(path, "X", sp.csr_matrix(x), {"encoding-type": "csc_matrix"})
-
-    with pytest.raises(
-        ValueError, match="`indptr` of 24 entries. Expected an `indptr` of 8 entries"
-    ):
-        scarf.H5adReader(str(path))
 
 
 @pytest.mark.parametrize("pointers", ["missing", "a table"])

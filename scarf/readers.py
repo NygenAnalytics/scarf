@@ -738,12 +738,15 @@ class H5adReader:
         by columns (CSC), it holds one entry for each feature and one more.
         AnnData names the layout in the `encoding-type` attribute of the
         group, and files written before anndata 0.7 name it in
-        `h5sparse_format`. A group that names no layout is read by rows,
-        unless the length of its `indptr` fits the features and not the cells.
+        `h5sparse_format`. A group that names no layout, or an encoding other
+        than CSR and CSC, is read by rows, unless the length of its `indptr`
+        fits the features and not the cells. A group that names CSC while its
+        `indptr` fits the cells and not the features is read by rows, as
+        earlier releases read every sparse group. Both cases log a warning.
 
         Raises:
-            ValueError: If the group names an encoding other than CSR and CSC,
-                or the `indptr` of a CSC matrix does not fit the features.
+            ValueError: If the group names CSC and its `indptr` fits neither
+                the features nor the cells.
         """
         code = self.groupCodes[self.matrixKey]
         if code != 2:
@@ -759,30 +762,39 @@ class H5adReader:
             else None
         )
         if encoding == "csc":
-            if n_pointers != self.nFeatures + 1:
-                found = (
-                    "no `indptr` array"
-                    if n_pointers is None
-                    else f"an `indptr` of {n_pointers} entries"
+            if n_pointers == self.nFeatures + 1:
+                return "csc"
+            if n_pointers == self.nCells + 1:
+                # The arrays are laid out by rows under the name of the CSC
+                # layout. Earlier releases read such a file by rows.
+                logger.warning(
+                    f"The matrix `{self.matrixKey}` names the CSC layout, but its "
+                    f"`indptr` of {n_pointers} entries fits the {self.nCells} cells "
+                    f"and not the {self.nFeatures} features. It is read by rows "
+                    f"(CSR)."
                 )
-                raise ValueError(
-                    f"The matrix `{self.matrixKey}` is stored by columns (CSC) and has "
-                    f"{found}. Expected an `indptr` of {self.nFeatures + 1} entries, "
-                    f"one more than the {self.nFeatures} features of "
-                    f"`{self.featureAttrsKey}`."
-                )
-            return "csc"
+                return "csr"
+            found = (
+                "no `indptr` array"
+                if n_pointers is None
+                else f"an `indptr` of {n_pointers} entries"
+            )
+            raise ValueError(
+                f"The matrix `{self.matrixKey}` is stored by columns (CSC) and has "
+                f"{found}. Expected an `indptr` of {self.nFeatures + 1} entries, "
+                f"one more than the {self.nFeatures} features of "
+                f"`{self.featureAttrsKey}`."
+            )
         declared = group.attrs.get(
             "encoding-type", group.attrs.get("h5sparse_format")
         )
         if declared is not None:
             if isinstance(declared, bytes):
                 declared = declared.decode("utf-8", "replace")
-            raise ValueError(
-                f"The matrix `{self.matrixKey}` is stored with the encoding "
-                f"`{declared}`, which H5adReader cannot read. Expected a sparse "
-                f"matrix with `csr_matrix` or `csc_matrix` in its `encoding-type` "
-                f"attribute, or `csr` or `csc` in `h5sparse_format`."
+            logger.warning(
+                f"The matrix `{self.matrixKey}` names the encoding `{declared}`, "
+                f"which is neither CSR nor CSC. Its layout is taken from the "
+                f"length of its `indptr`."
             )
         if n_pointers is None or n_pointers == self.nCells + 1:
             return "csr"
