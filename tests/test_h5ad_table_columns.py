@@ -8,8 +8,6 @@ an import stores. The expected values are written down in each test, or come
 from pandas and anndata reading the same data.
 """
 
-import gc
-
 import anndata as ad
 import h5py
 import numpy as np
@@ -18,13 +16,13 @@ import pytest
 import scipy.sparse as sp
 from test_h5ad_import_columns import GROUP_COLUMNS, N_CELLS, N_FEATURES, make_counts
 
-import scarf
 from scarf._readers._h5ad_columns import (
     SPARSE_KEYS,
     categories_problem,
     column_encoding,
     column_order,
     column_place,
+    index_key,
     is_column,
     is_table_column,
     present_column,
@@ -566,24 +564,24 @@ def write_file_with_a_named_index(path, attribute, *, text, dataset_name):
 
 
 @pytest.mark.parametrize("text", [False, True], ids=["fixed-width", "variable-length"])
-def test_reader_refuses_an_index_name_that_is_not_utf8(tmp_path, monkeypatch, text):
-    monkeypatch.chdir(tmp_path)
+def test_reader_ignores_an_index_name_that_is_not_utf8(
+    tmp_path, open_h5ad, scarf_warnings, text
+):
+    """`index_key` refuses such a name, and the reader then finds the ids without it."""
+    path = tmp_path / "unreadable_name.h5ad"
     write_file_with_a_named_index(
-        "refused.h5ad", b"barc\xf6de", text=text, dataset_name="barcode"
+        path, b"barc\xf6de", text=text, dataset_name="barcode"
     )
+    with (
+        h5py.File(path, "r") as h5,
+        pytest.raises(ValueError, match="must be UTF-8 text"),
+    ):
+        index_key(h5["obs"])
 
-    with pytest.raises(ValueError) as refused:
-        scarf.H5adReader("refused.h5ad")
-    found = type(refused.value), str(refused.value)
-    # The reader that failed holds the file open until it is collected.
-    del refused
-    gc.collect()
+    with open_h5ad(path) as reader:
+        assert reader.cell_ids().tolist() == ["cell_0", "cell_1", "cell_2"]
 
-    message = (
-        "H5AD column names must be UTF-8 text; the _index attribute of the obs "
-        "table of 'refused.h5ad' holds b'barc\\xf6de'"
-    )
-    assert found == (ValueError, message)
+    assert any("`_index` attribute of `obs` is not UTF-8" in m for m in scarf_warnings)
 
 
 def test_reader_reads_an_index_dataset_without_reading_the_name(tmp_path, open_h5ad):
