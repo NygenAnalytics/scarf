@@ -606,57 +606,68 @@ def test_empty_id_among_unique_ids_merges_as_before(
     )
 
 
-def numbered_names(messages):
-    return [m for m in messages if "numbered copy of the same feature" in m]
+NUMBERED_PANELS = {
+    "same panel": (
+        ["Hashtag_1", "Hashtag_2", "Hashtag_3"],
+        ["Hashtag_1", "Hashtag_2", "Hashtag_3"],
+    ),
+    "panels that share no hashtag": (
+        ["Hashtag_1", "Hashtag_2", "Hashtag_3"],
+        ["Hashtag_4", "Hashtag_5"],
+    ),
+    # 0.32.5 refused numbering that does not start at 0 or 1.
+    "numbering from 2": (["Hashtag_2", "Hashtag_3"], ["Hashtag_3", "Hashtag_4"]),
+    "numbering from 0 and from 1": (["Tag_0", "Tag_1"], ["Tag_1", "Tag_2"]),
+    "a name with and without a number": (["CD3", "CD3_1"], ["CD3_1", "CD4"]),
+}
 
 
-def test_merge_by_name_warns_when_numbered_names_add_up(
-    tmp_path, open_datasets, scarf_warnings
-):
-    """Pins 0.32.5 and adds a warning: names that end in `_<number>` add up.
+@pytest.mark.parametrize("panels", NUMBERED_PANELS.values(), ids=NUMBERED_PANELS)
+def test_merge_by_name_keeps_numbered_names_apart(tmp_path, open_datasets, panels):
+    """Names that differ only in a number at their end are different features.
 
-    Both inputs give their hashtags the same id and name, so the merge matches
-    features by name and reads `Hashtag_1`, `Hashtag_2` and `Hashtag_3` as
-    numbered copies of one feature, `Hashtag`. The counts of the three add up.
+    Both inputs give their features the same id and name, so the merge matches
+    features by name. 0.32.5 read a name that ends in `_<number>` as a
+    numbered copy of the name before it and added the counts of `Hashtag_1`,
+    `Hashtag_2` and `Hashtag_3` up into one feature, `Hashtag`.
     """
-    panel = ["Hashtag_1", "Hashtag_2", "Hashtag_3"]
-    first = make_dataset("first", 9, seed=1, HTO=(panel, panel))
-    second = make_dataset("second", 6, seed=2, HTO=(panel, panel))
+    first_panel, second_panel = panels
+    first = make_dataset("first", 9, seed=1, HTO=(first_panel, first_panel))
+    second = make_dataset("second", 6, seed=2, HTO=(second_panel, second_panel))
     stores = open_datasets([first, second], default_assay="HTO")
     path = tmp_path / "merged.zarr"
 
     merge_assays(path, stores, [first, second], "HTO")
 
-    # Every column of both inputs goes to the one merged feature.
-    for dataset in (first, second):
-        dataset[2]["HTO"] = (dataset[2]["HTO"][0], ["Hashtag"] * 3, None)
+    merged = list(dict.fromkeys(first_panel + second_panel))
     assert_merged_assay(
-        path, [first, second], "HTO", merged_ids=["Hashtag"], merged_names=["Hashtag"]
+        path, [first, second], "HTO", merged_ids=merged, merged_names=merged
     )
-    (message,) = numbered_names(scarf_warnings)
-    assert "3 names are added up into 1 merged features" in message
-    assert "Hashtag_1, Hashtag_2, Hashtag_3 into Hashtag" in message
 
 
-@pytest.mark.parametrize(
-    "features",
-    [
-        # Matched by id: the names are never compared.
-        (["B1", "B2", "B3"], ["Hashtag_1", "Hashtag_2", "Hashtag_3"]),
-        # Matched by name, without a numbered name.
-        (["HashtagA", "HashtagB"], ["HashtagA", "HashtagB"]),
-        # Matched by name, with one numbered name that stands alone.
-        (["Hashtag_1", "Other"], ["Hashtag_1", "Other"]),
-    ],
-    ids=["ids differ from names", "no numbered names", "one numbered name"],
-)
-def test_merge_does_not_warn_about_names_that_stay_apart(
-    tmp_path, open_datasets, scarf_warnings, features
+def test_merge_by_name_adds_up_a_repeated_name_beside_its_numbered_names(
+    tmp_path, open_datasets
 ):
-    first = make_dataset("first", 9, seed=1, HTO=features)
-    second = make_dataset("second", 6, seed=2, HTO=features)
-    stores = open_datasets([first, second], default_assay="HTO")
+    """Features with one name add up, and a numbered name of it stays apart.
 
-    merge_assays(tmp_path / "merged.zarr", stores, [first, second], "HTO")
+    The first input has two features named `Tag` and one named `Tag_1`. The
+    two `Tag` features add up into the merged `Tag`, as on 0.32.5, and `Tag_1`
+    is a feature of its own.
+    """
+    by_id = make_dataset(
+        "by_id", 8, seed=3, HTO=(["t1", "t2", "t3"], ["Tag", "Tag", "Tag_1"])
+    )
+    by_name = make_dataset(
+        "by_name", 5, seed=4, HTO=(["Tag", "Tag_1"], ["Tag", "Tag_1"])
+    )
+    stores = open_datasets([by_id, by_name], default_assay="HTO")
+    path = tmp_path / "merged.zarr"
 
-    assert numbered_names(scarf_warnings) == []
+    merge_assays(path, stores, [by_id, by_name], "HTO")
+
+    # Each column of the first input goes to the merged feature of its name.
+    by_id[2]["HTO"] = (by_id[2]["HTO"][0], ["Tag", "Tag", "Tag_1"], None)
+    names = ["Tag", "Tag_1"]
+    assert_merged_assay(
+        path, [by_id, by_name], "HTO", merged_ids=names, merged_names=names
+    )
