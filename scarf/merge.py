@@ -133,6 +133,7 @@ class AssayMerge:
             self.featCollection_map: List[Dict[str, str]] = self.featCollection.copy()
 
         self.mergedFeats: pl.DataFrame = self._merge_order_feats(self.featCollection)
+        self._warn_about_feature_overlap()
         self.mergedFeats_map: pl.DataFrame = self._merge_order_feats(
             self.featCollection_map
         )
@@ -474,16 +475,28 @@ class AssayMerge:
                 "ids": list(union_set.keys()),
             }
         )
-
-        r = ret_val.shape[0] / sum([x.feats.N for x in self.assays])
-        if r == 1:
-            raise ValueError(
-                "No overlapping features found! Will not merge the files. Please check the features ids "
-                " are comparable across the assays"
-            )
-        if r > 0.9:
-            logger.warning("The number overlapping features is very low.")
         return ret_val
+
+    def _warn_about_feature_overlap(self) -> None:
+        """Warns when the merged assays share few of their feature ids or none.
+
+        Assays without shared ids are merged all the same, as panels of
+        hashtags or antibodies often differ between datasets. The merged assay
+        holds the features of all of them, and a cell has zeros for the
+        features that its own assay lacks.
+        """
+        if len(self.assays) < 2:
+            return
+        r = self.mergedFeats.shape[0] / sum([x.feats.N for x in self.assays])
+        if r == 1:
+            logger.warning(
+                f"The {self.merge_assay_name} assays of {', '.join(self.names)} "
+                f"share no feature ids. The merged {self.merge_assay_name} assay "
+                f"holds the features of all of them, and each cell has zeros for "
+                f"the features that its own assay lacks."
+            )
+        elif r > 0.9:
+            logger.warning("The number overlapping features is very low.")
 
     def _ref_order_feat_idx(self) -> List[np.ndarray]:
         ret_val = []
