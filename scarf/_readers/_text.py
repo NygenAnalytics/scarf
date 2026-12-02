@@ -1,4 +1,5 @@
 import math
+from collections.abc import Iterable
 from typing import Any, Literal, TypeAlias
 
 import numpy as np
@@ -8,7 +9,9 @@ from ._support.arguments import quoted_value
 from ._support.arrays import has_duplicates
 
 DuplicateFeatureIds: TypeAlias = Literal["error", "make_unique"]
+DuplicateCellIds: TypeAlias = Literal["error", "make_unique"]
 
+_DUPLICATE_FEATURE_ID_OPTIONS = ("error", "make_unique")
 # The most rows that a refusal names.
 _NAMED_ROWS = 5
 # The types of IDs that are text already, as most readers hold them.
@@ -22,6 +25,35 @@ def as_text(value: Any) -> str:
     if isinstance(value, bytes | np.bytes_):
         return bytes(value).decode("utf-8")
     return str(value)
+
+
+class FieldText:
+    """One field of a delimited file, as the file holds it.
+
+    read_csv reads text such as ``NA`` or ``null`` as a missing value, also
+    in what a converter returns, unless that is not text: its python engine
+    always has, and its C engine has from pandas 3.1 on. A converter that
+    wraps each field of a column of IDs in this class keeps every field as
+    its text.
+    """
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+def field_texts(fields: Iterable[FieldText]) -> np.ndarray:
+    """Return the text of each field, as an object array."""
+    return np.asarray([field.text for field in fields], dtype=object)
+
+
+def dataset_place(path: str, dataset: str) -> str:
+    """Name a dataset of an HDF5 file as refusals name it.
+
+    For example ``the dataset 'matrix/barcodes' of 'pbmc.h5'``.
+    """
+    return f"the dataset {dataset!r} of {quoted_value(path)}"
 
 
 def _of(place: str | None) -> str:
@@ -162,6 +194,52 @@ def _identifier_texts(values: Any, label: str, place: str | None) -> np.ndarray:
     return np.asarray(items, dtype=str)
 
 
+def require_unique_identifiers(
+    values: Any, label: str, *, place: str | None = None
+) -> None:
+    """Reject identifiers that are missing, blank, or repeated.
+
+    Args:
+        values: One-dimensional identifiers. Byte strings are decoded as UTF-8.
+        label: Name of the identifiers used in error messages, such as
+            ``Cell IDs``.
+        place: Where the identifiers are, such as ``column 1 of
+            'barcodes.tsv'``, which refusals name with the rows. Without it,
+            refusals name the rows alone.
+
+    Raises:
+        ValueError: If a value is bytes that are not UTF-8 text, missing,
+            as None or NaN, or blank, as :func:`check_identifiers` refuses
+            it, or a value repeats.
+    """
+    if has_duplicates(_identifier_texts(values, label, place)):
+        raise ValueError(f"{label} must contain unique values")
+
+
+def duplicate_feature_ids_option(value: Any) -> DuplicateFeatureIds:
+    """Return a validated ``duplicate_feature_ids`` reader argument.
+
+    Raises:
+        ValueError: If ``value`` is neither ``"error"`` nor ``"make_unique"``.
+    """
+    return _duplicate_ids_option(value, "duplicate_feature_ids")
+
+
+def duplicate_cell_ids_option(value: Any) -> DuplicateCellIds:
+    """Return a validated ``duplicate_cell_ids`` reader argument.
+
+    Raises:
+        ValueError: If ``value`` is neither ``"error"`` nor ``"make_unique"``.
+    """
+    return _duplicate_ids_option(value, "duplicate_cell_ids")
+
+
+def _duplicate_ids_option(value: Any, option: str) -> Literal["error", "make_unique"]:
+    if isinstance(value, str) and value in _DUPLICATE_FEATURE_ID_OPTIONS:
+        return "error" if value == "error" else "make_unique"
+    raise ValueError(f"{option} must be 'error' or 'make_unique', not {value!r}")
+
+
 def _later_occurrences(texts: np.ndarray) -> np.ndarray:
     """Return the positions, in file order, of values that occurred before."""
     # A stable sort keeps equal values in file order, so each value of a run
@@ -215,6 +293,30 @@ def unique_feature_identifiers(
         option="duplicate_feature_ids",
         note=" Feature names are unchanged.",
         place=place,
+    )
+
+
+def unique_cell_identifiers(
+    values: np.ndarray,
+    label: str,
+    duplicates: DuplicateCellIds,
+    *,
+    place: str | None = None,
+) -> np.ndarray:
+    """Return cell identifiers that are present and unique.
+
+    Repeated identifiers are renamed as :func:`unique_feature_identifiers`
+    renames them, with ``-1``, ``-2``, and so on, as AnnData's
+    ``obs_names_make_unique`` names them, when ``duplicates`` is
+    ``"make_unique"``.
+
+    Raises:
+        ValueError: If :func:`check_identifiers` refuses a value, or, with
+            ``duplicates="error"``, if a value repeats. The message names the
+            ``duplicate_cell_ids`` option.
+    """
+    return _unique_identifiers(
+        values, label, duplicates, option="duplicate_cell_ids", note="", place=place
     )
 
 
