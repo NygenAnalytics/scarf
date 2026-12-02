@@ -564,12 +564,20 @@ class H5adToZarr:
             None
         """
         store = load_count_store(self.z, self.assayName, self.workspace)
-        total_cells_written = sparse_writer(
-            store=store,
-            data_stream=self.h5ad.consume(batch_size),
-            n_cells=self.h5ad.nCells,
-            batch_size=batch_size,
-        )
+        data_stream = self.h5ad.consume(batch_size)
+        try:
+            total_cells_written = sparse_writer(
+                store=store,
+                data_stream=data_stream,
+                n_cells=self.h5ad.nCells,
+                batch_size=batch_size,
+            )
+        finally:
+            # A matrix stored by columns (CSC) is read from temporary files,
+            # which the reader removes when its batches are closed. A failed
+            # write would otherwise keep them until the error is released.
+            if data_stream is not None:
+                data_stream.close()
         if total_cells_written != self.h5ad.nCells:
             raise AssertionError(
                 "ERROR: This is a bug in H5adToZarr. All cells might not have been successfully "

@@ -30,7 +30,9 @@ from ._readers._h5ad_columns import (
     index_key,
     present_column,
     read_column,
+    sparse_encoding,
 )
+from ._readers._sparse import ROW_BYTES, SparseRowStore
 from .utils import logger, tqdmbar
 
 __all__ = [
@@ -42,6 +44,15 @@ __all__ = [
     "LoomReader",
     "CSVReader",
 ]
+
+# The most bytes that H5adReader holds, beside 32 for each cell and 8 for each
+# feature, while it reads a matrix stored by columns (CSC): one window of
+# entries and the write buffers of the row store while the entries are grouped
+# by cell, then one bucket of cells while the batches are read.
+_CSC_MEMORY_BYTES = 1024**3
+# The bytes held for each entry of a window of a CSC matrix while the window
+# is read and its entries are sent to the buckets of their cells.
+_CSC_ENTRY_BYTES = 384
 
 
 def get_file_handle(fn: str) -> IO:
@@ -627,6 +638,8 @@ class H5adReader:
         catNamesKey: Looks up this group and replaces the values in `var` and 'obs' child datasets with the
                      corresponding index value within this group.
         matrixDtype: dtype of the matrix containing the data (as indicated by matrix_key)
+        matrixOrientation: How the matrix is stored: 'dense', 'csr' (by cell) or 'csc' (by feature).
+                           None when the file has no matrix at `matrix_key`.
     """
 
     def __init__(
@@ -664,6 +677,12 @@ class H5adReader:
         self.featNamesKey = feature_name_key
         self.catNamesKey = category_names_key
         self.matrixDtype = self._get_matrix_dtype() if dtype is None else dtype
+        try:
+            self.matrixOrientation = self._get_matrix_orientation()
+        except ValueError:
+            # A file that the reader refuses is closed, so it can be replaced.
+            self.h5.close()
+            raise
 
     def _validate_group(self, group: str) -> int:
         if group not in self.h5:
@@ -710,6 +729,71 @@ class H5adReader:
             raise ValueError(
                 f"ERROR: {self.matrixKey} is neither Dataset or Group type. Will not consume data"
             )
+
+    def _get_matrix_orientation(self) -> str | None:
+        """Returns how the matrix is stored: `dense`, `csr` or `csc`.
+
+        A sparse matrix is a group of `data`, `indices` and `indptr`. Stored by
+        rows (CSR), `indptr` holds one entry for each cell and one more. Stored
+        by columns (CSC), it holds one entry for each feature and one more.
+        AnnData names the layout in the `encoding-type` attribute of the
+        group, and files written before anndata 0.7 name it in
+        `h5sparse_format`. A group that names no layout is read by rows,
+        unless the length of its `indptr` fits the features and not the cells.
+
+        Raises:
+            ValueError: If the group names an encoding other than CSR and CSC,
+                or the `indptr` of a CSC matrix does not fit the features.
+        """
+        code = self.groupCodes[self.matrixKey]
+        if code != 2:
+            return "dense" if code == 1 else None
+        group = self.h5[self.matrixKey]
+        encoding = sparse_encoding(group)
+        if encoding == "csr":
+            return "csr"
+        indptr = group.get("indptr")
+        n_pointers = (
+            int(indptr.shape[0])
+            if isinstance(indptr, h5py.Dataset) and indptr.ndim == 1
+            else None
+        )
+        if encoding == "csc":
+            if n_pointers != self.nFeatures + 1:
+                found = (
+                    "no `indptr` array"
+                    if n_pointers is None
+                    else f"an `indptr` of {n_pointers} entries"
+                )
+                raise ValueError(
+                    f"The matrix `{self.matrixKey}` is stored by columns (CSC) and has "
+                    f"{found}. Expected an `indptr` of {self.nFeatures + 1} entries, "
+                    f"one more than the {self.nFeatures} features of "
+                    f"`{self.featureAttrsKey}`."
+                )
+            return "csc"
+        declared = group.attrs.get(
+            "encoding-type", group.attrs.get("h5sparse_format")
+        )
+        if declared is not None:
+            if isinstance(declared, bytes):
+                declared = declared.decode("utf-8", "replace")
+            raise ValueError(
+                f"The matrix `{self.matrixKey}` is stored with the encoding "
+                f"`{declared}`, which H5adReader cannot read. Expected a sparse "
+                f"matrix with `csr_matrix` or `csc_matrix` in its `encoding-type` "
+                f"attribute, or `csr` or `csc` in `h5sparse_format`."
+            )
+        if n_pointers is None or n_pointers == self.nCells + 1:
+            return "csr"
+        if n_pointers == self.nFeatures + 1:
+            return "csc"
+        logger.warning(
+            f"The matrix `{self.matrixKey}` names no encoding, and its `indptr` of "
+            f"{n_pointers} entries fits neither the {self.nCells} cells nor the "
+            f"{self.nFeatures} features. It is read by rows (CSR)."
+        )
+        return "csr"
 
     def _check_exists(self, group: str, key: str) -> bool:
         if group in self.groupCodes:
@@ -1053,7 +1137,17 @@ class H5adReader:
             s = e
 
     def consume_group(self, batch_size: int) -> Generator[coo_matrix, None, None]:
-        """Returns a generator that yield chunks of data."""
+        """Returns a generator that yield chunks of data.
+
+        A matrix stored by columns (CSC) gives the batches of the same matrix
+        stored by rows (CSR), as `scipy.sparse.csc_matrix.tocsr` converts it.
+        The entries of each cell are ordered by feature. Entries that repeat
+        a coordinate are kept as separate entries, in the order the file
+        stores them, so `H5adToZarr` writes the same store for both layouts.
+        """
+        if self.matrixOrientation == "csc":
+            yield from self._consume_csc_group(batch_size)
+            return
         grp = self.h5[self.matrixKey]
         # HDF5 caches decompressed chunks per open dataset. Opening the datasets
         # once lets consecutive batches reuse the chunks they share.
@@ -1069,6 +1163,102 @@ class H5adReader:
                 (data[s:e], (nidx, indices[s:e])),
                 shape=(n, self.nFeatures),
             )
+
+    def _consume_csc_group(self, batch_size: int) -> Generator[coo_matrix, None, None]:
+        """Yields a matrix stored by columns (CSC) in batches of `batch_size` cells.
+
+        The entries are read in windows of consecutive entries, in the order
+        the file stores them, and written to a `SparseRowStore` in a temporary
+        folder, which groups them by cell. The batches are then read from the
+        store. The folder is removed when the generator is exhausted, is
+        closed or fails.
+
+        Memory does not grow with the number of entries. Beside 32 bytes for
+        each cell and 8 for each feature, the conversion holds at most
+        `_CSC_MEMORY_BYTES`: a window takes as many entries as half of that
+        holds at `_CSC_ENTRY_BYTES` each, whatever the number of features they
+        span, and the store keeps its buffers and each bucket of cells that it
+        reads within the same limit. The temporary files hold every entry
+        once, compressed.
+
+        Raises:
+            ValueError: If `batch_size` is below 1, the `indptr` of the matrix
+                does not rise within its entries, or an entry names a cell
+                outside the matrix.
+            MemoryError: If one cell holds more entries than the limit can read.
+            OSError: If the temporary folder lacks the free space that the
+                entries may need.
+        """
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be at least 1, not {batch_size}")
+        grp = self.h5[self.matrixKey]
+        data, indices = grp["data"], grp["indices"]
+        indptr = grp["indptr"][:].astype(np.int64)
+        first, last = int(indptr[0]), int(indptr[-1])
+        if (
+            first < 0
+            or bool(np.any(np.diff(indptr) < 0))
+            or last > min(data.shape[0], indices.shape[0])
+        ):
+            raise ValueError(
+                f"The `indptr` of the CSC matrix `{self.matrixKey}` must rise from 0 "
+                f"or more to at most the {min(data.shape[0], indices.shape[0])} "
+                f"entries of `data` and `indices`. Found values from {first} to "
+                f"{last} that do not; the file is corrupted."
+            )
+        shape = (self.nCells, self.nFeatures)
+        max_bytes = _CSC_MEMORY_BYTES + (self.nCells + 1) * ROW_BYTES
+        window = SparseRowStore.chunk_entries(max_bytes, self.nCells, _CSC_ENTRY_BYTES)
+
+        def windows() -> Generator[coo_matrix, None, None]:
+            for start in range(first, last, window):
+                stop = min(last, start + window)
+                cells = indices[start:stop]
+                if int(cells.min()) < 0 or int(cells.max()) >= self.nCells:
+                    raise ValueError(
+                        f"The CSC matrix `{self.matrixKey}` holds entries for the "
+                        f"cells {int(cells.min())} to {int(cells.max())} among its "
+                        f"entries {start} to {stop - 1}. Expected cells from 0 to "
+                        f"{self.nCells - 1}, the cells of `{self.cellAttrsKey}`."
+                    )
+                # The feature of an entry is the last one whose entries start
+                # at or before it.
+                features = (
+                    np.searchsorted(indptr, np.arange(start, stop), side="right") - 1
+                )
+                yield coo_matrix((data[start:stop], (cells, features)), shape=shape)
+
+        try:
+            store = SparseRowStore.from_entries(
+                windows(),
+                shape,
+                data.dtype,
+                operation=f"conversion of the CSC matrix `{self.matrixKey}` to rows",
+                max_bytes=max_bytes,
+                entry_bytes=_CSC_ENTRY_BYTES,
+                entries=last - first,
+                sum_duplicates=False,
+            )
+        except OSError as error:
+            error.add_note(
+                "H5adReader groups the entries of a CSC matrix by cell in temporary "
+                "files, in the folder that Python's tempfile module chooses. Set the "
+                "TMPDIR environment variable to use a folder on another disk."
+            )
+            raise
+        batches = store.iter_rows(0, self.nCells, batch_size)
+        try:
+            for rows in batches:
+                n = rows.shape[0]
+                nidx = np.repeat(np.arange(n), np.diff(rows.indptr))
+                yield coo_matrix(
+                    (rows.data, (nidx, rows.indices)),
+                    shape=(n, self.nFeatures),
+                )
+        finally:
+            # The store's files are closed before its folder is removed.
+            batches.close()
+            store.close()
 
     def consume(self, batch_size: int):
         """Returns a generator that yield chunks of data."""
