@@ -209,7 +209,8 @@ def matrix_triplets(directory: str) -> tuple[MtxTriplet, ...]:
     ``<prefix>barcodes.tsv``, and the tables of ``count_matrix.mtx`` and
     ``DGE.mtx``, which Parse Biosciences writes, are ``all_genes.csv`` or
     ``genes.csv`` and ``cell_metadata.csv``. Each file may be gzip-compressed,
-    and upper and lower case in a name are the same.
+    and upper and lower case in a name are the same. Files whose names start
+    with ``._``, which macOS writes beside the files it copies, are left out.
 
     Args:
         directory: The directory. Only its own files are looked at.
@@ -218,8 +219,14 @@ def matrix_triplets(directory: str) -> tuple[MtxTriplet, ...]:
         The paths of each matrix and its tables, sorted by the name of the
         matrix.
     """
+    # macOS writes the resource fork of each file it copies to a volume that
+    # cannot hold one, such as a ZIP archive, as a file named ._<name>.
     names = tuple(
-        sorted(entry.name for entry in os.scandir(directory) if entry.is_file())
+        sorted(
+            entry.name
+            for entry in os.scandir(directory)
+            if entry.is_file() and not entry.name.startswith("._")
+        )
     )
     triplets = (
         _resolve_triplet(names, name) for name in names if _is_matrix_path(name)
@@ -236,18 +243,79 @@ def matrix_triplets(directory: str) -> tuple[MtxTriplet, ...]:
     )
 
 
+def _first_line_fields(path: str) -> tuple[str, ...]:
+    """Return the fields of the first line of a table, read as comma-separated
+    text, stripped and in lower case.
+
+    A table whose first line cannot be read as such gives no fields; reading
+    the table later names what is wrong with it.
+    """
+    try:
+        with open_text(path) as handle:
+            fields = next(csv.reader(handle), [])
+    except (UnicodeDecodeError, csv.Error, *_CORRUPT):
+        return ()
+    return tuple(field.strip().lower() for field in fields)
+
+
+def _parse_tables(feature_path: str, cell_path: str, cell_id_key: str | None) -> bool:
+    """Decide from their first lines whether two tables are those of Parse
+    Biosciences.
+
+    A Parse gene table is comma-separated and names its columns in its first
+    line, one of them a column of gene IDs such as ``gene_id``. A Parse cell
+    table names a column of cell IDs, ``bc_wells`` or ``bc_index``, or the
+    column that ``cell_id_key`` names. A table of 10x Genomics names no
+    columns.
+
+    Raises:
+        ValueError: If one table is a Parse table and the other is not.
+    """
+    gene_fields = _first_line_fields(feature_path)
+    genes = len(gene_fields) > 1 and any(
+        name in gene_fields for name in _PARSE_ID_COLUMNS
+    )
+    keys = _PARSE_CELL_ID_COLUMNS
+    if cell_id_key is not None:
+        keys += (cell_id_key.lower(),)
+    cell_fields = _first_line_fields(cell_path)
+    cells = any(key in cell_fields for key in keys)
+    if genes != cells:
+        parse_table, other = (
+            (feature_path, cell_path) if genes else (cell_path, feature_path)
+        )
+        raise ValueError(
+            f"{quoted_value(parse_table)} names its columns as a table of Parse "
+            f"Biosciences, but {quoted_value(other)} does not. A Parse gene table "
+            f"names a column of gene IDs, one of {', '.join(_PARSE_ID_COLUMNS)}, "
+            "and a Parse cell table the column of its cell IDs, bc_wells or "
+            "bc_index, or the one that cell_id_key names"
+        )
+    return genes
+
+
 def explicit_triplet(
     matrix_path: str | os.PathLike[str],
     feature_path: str | os.PathLike[str],
     cell_path: str | os.PathLike[str],
+    *,
+    cell_id_key: str | None = None,
 ) -> MtxTriplet:
     """Return a matrix and its two tables that the caller names.
 
-    The files are those of Parse Biosciences when the matrix is named
-    ``count_matrix.mtx`` or ``DGE.mtx``, plain or gzip-compressed.
+    The files are those of Parse Biosciences when the first lines of both
+    tables name their columns as Parse Biosciences writes them, whatever the
+    names of the files.
+
+    Args:
+        matrix_path: The Matrix Market file.
+        feature_path: The table of features.
+        cell_path: The table of barcodes.
+        cell_id_key: The column of a Parse cell table that holds the cell IDs.
 
     Raises:
         FileNotFoundError: If one of the three is not a file.
+        ValueError: If one table is a Parse table and the other is not.
     """
     paths = [os.fspath(path) for path in (matrix_path, feature_path, cell_path)]
     for path in paths:
@@ -257,7 +325,7 @@ def explicit_triplet(
         matrix=paths[0],
         features=paths[1],
         cells=paths[2],
-        parseLayout=_is_parse_matrix(os.path.basename(paths[0])),
+        parseLayout=_parse_tables(paths[1], paths[2], cell_id_key),
     )
 
 

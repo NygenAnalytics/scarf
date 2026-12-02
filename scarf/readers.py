@@ -449,10 +449,11 @@ class MtxReader(CrReader):
     used, and without types every feature is `Gene Expression`. A table of
     features whose name ends in `.bed` holds a chromosome, a start and an end
     in each row, and each peak is named `chrom:start-end` with the type
-    `Peaks`. A matrix named `count_matrix.mtx` or `DGE.mtx` has the tables of
-    Parse Biosciences: comma-separated with a header, the genes in the
-    columns `gene_id` and `gene_name` and the cell IDs in `bc_wells` or
-    `bc_index`. Each file may be gzip-compressed, whatever its name.
+    `Peaks`. Tables whose first lines name their columns, as Parse
+    Biosciences writes them, are read as comma-separated tables with a
+    header: the genes in the columns `gene_id` and `gene_name` and the cell
+    IDs in `bc_wells` or `bc_index`. The names of the files do not matter.
+    Each file may be gzip-compressed, whatever its name.
 
     Barcodes and feature IDs that are blank, and barcodes that repeat, are
     reported in a warning and read as the tables hold them.
@@ -498,7 +499,9 @@ class MtxReader(CrReader):
         filtering_cutoff: int = 500,
     ):
         self._open(
-            explicit_triplet(matrix_path, feature_path, cell_path),
+            explicit_triplet(
+                matrix_path, feature_path, cell_path, cell_id_key=cell_id_key
+            ),
             cell_id_key=cell_id_key,
             mtx_separator=mtx_separator,
             index_offset=index_offset,

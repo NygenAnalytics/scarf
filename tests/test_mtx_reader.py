@@ -834,6 +834,86 @@ def test_matrix_under_a_prefix_is_found_when_cell_ranger_names_are_absent(
     assert read_dense(reader).tolist() == [[8, 0, 0], [0, 1, 0], [0, 0, 1]]
 
 
+def test_files_that_macos_writes_beside_a_matrix_are_not_matrices(tmp_path) -> None:
+    folder = write_mex(
+        tmp_path / "geo",
+        ENTRIES,
+        matrix_name="GSM1_matrix.mtx",
+        features_name="GSM1_features.tsv",
+        barcodes_name="GSM1_barcodes.tsv",
+    )
+    write_parse(tmp_path / "parse")
+    # The resource fork of each file that macOS copies to a ZIP archive.
+    fork = b"\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        "
+    for directory, names in (
+        (folder, ("GSM1_matrix.mtx", "GSM1_features.tsv", "GSM1_barcodes.tsv")),
+        (tmp_path / "parse", ("DGE.mtx.gz", "genes.csv", "cell_metadata.csv")),
+    ):
+        for name in names:
+            (directory / f"._{name}").write_bytes(fork)
+    reader = scarf.CrDirReader(str(folder))
+    assert reader.matFn == str(folder) + "/GSM1_matrix.mtx"
+    assert read_dense(reader).tolist() == COUNTS
+    parse = scarf.CrDirReader(str(tmp_path / "parse"))
+    assert parse.matFn == str(tmp_path / "parse") + "/DGE.mtx.gz"
+    assert read_dense(parse).tolist() == [[1, 2], [3, 0], [0, 5]]
+
+
+@pytest.mark.parametrize(
+    "matrix_name", ["count_matrix.mtx", "DGE.mtx.gz", "matrix.mtx"]
+)
+def test_named_tables_decide_the_layout_whatever_the_name_of_the_matrix(
+    tmp_path, matrix_name
+) -> None:
+    # Tables of 10x Genomics beside a matrix that Parse Biosciences would name.
+    tenx = write_mex(tmp_path / "tenx", ENTRIES, matrix_name=matrix_name)
+    reader = scarf.MtxReader(
+        tenx / matrix_name, tenx / "genes.tsv", tenx / "barcodes.tsv"
+    )
+    assert reader.cell_names() == ["c0", "c1", "c2"]
+    assert reader.feature_names() == ["g0", "g1", "g2"]
+    assert read_dense(reader).tolist() == COUNTS
+
+    # Tables of Parse Biosciences under other names, beside any matrix.
+    parse = write_parse(
+        tmp_path / "parse",
+        matrix_name=matrix_name,
+        genes_name="rows.csv",
+        cells_name="columns.txt",
+    )
+    reader = scarf.MtxReader(
+        parse / matrix_name, parse / "rows.csv", parse / "columns.txt"
+    )
+    assert reader.cell_names() == ["01_01_01", "01_01_02", "01_02_01"]
+    assert reader.feature_names() == ["Gene 1", "Gene, 2"]
+    # The rows of a Parse matrix are its cells.
+    assert read_dense(reader).tolist() == [[1, 2], [3, 0], [0, 5]]
+
+
+def test_a_table_of_parse_beside_one_of_10x_is_refused(tmp_path) -> None:
+    folder = write_mex(tmp_path, ENTRIES, matrix_name="count_matrix.mtx")
+    write_text(folder / "genes.csv", "gene_id,gene_name\nf0,g0\nf1,g1\nf2,g2\n")
+    write_text(folder / "cells.csv", "bc_wells,sample\nc0,A\nc1,A\nc2,B\n")
+    matrix = folder / "count_matrix.mtx"
+    for features, cells, parse_table in (
+        ("genes.csv", "barcodes.tsv", "genes.csv"),
+        ("genes.tsv", "cells.csv", "cells.csv"),
+    ):
+        with pytest.raises(
+            ValueError,
+            match=(
+                rf"'.*{parse_table}' names its columns as a table of Parse "
+                "Biosciences, but '.*' does not"
+            ),
+        ):
+            scarf.MtxReader(matrix, folder / features, folder / cells)
+    # A tab-separated table whose first ID is a Parse column name is no Parse
+    # table, as it names no columns.
+    write_text(folder / "genes.tsv", f"gene_id\tg0\t{GENE}\nf1\tg1\t{GENE}\nf2\n")
+    reader = scarf.MtxReader(matrix, folder / "genes.tsv", folder / "barcodes.tsv")
+    assert reader.feature_ids() == ["gene_id", "f1", "f2"]
+
+
 def test_directory_must_hold_one_matrix_with_its_tables(tmp_path) -> None:
     folder = write_mex(
         tmp_path / "two",
