@@ -626,6 +626,23 @@ UNCHANGED = {
         {},
         rna(COUNTS),
     ),
+    # R writes 100000 as 1e+05.
+    "sizes written as floats": (
+        matrix(sizes="3e+00 3.0 5e0"),
+        FEATURES,
+        BARCODES,
+        {},
+        {},
+        rna(COUNTS),
+    ),
+    "sizes written as floats, barcodes above a total of 4": (
+        matrix(sizes="3.0 3.0 5.0"),
+        FEATURES,
+        BARCODES,
+        {"is_filtered": False, "filtering_cutoff": 4},
+        {},
+        rna([COUNTS[0], COUNTS[2]], cells=["c0", "c2"]),
+    ),
     # A feature type that autoNames does not know keeps the name ASSAY<n>.
     "a feature type without an assay name": (
         matrix(),

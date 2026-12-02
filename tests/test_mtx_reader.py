@@ -1156,6 +1156,49 @@ def test_cell_ranger_matrix_that_declares_entries_and_holds_none_is_refused(
         scarf.CrDirReader(str(folder), is_filtered=is_filtered, filtering_cutoff=0)
 
 
+@pytest.mark.parametrize(
+    "banner",
+    [BANNER, BANNER.replace("general", "symmetric")],
+    ids=["banner", "banner that 0.32 ignored"],
+)
+def test_sizes_written_as_whole_floats_are_read_by_both_readers(
+    tmp_path, banner
+) -> None:
+    folder = write_mex(tmp_path, ENTRIES)
+    write_text(
+        folder / "matrix.mtx", entry_file(BODY, sizes="3e+00 3.0 5e0", banner=banner)
+    )
+    assert read_dense(scarf.CrDirReader(str(folder))).tolist() == COUNTS
+    if banner == BANNER:
+        named = scarf.MtxReader(
+            folder / "matrix.mtx", folder / "genes.tsv", folder / "barcodes.tsv"
+        )
+        assert read_dense(named).tolist() == COUNTS
+
+
+@pytest.mark.parametrize(
+    ("sizes", "message"),
+    [
+        ("3.5 3 5", "must contain three integers, but .* has '3.5 3 5'"),
+        ("3 3 5.25", "must contain three integers, but .* has '3 3 5.25'"),
+        ("3 -3.0 5", "dimensions cannot be negative"),
+    ],
+)
+def test_sizes_that_are_no_whole_numbers_of_at_least_0_are_refused(
+    tmp_path, sizes, message
+) -> None:
+    # Scarf 0.32.5 read only the number of entries of the dimensions line,
+    # for its progress bar, so it imported such files.
+    folder = write_mex(tmp_path, ENTRIES)
+    write_text(folder / "matrix.mtx", entry_file(BODY, sizes=sizes))
+    with pytest.raises(ValueError, match=message):
+        scarf.CrDirReader(str(folder))
+    with pytest.raises(ValueError, match=message):
+        scarf.MtxReader(
+            folder / "matrix.mtx", folder / "genes.tsv", folder / "barcodes.tsv"
+        )
+
+
 def test_cell_ranger_matrix_that_declares_no_entries_holds_cells_without_counts(
     tmp_path,
 ) -> None:

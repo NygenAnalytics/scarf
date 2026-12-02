@@ -33,6 +33,7 @@ from ._matrix_market import (
     MatrixMarketHeader,
     matrix_market_entries,
     matrix_market_header,
+    matrix_size,
 )
 from ._support.arguments import quoted_value
 from ._support.arrays import cumulative_nnz
@@ -678,7 +679,7 @@ def _numbers_header(
     sizes = None
     for numbers in (dimensions.split(), dimensions.split(separator)):
         try:
-            n_rows, n_columns, n_entries = (int(value) for value in numbers)
+            n_rows, n_columns, n_entries = (matrix_size(value) for value in numbers)
         except ValueError:
             continue
         sizes = (n_rows, n_columns, n_entries)

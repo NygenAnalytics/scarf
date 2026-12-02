@@ -45,6 +45,25 @@ def test_header_holds_the_field_the_dimensions_and_the_lines_before_the_entries(
     assert matrix_market_header(_write(tmp_path, text), name="shown").path == "shown"
 
 
+@pytest.mark.parametrize(
+    ("sizes", "expected"),
+    [
+        # R writes 100000 as 1e+05.
+        ("1e+05 4 5", (100_000, 4, 5)),
+        ("4.0 3.0 7.0", (4, 3, 7)),
+        ("4 3E0 0.0", (4, 3, 0)),
+        ("2.5e1 -0.0 1e3", (25, 0, 1_000)),
+    ],
+)
+def test_sizes_written_as_whole_floats_are_read(tmp_path, sizes, expected) -> None:
+    header = matrix_market_header(
+        _write(tmp_path, _BANNER.format(field="integer") + sizes + "\n")
+    )
+    sizes_read = (header.n_rows, header.n_columns, header.n_entries)
+    assert sizes_read == expected
+    assert all(type(size) is int for size in sizes_read)
+
+
 def test_entries_come_in_chunks_from_zero_with_the_fields_values(tmp_path) -> None:
     text = (
         _BANNER.format(field="integer") + "% a comment\n\n3 2 3\n1 1 5\n3 2 7\n2 1 1\n"
@@ -311,6 +330,26 @@ def test_files_that_are_no_text_or_cut_short_are_refused_by_name(tmp_path) -> No
         (
             "%%MatrixMarket matrix coordinate integer general\n-1 1 0\n",
             "dimensions cannot be negative",
+        ),
+        (
+            "%%MatrixMarket matrix coordinate integer general\n-1e0 1 0\n",
+            "dimensions cannot be negative",
+        ),
+        (
+            "%%MatrixMarket matrix coordinate integer general\n4.5 3 7\n",
+            "dimensions line must contain three integers, but .* has '4.5 3 7'",
+        ),
+        (
+            "%%MatrixMarket matrix coordinate integer general\n4 3 1e-1\n",
+            "dimensions line must contain three integers, but .* has '4 3 1e-1'",
+        ),
+        (
+            "%%MatrixMarket matrix coordinate integer general\nnan 3 7\n",
+            "dimensions line must contain three integers, but .* has 'nan 3 7'",
+        ),
+        (
+            "%%MatrixMarket matrix coordinate integer general\n4 inf 7\n",
+            "dimensions line must contain three integers, but .* has '4 inf 7'",
         ),
     ],
 )

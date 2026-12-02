@@ -30,6 +30,7 @@ __all__ = [
     "MatrixMarketHeader",
     "matrix_market_entries",
     "matrix_market_header",
+    "matrix_size",
     "read_matrix_market_header",
 ]
 
@@ -65,6 +66,25 @@ _CORRUPT = (EOFError, zlib.error, gzip.BadGzipFile)
 _MORE_FIELDS = re.compile(r"Expected \d+ fields in line (\d+), saw (\d+)")
 
 
+def matrix_size(text: str) -> int:
+    """Return a number of a dimensions line, which must be whole.
+
+    R writes 100000 as ``1e+05``, and some tools write sizes such as ``4.0``,
+    so a number written as a float is read when its value is whole.
+
+    Raises:
+        ValueError: If the text is no number, or a number that is not whole.
+    """
+    try:
+        return int(text)
+    except ValueError:
+        number = float(text)
+    # NaN and the infinities are not whole either.
+    if not number.is_integer():
+        raise ValueError(f"{text!r} is not a whole number")
+    return int(number)
+
+
 def read_matrix_market_header(
     handle: TextIO, path: str, *, fields: tuple[str, ...] = ("integer", "real")
 ) -> MatrixMarketHeader:
@@ -79,7 +99,7 @@ def read_matrix_market_header(
     Raises:
         ValueError: If the file is not a general coordinate matrix of one of
             ``fields``, or its dimensions line is not three whole numbers of
-            at least 0.
+            at least 0, which :func:`matrix_size` reads.
     """
     first = handle.readline().strip()
     banner = first.split()
@@ -122,7 +142,7 @@ def read_matrix_market_header(
     try:
         if len(sizes) != 3:
             raise ValueError
-        n_rows, n_columns, n_entries = (int(value) for value in sizes)
+        n_rows, n_columns, n_entries = (matrix_size(value) for value in sizes)
     except ValueError:
         raise ValueError(
             "The Matrix Market dimensions line must contain three integers, but "
