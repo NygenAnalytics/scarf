@@ -28,9 +28,11 @@ __all__ = ["Assay", "RNAassay", "ATACassay", "ADTassay"]
 
 # Bytes of stored count values that one task reads in a pass that computes
 # summary statistics. A task reads the stored column chunks of one row chunk
-# that fit in this size with one request to the store. Each thread holds a few
-# arrays of this many values, so memory grows with this size times the number
-# of threads.
+# that fit in this size with one request to the store. Each value counts as at
+# least four bytes: the pass works on 64-bit float copies of the values, so a
+# store of 8-bit or 16-bit counts reads as many values per task as one of
+# 32-bit counts. Each thread holds a few arrays of this many values, so memory
+# grows with this size times the number of threads.
 STATISTICS_BLOCK_BYTES = 16 * 1024 * 1024
 
 
@@ -227,6 +229,9 @@ class Assay:
             self.feats = MetaData(z[f"{workspace}/{name}/featureData"])  # type: ignore
             self.z = z[f"{workspace}/{name}"]
         self.rawData = from_zarr(self._counts, inline_array=True)
+        # The statistics read the stored counts in wide blocks only while
+        # `rawData` is this array; a caller may have replaced it.
+        self._stored_raw_data = self.rawData
         self.attrs = self.z.attrs
         if "percentFeatures" not in self.attrs:
             self.attrs["percentFeatures"] = {}
@@ -284,9 +289,13 @@ class Assay:
 
         Returns: A dask array of the raw counts
         """
+        if self.rawData is not getattr(self, "_stored_raw_data", None):
+            # A replaced `rawData` is what the statistics have to read.
+            return self.rawData
         row_chunk, col_chunk = self._counts.chunks
+        value_bytes = max(self._counts.dtype.itemsize, 4)
         chunks_per_block = STATISTICS_BLOCK_BYTES // (
-            row_chunk * col_chunk * self._counts.dtype.itemsize
+            row_chunk * col_chunk * value_bytes
         )
         if chunks_per_block < 2 or 0 in self._counts.shape:
             return self.rawData

@@ -394,3 +394,43 @@ def test_subset_of_a_store_keeps_the_chunks_of_the_counts(tmp_path):
     counts = zarr.open(str(tmp_path / "subset.zarr"), mode="r")["RNA/counts"]
     assert counts.chunks == (5, 4)
     np.testing.assert_array_equal(counts[:], x[cells])
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.int16])
+def test_narrow_counts_read_as_many_values_per_block_as_32_bit_counts(
+    monkeypatch, dtype
+):
+    """The statistics work on 64-bit float copies, whatever the stored dtype.
+
+    A block of narrow counts holds as many values as a block of 32-bit counts,
+    so the memory a thread holds does not grow when the counts are narrower.
+    """
+    rng = np.random.default_rng(0)
+    narrow = make_counts(rng, 23, 31, np.uint32).astype(dtype)
+    wide_counts = narrow.astype(np.uint32)
+    # 5 x 4 values of 4 bytes are 80 bytes: three stored chunks fit in 250
+    monkeypatch.setattr(scarf.assay, "STATISTICS_BLOCK_BYTES", 250)
+
+    narrow_blocks = open_store(write_store(narrow, (5, 4))).RNA._wide_raw_data()
+    wide_blocks = open_store(write_store(wide_counts, (5, 4))).RNA._wide_raw_data()
+
+    assert narrow_blocks.chunks == wide_blocks.chunks == ((5, 5, 5, 5, 3), (12, 12, 7))
+    np.testing.assert_array_equal(narrow_blocks.compute(), narrow)
+
+
+def test_statistics_follow_a_replaced_raw_data():
+    """A caller may replace `rawData`; the statistics then read the new array."""
+    x = make_counts(np.random.default_rng(2), 23, 31, np.uint32)
+    ds = open_store(write_store(x, (5, 4)))
+    assay = ds.RNA
+    assay.set_feature_stats("I")
+    tot_before = assay.z["summary_stats_I/normed_tot"][:]
+
+    assay.rawData = assay.rawData * 2
+    assert assay._wide_raw_data() is assay.rawData
+    ds.cells.insert("doubled", np.ones(x.shape[0], dtype=bool), overwrite=True)
+    assay.set_feature_stats("doubled")
+    tot_after = assay.z["summary_stats_doubled/normed_tot"][:]
+
+    # nCounts of the cells is unchanged, so normalized totals double.
+    np.testing.assert_allclose(tot_after, 2 * tot_before)
