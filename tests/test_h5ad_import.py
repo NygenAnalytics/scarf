@@ -4,6 +4,7 @@ The inputs are written with anndata and h5py, and the results are compared
 with the arrays that went into each file or with scipy reading the same file.
 """
 
+import anndata as ad
 import h5py
 import numpy as np
 import pandas as pd
@@ -310,3 +311,174 @@ def test_obsm_datasets_of_the_wrong_shape_are_skipped_with_a_warning(
         messages = [message for message in scarf_warnings if f"'{entry}'" in message]
         assert len(messages) == 1, entry
         assert reason in messages[0], entry
+
+
+N_INDEXED_CELLS = 11
+BARCODES = [f"ACGT-{i}" for i in range(N_INDEXED_CELLS)]
+GENE_IDS = [f"ENSG{i}" for i in range(N_FEATURES)]
+
+
+def named_index_tables(index_dtype=object):
+    """Returns obs and var whose indexes are named `barcode` and `gene_id`."""
+    obs = pd.DataFrame(
+        {"score": np.arange(N_INDEXED_CELLS) / 2},
+        index=pd.Index(BARCODES, name="barcode", dtype=index_dtype),
+    )
+    var = pd.DataFrame(
+        {"length": np.arange(N_FEATURES) * 100},
+        index=pd.Index(GENE_IDS, name="gene_id", dtype=index_dtype),
+    )
+    return obs, var
+
+
+def test_named_index_gives_the_cell_and_feature_ids(write_h5ad, import_h5ad):
+    obs, var = named_index_tables()
+    path = write_h5ad(sp.csr_matrix(make_counts(N_INDEXED_CELLS)), obs=obs, var=var)
+    with h5py.File(path, "r") as h5:
+        assert h5["obs"].attrs["_index"] == "barcode"
+        assert h5["var"].attrs["_index"] == "gene_id"
+        assert "_index" not in h5["obs"] and "_index" not in h5["var"]
+
+    store = import_h5ad(path)
+
+    cells, features = store["cellData"], store["RNA/featureData"]
+    assert cells["ids"][:].tolist() == BARCODES
+    assert cells["names"][:].tolist() == BARCODES
+    assert features["ids"][:].tolist() == GENE_IDS
+    assert features["names"][:].tolist() == GENE_IDS
+    # The index is not imported a second time as a column.
+    assert sorted(cells.keys()) == ["I", "ids", "names", "score"]
+    assert sorted(features.keys()) == ["I", "ids", "length", "names"]
+
+
+def test_named_index_stored_as_a_group_gives_the_ids(write_h5ad, import_h5ad):
+    """AnnData writes an index of the pandas string dtype as `values` and `mask`."""
+    obs, var = named_index_tables(index_dtype="string")
+    with ad.settings.override(allow_write_nullable_strings=True):
+        path = write_h5ad(sp.csr_matrix(make_counts(N_INDEXED_CELLS)), obs=obs, var=var)
+    with h5py.File(path, "r") as h5:
+        assert sorted(h5["obs/barcode"].keys()) == ["mask", "values"]
+        assert sorted(h5["var/gene_id"].keys()) == ["mask", "values"]
+
+    store = import_h5ad(path)
+
+    assert store["cellData/ids"][:].tolist() == BARCODES
+    assert store["RNA/featureData/ids"][:].tolist() == GENE_IDS
+    assert sorted(store["cellData"].keys()) == ["I", "ids", "names", "score"]
+
+
+def test_explicit_ids_key_wins_over_the_named_index(write_h5ad, import_h5ad):
+    obs, var = named_index_tables()
+    sample_ids = [f"sample-{i}" for i in range(N_INDEXED_CELLS)]
+    symbols = [f"SYM{i}" for i in range(N_FEATURES)]
+    obs["sample_id"] = sample_ids
+    var["symbol"] = symbols
+    path = write_h5ad(
+        sp.csr_matrix(make_counts(N_INDEXED_CELLS)),
+        obs=obs,
+        var=var,
+        convert_strings_to_categoricals=False,
+    )
+
+    store = import_h5ad(path, cell_ids_key="sample_id", feature_ids_key="symbol")
+
+    cells, features = store["cellData"], store["RNA/featureData"]
+    assert cells["ids"][:].tolist() == sample_ids
+    assert features["ids"][:].tolist() == symbols
+    # The named index is an ordinary column when another key gives the ids.
+    assert cells["barcode"][:].tolist() == BARCODES
+    assert features["gene_id"][:].tolist() == GENE_IDS
+
+
+def rewrite_index(path, table, dataset_name, attribute):
+    """Moves the index of `table` to `dataset_name` and sets its `_index` attribute.
+
+    `attribute=None` removes the attribute, as in files not written by anndata.
+    """
+    with h5py.File(path, "a") as h5:
+        group = h5[table]
+        current = group.attrs["_index"]
+        if dataset_name != current:
+            group.move(current, dataset_name)
+        if attribute is None:
+            del group.attrs["_index"]
+        else:
+            group.attrs["_index"] = attribute
+
+
+@pytest.mark.parametrize(
+    "dataset_name, attribute",
+    [
+        ("_index", "_index"),
+        ("_index", None),
+        ("index", None),
+        ("index", "index"),
+        # The attribute names a column that does not exist.
+        ("_index", "barcode"),
+        ("index", "barcode"),
+    ],
+)
+def test_index_found_by_0_32_5_gives_the_same_ids(
+    write_h5ad, import_h5ad, dataset_name, attribute
+):
+    path = write_h5ad(sp.csr_matrix(make_counts(N_INDEXED_CELLS)))
+    for table in ["obs", "var"]:
+        rewrite_index(path, table, dataset_name, attribute)
+
+    store = import_h5ad(path)
+
+    cell_ids = [f"cell{i}" for i in range(N_INDEXED_CELLS)]
+    assert store["cellData/ids"][:].tolist() == cell_ids
+    assert store["RNA/featureData/ids"][:].tolist() == [
+        f"gene{i}" for i in range(N_FEATURES)
+    ]
+    assert sorted(store["cellData"].keys()) == ["I", "ids", "names"]
+
+
+def test_index_dataset_wins_over_an_attribute_that_names_a_column(
+    write_h5ad, import_h5ad
+):
+    """A file with an `_index` dataset keeps the ids that 0.32.5 reads from it."""
+    obs = pd.DataFrame(
+        {"plate": np.arange(N_INDEXED_CELLS)},
+        index=[f"cell{i}" for i in range(N_INDEXED_CELLS)],
+    )
+    path = write_h5ad(sp.csr_matrix(make_counts(N_INDEXED_CELLS)), obs=obs)
+    rewrite_index(path, "obs", "_index", "plate")
+
+    cells = import_h5ad(path)["cellData"]
+
+    assert cells["ids"][:].tolist() == [f"cell{i}" for i in range(N_INDEXED_CELLS)]
+    assert cells["plate"][:].tolist() == list(range(N_INDEXED_CELLS))
+
+
+def test_named_index_wins_over_a_column_called_index(write_h5ad, import_h5ad):
+    """AnnData reads the ids from the column that the `_index` attribute names."""
+    obs, _ = named_index_tables()
+    obs["index"] = np.arange(N_INDEXED_CELLS)
+    path = write_h5ad(sp.csr_matrix(make_counts(N_INDEXED_CELLS)), obs=obs)
+    assert ad.read_h5ad(path).obs_names.tolist() == BARCODES
+
+    cells = import_h5ad(path)["cellData"]
+
+    assert cells["ids"][:].tolist() == BARCODES
+    assert cells["index"][:].tolist() == list(range(N_INDEXED_CELLS))
+    assert sorted(cells.keys()) == ["I", "ids", "index", "names", "score"]
+
+
+def test_missing_index_falls_back_to_numbered_ids_with_a_warning(
+    write_h5ad, import_h5ad, scarf_warnings
+):
+    obs = pd.DataFrame(
+        {"score": np.arange(N_INDEXED_CELLS) / 2},
+        index=[f"cell{i}" for i in range(N_INDEXED_CELLS)],
+    )
+    path = write_h5ad(sp.csr_matrix(make_counts(N_INDEXED_CELLS)), obs=obs)
+    with h5py.File(path, "a") as h5:
+        del h5["obs/_index"]
+        h5["obs"].attrs["_index"] = "barcode"
+
+    cells = import_h5ad(path)["cellData"]
+
+    assert cells["ids"][:].tolist() == [f"cell_{i}" for i in range(N_INDEXED_CELLS)]
+    assert [message for message in scarf_warnings if "cells ids key" in message]

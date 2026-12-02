@@ -25,6 +25,7 @@ from ._readers._h5ad_columns import (
     decode_column,
     decode_non_ascii_text,
     decode_text,
+    index_key,
     present_column,
 )
 from .utils import logger, tqdmbar
@@ -723,6 +724,12 @@ class H5adReader:
 
     def _fix_name_key(self, group: str, key: str) -> str:
         if self._check_exists(group, key) is False:
+            if key == "_index" and self.groupCodes[group] == 2:
+                # AnnData stores a named index under its name and records
+                # that name in the `_index` attribute of the table.
+                named = index_key(self.h5[group])
+                if named is not None and self._check_exists(group, named):
+                    return named
             if key.startswith("_"):
                 temp_key = key[1:]
                 if self._check_exists(group, temp_key):
@@ -749,14 +756,22 @@ class H5adReader:
                 f"Aborting because unexpected H5ad format."
             )
 
+    def _read_ids(self, group: str, key: str) -> np.ndarray:
+        if self.groupCodes[group] == 1:
+            ids = self.h5[group][key]
+        else:
+            node = self.h5[group][key]
+            if isinstance(node, h5py.Group):
+                # AnnData stores an index of the pandas string dtype as a group.
+                ids = decode_column(node)
+            else:
+                ids = node[:]
+        return decode_non_ascii_text(ids)
+
     def cell_ids(self) -> np.ndarray:
         """Returns a list of cell IDs."""
         if self._check_exists(self.cellAttrsKey, self.cellIdsKey):
-            if self.groupCodes[self.cellAttrsKey] == 1:
-                ids = self.h5[self.cellAttrsKey][self.cellIdsKey]
-            else:
-                ids = self.h5[self.cellAttrsKey][self.cellIdsKey][:]
-            return decode_non_ascii_text(ids)
+            return self._read_ids(self.cellAttrsKey, self.cellIdsKey)
         logger.warning(f"Could not find cells ids key: {self.cellIdsKey} in `obs`.")
         return np.array([f"cell_{x}" for x in range(self.nCells)])
 
@@ -764,11 +779,7 @@ class H5adReader:
     def feat_ids(self) -> np.ndarray:
         """Returns a list of feature IDs."""
         if self._check_exists(self.featureAttrsKey, self.featIdsKey):
-            if self.groupCodes[self.featureAttrsKey] == 1:
-                ids = self.h5[self.featureAttrsKey][self.featIdsKey]
-            else:
-                ids = self.h5[self.featureAttrsKey][self.featIdsKey][:]
-            return decode_non_ascii_text(ids)
+            return self._read_ids(self.featureAttrsKey, self.featIdsKey)
         logger.warning(
             f"Could not find feature ids key: {self.featIdsKey} in {self.featureAttrsKey}."
         )
