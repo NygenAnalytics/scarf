@@ -268,10 +268,12 @@ class BaseDataStore:
                 else:
                     z_attrs[i] = assay_name
                     logger.debug(f"Setting assay {i} to assay type: {assay.__name__}")
+            # nCells of each assay is left to `_ini_cell_props`, which computes
+            # it in the same pass over the counts as the cell statistics.
             setattr(
                 self,
                 i,
-                assay(
+                assay._without_feature_props(
                     z=self.z,
                     workspace=self.workspace,
                     name=i,
@@ -335,7 +337,9 @@ class BaseDataStore:
         """This function is called on class initialization. For each assay, it
         calculates per-cell statistics i.e. nCounts, nFeatures, percentMito and
         percentRibo. These statistics are then populated into the cell metadata
-        table.
+        table. The statistics of an assay that are missing, and its nCells
+        when `_load_assays` left it out, are computed with one call, so the
+        counts of the assay are read once.
 
         Args:
             min_features: Minimum features that a cell must have non-zero value before being filtered out.
@@ -351,30 +355,19 @@ class BaseDataStore:
         for from_assay in self.assay_names:
             assay = self._get_assay(from_assay)
 
-            var_name = from_assay + "_nCounts"
-            if var_name not in self.cells.columns:
-                n_c = show_dask_progress(
-                    assay.rawData.sum(axis=1),
-                    f"({from_assay}) Computing nCounts",
-                    self.nthreads,
-                )
-                self.cells.insert(var_name, n_c.astype(np.float64), overwrite=True)
-                if type(assay) == RNAassay:
-                    min_nc = min(n_c)
-                    if min(n_c) < assay.sf:
-                        logger.warning(
-                            f"Minimum cell count ({min_nc}) is lower than "
-                            f"size factor multiplier ({assay.sf})"
-                        )
-            var_name = from_assay + "_nFeatures"
-            if var_name not in self.cells.columns:
-                n_f = show_dask_progress(
-                    (assay.rawData > 0).sum(axis=1),
-                    f"({from_assay}) Computing nFeatures",
-                    self.nthreads,
-                )
-                self.cells.insert(var_name, n_f.astype(np.float64), overwrite=True)
+            # The arrays to compute for this assay, by the name that the
+            # progress bar shows
+            lazy = {}
+            if assay._feature_props_pending():
+                lazy["nCells"] = (assay.rawData > 0).sum(axis=0)
+            if from_assay + "_nCounts" not in self.cells.columns:
+                lazy["nCounts"] = assay.rawData.sum(axis=1)
+            if from_assay + "_nFeatures" not in self.cells.columns:
+                lazy["nFeatures"] = (assay.rawData > 0).sum(axis=1)
 
+            # Pattern and feature indices of each percentage to compute or to
+            # save without values
+            percent_features = {}
             if type(assay) == RNAassay:
                 for pattern, default_pattern, arg_name, suffix in (
                     (mito_pattern, "^MT-", "mito_pattern", "_percentMito"),
@@ -394,7 +387,48 @@ class BaseDataStore:
                                 )
                             continue
                         pattern = default_pattern
-                    assay.add_percent_feature(pattern, var_name)
+                    feat_idx = assay._percent_feature_index(pattern, var_name)
+                    if feat_idx is not None:
+                        percent_features[var_name] = pattern
+                        if len(feat_idx) > 0:
+                            lazy[var_name] = assay.rawData[:, feat_idx].sum(axis=1)
+
+            computed = {}
+            if len(lazy) > 0:
+                computed = dict(
+                    zip(
+                        lazy,
+                        show_dask_progress(
+                            list(lazy.values()),
+                            f"({from_assay}) Computing {', '.join(lazy)}",
+                            self.nthreads,
+                        ),
+                    )
+                )
+            if "nCells" in computed:
+                assay._save_feature_props(
+                    computed["nCells"], assay._min_cells_per_feature
+                )
+            if "nCounts" in computed:
+                n_c = computed["nCounts"]
+                self.cells.insert(
+                    from_assay + "_nCounts", n_c.astype(np.float64), overwrite=True
+                )
+                if type(assay) == RNAassay:
+                    min_nc = min(n_c)
+                    if min(n_c) < assay.sf:
+                        logger.warning(
+                            f"Minimum cell count ({min_nc}) is lower than "
+                            f"size factor multiplier ({assay.sf})"
+                        )
+            if "nFeatures" in computed:
+                self.cells.insert(
+                    from_assay + "_nFeatures",
+                    computed["nFeatures"].astype(np.float64),
+                    overwrite=True,
+                )
+            for var_name, pattern in percent_features.items():
+                assay._save_percent_feature(pattern, var_name, computed.get(var_name))
 
             if from_assay == self._defaultAssay:
                 v = self.cells.fetch(from_assay + "_nFeatures", key="I")

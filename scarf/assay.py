@@ -118,6 +118,9 @@ class Assay:
         sf: scaling factor for doing library-size normalization
     """
 
+    # True on an assay built by `_without_feature_props`
+    _feature_props_deferred = False
+
     def __init__(
         self,
         z: z_hierarchy.Group,
@@ -143,7 +146,28 @@ class Assay:
             self.attrs["percentFeatures"] = {}
         self.normMethod = norm_dummy
         self.sf = None
-        self._ini_feature_props(min_cells_per_feature)
+        self._min_cells_per_feature = min_cells_per_feature
+        if not self._feature_props_deferred:
+            self._ini_feature_props(min_cells_per_feature)
+
+    @classmethod
+    def _without_feature_props(cls, **kwargs):
+        """Builds an assay that leaves nCells and dropOuts to its caller.
+
+        A DataStore computes them in the same pass over the counts as the
+        cell statistics, and saves them with `_save_feature_props`. The
+        signature of `__init__` is public, so the choice is set on the
+        instance before `__init__` runs.
+
+        Args:
+            **kwargs: The arguments of `__init__`.
+
+        Returns: The assay
+        """
+        assay = cls.__new__(cls)
+        assay._feature_props_deferred = True
+        assay.__init__(**kwargs)
+        return assay
 
     def normed(
         self,
@@ -208,21 +232,38 @@ class Assay:
         Returns:
 
         """
-        if "nCells" in self.feats.columns and "dropOuts" in self.feats.columns:
-            pass
-        else:
+        if self._feature_props_pending():
             ncells = show_dask_progress(
                 (self.rawData > 0).sum(axis=0),
                 f"({self.name}) Computing nCells and dropOuts",
                 self.nthreads,
             )
-            self.feats.insert("nCells", ncells, overwrite=True)
-            self.feats.insert(
-                "dropOuts",
-                abs(self.cells.N - self.feats.fetch("nCells")),
-                overwrite=True,
-            )
-            self.feats.update_key(ncells > min_cells, "I")
+            self._save_feature_props(ncells, min_cells)
+
+    def _feature_props_pending(self) -> bool:
+        """Returns True when nCells or dropOuts is missing from the feature table."""
+        return not (
+            "nCells" in self.feats.columns and "dropOuts" in self.feats.columns
+        )
+
+    def _save_feature_props(self, ncells: np.ndarray, min_cells: int) -> None:
+        """Saves nCells and dropOuts and marks the features found in too few cells.
+
+        Args:
+            ncells: For each feature, the number of cells with a value above zero.
+            min_cells: Minimum number of cells per feature. Features below this
+                       number are marked invalid.
+
+        Returns:
+
+        """
+        self.feats.insert("nCells", ncells, overwrite=True)
+        self.feats.insert(
+            "dropOuts",
+            abs(self.cells.N - self.feats.fetch("nCells")),
+            overwrite=True,
+        )
+        self.feats.update_key(ncells > min_cells, "I")
 
     def add_percent_feature(self, feat_pattern: str, name: str) -> None:
         """
@@ -236,15 +277,34 @@ class Assay:
         Returns:
 
         """
+        feat_idx = self._percent_feature_index(feat_pattern, name)
+        if feat_idx is None:
+            return
+        total = None
+        if len(feat_idx) > 0:
+            total = show_dask_progress(
+                self.rawData[:, feat_idx].sum(axis=1),
+                f"({self.name}) Computing {name}",
+                self.nthreads,
+            )
+        self._save_percent_feature(feat_pattern, name, total)
+
+    def _percent_feature_index(self, feat_pattern: str, name: str) -> list[int] | None:
+        """Finds the features whose counts a percentage feature adds up.
+
+        Args:
+            feat_pattern: A regular expression pattern to identify the features of interest.
+            name: Name of the column under which the percentages are saved
+
+        Returns: The sorted indices of the features that match the pattern, which is an empty list when no
+                 feature matches. None when the saved values of `name` come from the same pattern, so that
+                 nothing is to be computed or saved.
+        """
         if name in self.attrs["percentFeatures"]:
             if self.attrs["percentFeatures"][name] == feat_pattern:
                 return None
             else:
                 logger.info(f"Pattern for percentage feature {name} updated.")
-        self.attrs["percentFeatures"] = {
-            **{k: v for k, v in self.attrs["percentFeatures"].items()},
-            **{name: feat_pattern},
-        }
         feat_idx = sorted(
             self.feats.get_index_by(self.feats.grep(feat_pattern), "names")
         )
@@ -253,12 +313,31 @@ class Assay:
                 f"No matches found for pattern {feat_pattern}."
                 f" Will not add/update percentage feature"
             )
-            return None
-        total = show_dask_progress(
-            self.rawData[:, feat_idx].sum(axis=1),
-            f"({self.name}) Computing {name}",
-            self.nthreads,
-        )
+        return feat_idx
+
+    def _save_percent_feature(
+        self, feat_pattern: str, name: str, total: np.ndarray | None
+    ) -> None:
+        """Saves the pattern of a percentage feature and its values.
+
+        The pattern is saved once the totals are computed. An interrupted
+        computation therefore leaves no pattern behind without its values.
+
+        Args:
+            feat_pattern: The pattern that selected the features
+            name: Name of the column under which the percentages are saved
+            total: For each cell, the sum of the counts of the selected features. None when no feature matches
+                   the pattern: the pattern is then saved without values.
+
+        Returns:
+
+        """
+        self.attrs["percentFeatures"] = {
+            **self.attrs["percentFeatures"],
+            name: feat_pattern,
+        }
+        if total is None:
+            return
         if total.sum() == 0:
             logger.warning(
                 f"Percentage feature {name} not added because not detected in any cell"
@@ -888,19 +967,12 @@ class RNAassay(Assay):
         else:
             if identifier in self.feats.locations:
                 del self.feats.locations[identifier]
-        n_cells = show_dask_progress(
-            (self.normed(cell_idx, feat_idx) > 0).sum(axis=0),
-            f"({self.name}) Computing nCells",
-            self.nthreads,
-        )
-        tot = show_dask_progress(
-            self.normed(cell_idx, feat_idx).sum(axis=0),
-            f"({self.name}) Computing normed_tot",
-            self.nthreads,
-        )
-        sigmas = show_dask_progress(
-            self.normed(cell_idx, feat_idx).var(axis=0),
-            f"({self.name}) Computing sigmas",
+        # The three statistics come from one normalized array and one compute
+        # call, so the counts are read once.
+        normed = self.normed(cell_idx, feat_idx)
+        n_cells, tot, sigmas = show_dask_progress(
+            [(normed > 0).sum(axis=0), normed.sum(axis=0), normed.var(axis=0)],
+            f"({self.name}) Computing nCells, normed_tot and sigmas",
             self.nthreads,
         )
         # idx = n_cells > min_cells
