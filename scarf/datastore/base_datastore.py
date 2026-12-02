@@ -4,7 +4,7 @@ import numpy as np
 import zarr
 from loguru import logger
 
-from ..assay import RNAassay, ATACassay, ADTassay, Assay
+from ..assay import RNAassay, ATACassay, ADTassay, Assay, cells_per_feature
 from ..metadata import MetaData
 from ..utils import show_dask_progress, controlled_compute, load_zarr, ZARRLOC
 
@@ -368,7 +368,7 @@ class BaseDataStore:
                 counts = assay._wide_raw_data()
                 counts_for_cell_sums = assay._in_stored_column_chunks(counts)
                 if n_cells_pending:
-                    lazy["nCells"] = (counts > 0).sum(axis=0)
+                    lazy["nCells"] = cells_per_feature(counts)
                 if n_counts_pending:
                     lazy["nCounts"] = counts_for_cell_sums.sum(axis=1)
                 if n_feats_pending:

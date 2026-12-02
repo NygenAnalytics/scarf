@@ -84,6 +84,32 @@ def wide_column_blocks(
     return tuple(blocks)
 
 
+def cells_per_feature(counts: daskArrayType) -> daskArrayType:
+    """Counts, for each feature, the cells with a value above zero.
+
+    The result equals `(counts > 0).sum(axis=0)`. That reduction adds up one
+    block of features along all cells before it turns to the next block. In
+    a pass that also computes statistics of cells, the partial results of
+    every block for its cells would then stay in memory until the other
+    blocks of the same cells are read, which is most of the pass. Here the
+    counts of the blocks of one row chunk are joined before row chunks are
+    added, so the pass can finish one row chunk after the other.
+
+    Args:
+        counts: A dask array of counts, with cells as rows
+
+    Returns: A dask array with one value for each feature
+    """
+    detected = counts > 0
+    dtype = detected.sum(axis=0).dtype
+    per_block = detected.map_blocks(
+        lambda block: block.sum(axis=0, keepdims=True, dtype=dtype),
+        chunks=((1,) * detected.numblocks[0], detected.chunks[1]),
+        dtype=dtype,
+    )
+    return per_block.rechunk({1: -1}).sum(axis=0)
+
+
 def norm_dummy(_, counts: daskArrayType) -> daskArrayType:
     """A dummy normalizer. Doesn't perform any normalization. This is useful
     when the 'raw data' is already normalized.
@@ -356,7 +382,7 @@ class Assay:
         """
         if self._feature_props_pending():
             ncells = show_dask_progress(
-                (self._wide_raw_data() > 0).sum(axis=0),
+                cells_per_feature(self._wide_raw_data()),
                 f"({self.name}) Computing nCells and dropOuts",
                 self.nthreads,
             )

@@ -5,6 +5,7 @@ that records every chunk read. The expected statistics are computed from that
 matrix with numpy.
 """
 
+import itertools
 from collections import Counter
 
 import dask.array as da
@@ -37,6 +38,9 @@ N_CELLS = 14
 CHUNKS = (4, 3)
 # 4 row chunks and 4 column chunks; the last of each reaches past the matrix
 ALL_CHUNKS = sorted(f"{i}.{j}" for i in range(4) for j in range(4))
+# numpy counts in the integer of the platform, which numpy 1.26 makes 32 bits
+# wide on Windows
+COUNT_DTYPE = np.zeros(1, dtype=bool).sum().dtype
 
 
 class RecordingStore(zarr.storage.KVStore):
@@ -122,9 +126,9 @@ def assert_column(store, path, expected, dtype):
 
 def assert_cell_and_feature_statistics(store, x, min_cells=2, prefix=""):
     n_cells = (x > 0).sum(axis=0)
-    assert_column(store, f"{prefix}RNA/featureData/nCells", n_cells, "int64")
+    assert_column(store, f"{prefix}RNA/featureData/nCells", n_cells, COUNT_DTYPE)
     assert_column(
-        store, f"{prefix}RNA/featureData/dropOuts", x.shape[0] - n_cells, "int64"
+        store, f"{prefix}RNA/featureData/dropOuts", x.shape[0] - n_cells, COUNT_DTYPE
     )
     assert_column(store, f"{prefix}RNA/featureData/I", n_cells > min_cells, "bool")
     totals = x.sum(axis=1).astype(np.float64)
@@ -175,6 +179,49 @@ def test_opening_a_new_store_reads_each_chunk_once(dtype):
     assert_cell_and_feature_statistics(store, x)
 
 
+@pytest.mark.parametrize("dtype", [np.uint32, np.float64])
+def test_a_new_store_is_read_one_row_chunk_after_the_other(dtype, monkeypatch):
+    # Statistics of cells are complete for a row chunk once its chunks are
+    # read. A pass that moves on before that keeps partial results in memory
+    # for every chunk it has read. One thread runs the tasks in planned order.
+    x = make_counts(dtype)
+    store = write_store(x)
+    # Two of the four stored column chunks of a row chunk fit in one block
+    chunk_bytes = CHUNKS[0] * CHUNKS[1] * np.dtype(dtype).itemsize
+    monkeypatch.setattr(scarf.assay, "STATISTICS_BLOCK_BYTES", 2 * chunk_bytes)
+
+    scarf.DataStore(
+        store,
+        default_assay="RNA",
+        nthreads=1,
+        min_features_per_cell=0,
+        mito_pattern="^MT-",
+        ribo_pattern="^RPS|^RPL",
+    )
+
+    prefix = "RNA/counts/"
+    names = [key[len(prefix) :] for key in store.reads if key.startswith(prefix)]
+    row_chunks = [int(name.split(".")[0]) for name in names if name[0] != "."]
+    assert sorted(row_chunks) == [0] * 4 + [1] * 4 + [2] * 4 + [3] * 4
+    changes = sum(a != b for a, b in itertools.pairwise(row_chunks))
+    assert changes == 3
+
+
+@pytest.mark.parametrize("dtype", [np.uint32, np.float64])
+def test_cells_per_feature_equals_the_sum_of_detected_values(dtype):
+    x = make_counts(dtype)
+    counts = da.from_array(x, chunks=CHUNKS)
+
+    lazy = scarf.assay.cells_per_feature(counts)
+
+    reference = (counts > 0).sum(axis=0)
+    assert lazy.dtype == reference.dtype
+    assert lazy.shape == (len(GENES),)
+    found, expected = da.compute(lazy, reference)
+    assert found.dtype == expected.dtype
+    assert found.tolist() == expected.tolist() == (x > 0).sum(axis=0).tolist()
+
+
 def test_each_assay_of_a_new_store_is_read_once():
     x = make_counts()
     adt = np.random.default_rng(1).integers(0, 9, size=(N_CELLS, 5)).astype(np.uint32)
@@ -187,7 +234,7 @@ def test_each_assay_of_a_new_store_is_read_once():
     assert chunk_reads(store, "ADT/counts") == dict.fromkeys(adt_chunks, 1)
     assert_cell_and_feature_statistics(store, x)
     n_cells = (adt > 0).sum(axis=0)
-    assert_column(store, "ADT/featureData/nCells", n_cells, "int64")
+    assert_column(store, "ADT/featureData/nCells", n_cells, COUNT_DTYPE)
     assert_column(store, "ADT/featureData/I", n_cells > 2, "bool")
     assert_column(store, "cellData/ADT_nCounts", adt.sum(axis=1), "float64")
     assert_column(store, "cellData/ADT_nFeatures", (adt > 0).sum(axis=1), "float64")
