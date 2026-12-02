@@ -1,0 +1,274 @@
+"""Imported columns that carry the name of a column Scarf writes itself.
+
+Scarf writes `I`, `ids`, `names` and per-assay statistics into the cell table
+and `I`, `ids`, `names`, `nCells`, `dropOuts` into the feature table. A file
+with columns of these names, such as an H5AD file exported from Scarf, must
+not replace them.
+"""
+
+import h5py
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+import zarr
+
+import scarf
+
+N_CELLS = 60
+# 60 cells are not a multiple of the batch size, so 0.32.5 imports the matrix.
+BATCH_SIZE = 25
+GENES = [
+    "MT-CO1",
+    "MT-ND1",
+    "RPL3",
+    "GAPDH",
+    "ACTB",
+    "CD3E",
+    "MS4A1",
+    "LYZ",
+    "NKG7",
+    "CD19",
+    "IL7R",
+    "CCR7",
+]
+N_FEATURES = len(GENES)
+CELL_IDS = [f"bc{i}" for i in range(N_CELLS)]
+
+
+def make_counts():
+    """Returns dense float32 counts in which every cell and gene has counts."""
+    rng = np.random.default_rng(1)
+    x = rng.poisson(2, size=(N_CELLS, N_FEATURES)).astype(np.float32)
+    x[:, 3] += 1
+    x[0, :] += 1
+    return x
+
+
+def open_datastore(store):
+    return scarf.DataStore(
+        store.store.path, nthreads=1, min_features_per_cell=0, min_cells_per_feature=0
+    )
+
+
+def rename_warnings(messages, name, new_name):
+    return [m for m in messages if f"'{name}'" in m and f"'{new_name}'" in m]
+
+
+def test_obs_columns_with_reserved_names_are_renamed(
+    write_h5ad, import_h5ad, scarf_warnings
+):
+    x = make_counts()
+    imported = {
+        "I": [False] * N_CELLS,
+        "names": [f"nm{i}" for i in range(N_CELLS)],
+        "ids": [f"id{i}" for i in range(N_CELLS)],
+        "RNA_nCounts": [7.0] * N_CELLS,
+        "RNA_nFeatures": [1.0] * N_CELLS,
+        "RNA_percentMito": [50.0] * N_CELLS,
+        "RNA_percentRibo": [25.0] * N_CELLS,
+    }
+    obs = pd.DataFrame({**imported, "nCells": [3.0] * N_CELLS}, index=CELL_IDS)
+    var = pd.DataFrame(index=GENES)
+    path = write_h5ad(sp.csr_matrix(x), obs=obs, var=var)
+
+    store = import_h5ad(path, batch_size=BATCH_SIZE)
+
+    cells = store["cellData"]
+    assert cells["I"][:].tolist() == [True] * N_CELLS
+    assert cells["ids"][:].tolist() == CELL_IDS
+    assert cells["names"][:].tolist() == CELL_IDS
+    for name, values in imported.items():
+        assert cells[f"{name}_imported"][:].tolist() == values, name
+        assert len(rename_warnings(scarf_warnings, name, f"{name}_imported")) == 1
+    # `nCells` is a feature statistic, so the cell table keeps the name.
+    assert cells["nCells"][:].tolist() == [3.0] * N_CELLS
+    assert sorted(cells.keys()) == sorted(
+        ["I", "ids", "names", "nCells", *[f"{name}_imported" for name in imported]]
+    )
+
+    ds = open_datastore(store)
+    assert ds.cells.N == N_CELLS
+    assert ds.cells.fetch_all("I").sum() == N_CELLS
+    np.testing.assert_array_equal(ds.cells.fetch_all("RNA_nCounts"), x.sum(axis=1))
+    np.testing.assert_array_equal(
+        ds.cells.fetch_all("RNA_nFeatures"), (x > 0).sum(axis=1)
+    )
+    # MT-CO1 and MT-ND1 are the first two genes.
+    np.testing.assert_allclose(
+        ds.cells.fetch_all("RNA_percentMito"),
+        100 * x[:, :2].sum(axis=1) / x.sum(axis=1),
+    )
+    for name, values in imported.items():
+        assert ds.cells.fetch_all(f"{name}_imported").tolist() == values, name
+
+
+def test_var_columns_with_reserved_names_are_renamed(
+    write_h5ad, import_h5ad, scarf_warnings
+):
+    x = make_counts()
+    x[:5, 7] = 0
+    symbols = [f"Sym{i}" for i in range(N_FEATURES)]
+    imported = {
+        "I": [False] * N_FEATURES,
+        "names": [f"VN{i}" for i in range(N_FEATURES)],
+        "ids": [f"VI{i}" for i in range(N_FEATURES)],
+        "nCells": [99.0] * N_FEATURES,
+        "dropOuts": [5.0] * N_FEATURES,
+    }
+    var = pd.DataFrame({**imported, "gene_short_name": symbols}, index=GENES)
+    path = write_h5ad(sp.csr_matrix(x), var=var)
+
+    store = import_h5ad(path, batch_size=BATCH_SIZE)
+
+    features = store["RNA/featureData"]
+    assert features["I"][:].tolist() == [True] * N_FEATURES
+    assert features["ids"][:].tolist() == GENES
+    assert features["names"][:].tolist() == symbols
+    for name, values in imported.items():
+        assert features[f"{name}_imported"][:].tolist() == values, name
+        assert len(rename_warnings(scarf_warnings, name, f"{name}_imported")) == 1
+    assert sorted(features.keys()) == sorted(
+        ["I", "ids", "names", *[f"{name}_imported" for name in imported]]
+    )
+
+    ds = open_datastore(store)
+    n_cells_per_gene = (x > 0).sum(axis=0)
+    np.testing.assert_array_equal(ds.RNA.feats.fetch_all("nCells"), n_cells_per_gene)
+    np.testing.assert_array_equal(
+        ds.RNA.feats.fetch_all("dropOuts"), N_CELLS - n_cells_per_gene
+    )
+    assert ds.RNA.feats.fetch_all("I").sum() == N_FEATURES
+    assert ds.RNA.feats.fetch_all("nCells_imported").tolist() == [99.0] * N_FEATURES
+
+
+def test_columns_without_reserved_names_keep_their_names(
+    write_h5ad, import_h5ad, scarf_warnings
+):
+    x = make_counts()
+    obs = pd.DataFrame(
+        {
+            "n_counts": x.sum(axis=1),
+            "RNA_nCounts_raw": [7.0] * N_CELLS,
+            "i": [False] * N_CELLS,
+            "Names": np.arange(N_CELLS),
+        },
+        index=CELL_IDS,
+    )
+    var = pd.DataFrame(
+        {"n_cells": np.arange(N_FEATURES), "nCounts": np.arange(N_FEATURES) * 2.0},
+        index=GENES,
+    )
+    path = write_h5ad(sp.csr_matrix(x), obs=obs, var=var)
+
+    store = import_h5ad(path, batch_size=BATCH_SIZE)
+
+    assert sorted(store["cellData"].keys()) == sorted(
+        ["I", "ids", "names", *obs.columns]
+    )
+    assert sorted(store["RNA/featureData"].keys()) == sorted(
+        ["I", "ids", "names", *var.columns]
+    )
+    assert store["cellData/i"][:].tolist() == [False] * N_CELLS
+    assert store["cellData/I"][:].tolist() == [True] * N_CELLS
+    assert not [message for message in scarf_warnings if "_imported" in message]
+
+
+def test_reserved_column_takes_the_next_free_name(
+    write_h5ad, import_h5ad, scarf_warnings
+):
+    """A file exported from a store that already holds renamed columns."""
+    x = make_counts()
+    obs = pd.DataFrame(
+        {
+            "I": [False] * N_CELLS,
+            "I_imported": np.arange(N_CELLS),
+            "I_imported_2": np.arange(N_CELLS) * 2.0,
+            "RNA_nCounts": [7.0] * N_CELLS,
+            "RNA_nCounts_imported": [8.0] * N_CELLS,
+        },
+        index=CELL_IDS,
+    )
+    path = write_h5ad(sp.csr_matrix(x), obs=obs)
+
+    cells = import_h5ad(path, batch_size=BATCH_SIZE)["cellData"]
+
+    assert cells["I"][:].tolist() == [True] * N_CELLS
+    assert cells["I_imported"][:].tolist() == list(range(N_CELLS))
+    assert cells["I_imported_2"][:].tolist() == [i * 2.0 for i in range(N_CELLS)]
+    assert cells["I_imported_3"][:].tolist() == [False] * N_CELLS
+    assert cells["RNA_nCounts_imported"][:].tolist() == [8.0] * N_CELLS
+    assert cells["RNA_nCounts_imported_2"][:].tolist() == [7.0] * N_CELLS
+    assert "RNA_nCounts" not in cells
+    assert len(rename_warnings(scarf_warnings, "I", "I_imported_3")) == 1
+    assert (
+        len(rename_warnings(scarf_warnings, "RNA_nCounts", "RNA_nCounts_imported_2"))
+        == 1
+    )
+
+
+def test_reserved_statistics_follow_the_assay_name(write_h5ad, import_h5ad):
+    x = make_counts()
+    obs = pd.DataFrame(
+        {"ADT_nCounts": [7.0] * N_CELLS, "RNA_nCounts": [8.0] * N_CELLS},
+        index=CELL_IDS,
+    )
+    path = write_h5ad(sp.csr_matrix(x), obs=obs)
+
+    cells = import_h5ad(path, batch_size=BATCH_SIZE, assay_name="ADT")["cellData"]
+
+    assert sorted(cells.keys()) == sorted(
+        ["I", "ids", "names", "ADT_nCounts_imported", "RNA_nCounts"]
+    )
+    assert cells["ADT_nCounts_imported"][:].tolist() == [7.0] * N_CELLS
+    assert cells["RNA_nCounts"][:].tolist() == [8.0] * N_CELLS
+
+
+def test_loom_attributes_with_reserved_names_are_renamed(tmp_path, scarf_warnings):
+    x = make_counts()
+    loom_path = tmp_path / "reserved.loom"
+    with h5py.File(loom_path, "w") as h5:
+        h5.create_dataset("matrix", data=x.T)
+        cell_attrs = h5.create_group("col_attrs")
+        cell_attrs.create_dataset("obs_names", data=np.array(CELL_IDS, dtype="S"))
+        cell_attrs.create_dataset("I", data=np.zeros(N_CELLS, dtype=bool))
+        cell_attrs.create_dataset(
+            "ids", data=np.array([f"x{i}" for i in range(N_CELLS)], dtype="S")
+        )
+        cell_attrs.create_dataset("RNA_nCounts", data=np.full(N_CELLS, 7.0))
+        cell_attrs.create_dataset("batch", data=np.arange(N_CELLS) % 3)
+        feature_attrs = h5.create_group("row_attrs")
+        feature_attrs.create_dataset("var_names", data=np.array(GENES, dtype="S"))
+        feature_attrs.create_dataset(
+            "ids", data=np.array([f"y{i}" for i in range(N_FEATURES)], dtype="S")
+        )
+        feature_attrs.create_dataset("I", data=np.zeros(N_FEATURES, dtype=bool))
+        feature_attrs.create_dataset("nCells", data=np.full(N_FEATURES, 99.0))
+    zarr_path = tmp_path / "reserved_loom.zarr"
+
+    reader = scarf.LoomReader(str(loom_path))
+    try:
+        scarf.LoomToZarr(reader, zarr_loc=str(zarr_path), chunk_size=(8, 8)).dump(
+            batch_size=BATCH_SIZE
+        )
+    finally:
+        reader.h5.close()
+
+    store = zarr.open(str(zarr_path), mode="r")
+    cells, features = store["cellData"], store["RNA/featureData"]
+    assert cells["I"][:].tolist() == [True] * N_CELLS
+    assert cells["ids"][:].tolist() == CELL_IDS
+    assert cells["I_imported"][:].tolist() == [False] * N_CELLS
+    assert cells["ids_imported"][:].tolist() == [f"x{i}" for i in range(N_CELLS)]
+    assert cells["RNA_nCounts_imported"][:].tolist() == [7.0] * N_CELLS
+    assert cells["batch"][:].tolist() == [i % 3 for i in range(N_CELLS)]
+    assert "RNA_nCounts" not in cells
+    assert features["I"][:].tolist() == [True] * N_FEATURES
+    assert features["ids"][:].tolist() == [f"feature_{i}" for i in range(N_FEATURES)]
+    assert features["names"][:].tolist() == GENES
+    assert features["ids_imported"][:].tolist() == [f"y{i}" for i in range(N_FEATURES)]
+    assert features["I_imported"][:].tolist() == [False] * N_FEATURES
+    assert features["nCells_imported"][:].tolist() == [99.0] * N_FEATURES
+    assert "nCells" not in features
+    np.testing.assert_array_equal(store["RNA/counts"][:], x)
+    for name in ["I", "ids", "RNA_nCounts", "nCells"]:
+        assert rename_warnings(scarf_warnings, name, f"{name}_imported"), name

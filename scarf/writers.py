@@ -19,6 +19,7 @@
 """
 
 import os
+from collections.abc import Collection, Iterable, Iterator
 from typing import Any, Tuple, List, Union, Dict, Optional
 
 import numpy as np
@@ -364,6 +365,53 @@ class CrToZarr:
             )
 
 
+# Feature columns that Scarf writes itself, at import or when a DataStore opens.
+_RESERVED_FEATURE_COLUMNS = ("I", "ids", "names", "nCells", "dropOuts")
+
+
+def _reserved_cell_columns(assay_name: str) -> list[str]:
+    """Returns the cell columns that Scarf writes itself for an assay."""
+    statistics = ("nCounts", "nFeatures", "percentMito", "percentRibo")
+    return ["I", "ids", "names"] + [f"{assay_name}_{x}" for x in statistics]
+
+
+def _rename_reserved_columns(
+    columns: Iterable[tuple[str, np.ndarray]], reserved: Collection[str], table: str
+) -> Iterator[tuple[str, np.ndarray]]:
+    """Yields imported columns under names that keep Scarf's own columns intact.
+
+    A column whose name is in `reserved` is stored as `<name>_imported`, or as
+    `<name>_imported_2` and so on when that name is taken as well. Such columns
+    are held in memory and yielded last, when the names of all other columns
+    are known.
+
+    Args:
+        columns: Pairs of column name and values, as the readers yield them.
+        reserved: Names of the columns that Scarf writes itself.
+        table: `cell` or `feature`, for the warning.
+    """
+    taken = set(reserved)
+    renamed = []
+    for name, values in columns:
+        if name in reserved:
+            renamed.append((name, values))
+        else:
+            taken.add(name)
+            yield name, values
+    for name, values in renamed:
+        new_name = f"{name}_imported"
+        n = 2
+        while new_name in taken:
+            new_name = f"{name}_imported_{n}"
+            n += 1
+        taken.add(new_name)
+        logger.warning(
+            f"The imported {table} column '{name}' is stored as '{new_name}', "
+            f"because Scarf writes its own '{name}' column."
+        )
+        yield new_name, values
+
+
 class H5adToZarr:
     """A class for converting data in anndata's H5ad format to Zarr hierarchy.
 
@@ -422,7 +470,11 @@ class H5adToZarr:
             ids=ids,
             names=ids,
         )
-        for i, j in self.h5ad.get_cell_columns():
+        for i, j in _rename_reserved_columns(
+            self.h5ad.get_cell_columns(),
+            _reserved_cell_columns(self.assayName),
+            "cell",
+        ):
             create_zarr_obj_array(g, i, j, j.dtype)
 
     def _ini_feature_data(self):
@@ -430,9 +482,10 @@ class H5adToZarr:
             g: zarr.Group = self.z[f"{self.assayName}/featureData"]  # type: ignore
         else:
             g: zarr.Group = self.z[f"{self.workspace}/{self.assayName}/featureData"]  # type: ignore
-        for i, j in self.h5ad.get_feat_columns():
-            if i not in g:
-                create_zarr_obj_array(g, i, j, j.dtype)
+        for i, j in _rename_reserved_columns(
+            self.h5ad.get_feat_columns(), _RESERVED_FEATURE_COLUMNS, "feature"
+        ):
+            create_zarr_obj_array(g, i, j, j.dtype)
 
     def dump(self, batch_size: int = 1000) -> None:
         # TODO: add informed description to docstring
@@ -605,7 +658,11 @@ class LoomToZarr:
             ids=ids,
             names=ids,
         )
-        for i, j in self.loom.get_cell_attrs():
+        for i, j in _rename_reserved_columns(
+            self.loom.get_cell_attrs(),
+            _reserved_cell_columns(self.assayName),
+            "cell",
+        ):
             try:
                 create_zarr_obj_array(g, i, j, j.dtype)
             except UnicodeDecodeError:
@@ -616,7 +673,9 @@ class LoomToZarr:
             g: zarr.Group = self.z[f"{self.assayName}/featureData"]  # type: ignore
         else:
             g: zarr.Group = self.z[f"{self.workspace}/{self.assayName}/featureData"]  # type: ignore
-        for i, j in self.loom.get_feature_attrs():
+        for i, j in _rename_reserved_columns(
+            self.loom.get_feature_attrs(), _RESERVED_FEATURE_COLUMNS, "feature"
+        ):
             create_zarr_obj_array(g, i, j, j.dtype)
 
     def dump(self, batch_size: int = 1000) -> None:
