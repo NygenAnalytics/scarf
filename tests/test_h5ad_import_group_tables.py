@@ -232,6 +232,37 @@ def test_row_count_comes_from_a_dataset_when_the_table_has_one(write_h5ad, open_
         assert reader.nFeatures == N_FEATURES
 
 
+def test_row_count_comes_from_the_first_group_column(tmp_path, open_h5ad):
+    path = tmp_path / "groups_only.h5ad"
+    write_group_only_file(path, make_counts())
+    with h5py.File(path, "a") as h5:
+        # `Batch` sorts before `_index`, and `Annotation` before `Batch`.
+        write_categorical(h5["obs"], "Batch", [0, 1] * (N_CELLS // 2), ["a", "b"])
+        h5["obs"].create_group("Annotation").create_dataset("labels", data=[1, 2, 3])
+        assert list(h5["obs"])[:2] == ["Annotation", "Batch"]
+
+    with open_h5ad(path) as reader:
+        assert reader.nCells == N_CELLS
+        assert reader.nFeatures == N_FEATURES
+
+
+def test_column_length_of_each_column_layout(tmp_path):
+    from scarf._readers._h5ad_columns import column_length
+
+    with h5py.File(tmp_path / "columns.h5", "w") as h5:
+        h5.create_dataset("plain", data=np.arange(7))
+        h5.create_dataset("scalar", data=3)
+        write_nullable_strings(h5, "text", ["a", None, "c"])
+        write_categorical(h5, "category", [0, 1, 0, -1], ["x", "y"])
+        h5.create_group("other").create_dataset("values", data=np.arange(2))
+
+        assert column_length(h5["plain"]) == 7
+        assert column_length(h5["scalar"]) is None
+        assert column_length(h5["text"]) == 3
+        assert column_length(h5["category"]) == 4
+        assert column_length(h5["other"]) is None
+
+
 def test_table_without_a_readable_column_is_refused(tmp_path):
     path = tmp_path / "no_columns.h5ad"
     with h5py.File(path, "w") as h5:
