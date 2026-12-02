@@ -1852,13 +1852,19 @@ class GraphDataStore(BaseDataStore):
         normalized Laplacian matrix of the reference graph, L_rw = I-A/D and then calculates a Moore-Penrose
         pseudoinverse of L_rw.
 
+        Pseudotime is defined within one connected component of the graph. When the selected cells form several
+        components, only the largest one is scored and a warning reports the sizes. With equal sizes, the
+        component that holds the lowest cell index is scored. The other selected cells get NaN, like the cells
+        outside the selection, and the source and sink values are taken from the scored cells only.
+
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
             cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')
             subset_cell_key: Cell key for the subset of cells for which pseudotime scoring is to be performed.
             feat_key: Feature key. Should be same as the one that was used in the desired graph. By default, the latest
                         used feature for the given assay will be used.
-            n_singular_vals: Number of the smallest singular values to save.
+            n_singular_vals: Number of the smallest singular values to save. The value is reduced, with a warning,
+                             when fewer cells are scored than it needs.
             source_sink_key: Name of a column from cell attributes table that shall be used for fetching source and
                              sink groups. Usually this will a column containing cell cluster/group identities.
             sources: A list of group/clusters ids from `source_sink_key` column to be treated as sources. Sources are
@@ -1867,7 +1873,8 @@ class GraphDataStore(BaseDataStore):
                    more differentiated (or terminally differentiated) cell states.
             ss_vec: A vector that contains source sink values for each cell. If not provided then, this vector is
                     internally computed using the `sources` and `sinks` parameter. This vector should add up to 0 and
-                    should have negative values for source cells and positive values for sink cells.
+                    should have negative values for source cells and positive values for sink cells. A vector
+                    that does not add up to 0 raises a ValueError.
             min_max_norm_ptime: Whether to perform min-max normalization on the final pseudotime values so that values
                                 are in 0 to 1 range. (Default: True)
             random_seed: A random seed for svds (Default: 4444)
@@ -1877,6 +1884,7 @@ class GraphDataStore(BaseDataStore):
 
         """
 
+        from scipy.sparse.csgraph import connected_components
         from scipy.sparse.linalg import svds
 
         def inverse_degree(g):
@@ -1890,7 +1898,25 @@ class GraphDataStore(BaseDataStore):
             identity = csr_matrix((np.ones(n), (range(n), range(n))), shape=[n, n])
             return identity - g.dot(inv_deg)
 
-        def make_source_sink_vector(c, source, sink):
+        def largest_component(g):
+            n_components, component = connected_components(g, directed=False)
+            sizes = np.bincount(component, minlength=n_components)
+            if n_components <= 1:
+                return np.ones(g.shape[0], dtype=bool), sizes
+            # Of the components that share the largest size, keep the one that holds the lowest cell index
+            _, first_cell = np.unique(component, return_index=True)
+            largest = np.flatnonzero(sizes == sizes.max())
+            return component == largest[np.argmin(first_cell[largest])], sizes
+
+        def describe_sizes(sizes, limit=10):
+            counts = pd.Series(sizes).value_counts().sort_index(ascending=False)
+            parts = [
+                str(size) if n == 1 else f"{size} ({n} times)"
+                for size, n in counts.iloc[:limit].items()
+            ]
+            return ", ".join(parts) + (" and smaller" if len(counts) > limit else "")
+
+        def make_source_sink_vector(c, source, sink, cells):
             ss = list(source) + list(sink)
 
             r = np.zeros(c.shape[0])
@@ -1898,9 +1924,25 @@ class GraphDataStore(BaseDataStore):
             r[c.isin(source)] = -1
 
             n = c.isin(ss).sum()
+            if n == 0:
+                raise ValueError(
+                    f"No source cell and no sink cell is among the {cells}. `sources` and `sinks` should name "
+                    f"values that these cells have in the `source_sink_key` column."
+                )
+            if n == r.shape[0]:
+                if r.sum() != 0:
+                    raise ValueError(
+                        f"Each of the {cells} is a source or a sink ({int((r == -1).sum())} sources and "
+                        f"{int((r == 1).sum())} sinks), so no unlabelled cell is left to balance the source "
+                        f"and sink vector. Leave some cells unlabelled, or use as many source cells as sink cells."
+                    )
+                return r
             v = (0 - r.sum()) / (r.shape[0] - n)
             r[~c.isin(ss)] = v
             return r
+
+        def balance_tolerance(r):
+            return 1e-10 * max(1.0, float(np.abs(r).sum()))
 
         def pseudo_inverse(lap, k, rseed, r):
             random_state = np.random.RandomState(rseed)
@@ -1913,6 +1955,25 @@ class GraphDataStore(BaseDataStore):
             u, s, vt = svds(lap, k=k, which="SM", v0=v0)
             # Because the order of singular values is not guaranteed
             idx = np.argsort(s)
+            # The Laplacian of connected cells has exactly one zero singular value, and that one is left out
+            # below. The decomposition can return it as large as 1e-8. A second value at the level of
+            # rounding error would be divided by, and a smallest value above zero means that the zero one
+            # was not found. Both would give meaningless scores.
+            rounding_error = (
+                max(lap.shape) * np.finfo(s.dtype).eps * max(1.0, float(s.max()))
+            )
+            if s[idx[0]] > max(1e-8, rounding_error):
+                raise ValueError(
+                    f"The smallest singular value of the graph Laplacian is {s[idx[0]]:.3g}, but a value near "
+                    f"zero was expected. The decomposition did not find the smallest singular values, so "
+                    f"pseudotime cannot be calculated. Try another value of `n_singular_vals`."
+                )
+            if np.any(s[idx[1:]] <= rounding_error):
+                raise ValueError(
+                    f"{int((s <= rounding_error).sum())} singular values of the graph Laplacian are near "
+                    f"zero, but exactly one was expected for connected cells. Pseudotime cannot be calculated "
+                    f"from this graph."
+                )
             # Extracting the second smallest values
             s = s[idx][1:].T
             s = 1 / s
@@ -1947,6 +2008,31 @@ class GraphDataStore(BaseDataStore):
         if cell_idx.shape[0] != cell_idx.sum():
             graph = graph[cell_idx][:, cell_idx]
 
+        # Pseudotime is scored within one connected component: `scored` marks its cells among the selected ones
+        n_selected = graph.shape[0]
+        scored, component_sizes = largest_component(graph)
+        n_scored = int(scored.sum())
+        if n_scored == n_selected:
+            scored_cells = f"{n_scored} selected cells"
+        else:
+            scored_cells = f"{n_scored} cells in the largest connected component of the selected cells"
+            logger.warning(
+                f"The {n_selected} selected cells form {len(component_sizes)} connected components in the "
+                f"graph, with sizes: {describe_sizes(component_sizes)}. Pseudotime is scored on the largest "
+                f"component only. The other {n_selected - n_scored} selected cells get no pseudotime (NaN)."
+            )
+            graph = graph[scored][:, scored]
+        if n_scored < 4:
+            raise ValueError(
+                f"Pseudotime scoring needs at least 4 connected cells, but there are only {scored_cells}."
+            )
+        if n_singular_vals > n_scored - 1:
+            logger.warning(
+                f"Reducing `n_singular_vals` from {n_singular_vals} to {n_scored - 1}, because it has to be "
+                f"smaller than the number of scored cells ({n_scored})."
+            )
+            n_singular_vals = n_scored - 1
+
         if source_sink_key is None:
             if sources is not None or sinks is not None:
                 logger.warning(
@@ -1962,7 +2048,7 @@ class GraphDataStore(BaseDataStore):
                 ss_vec = np.ones(graph.shape[0])
             else:
                 clusts = pd.Series(
-                    self.cells.fetch(source_sink_key, key=cell_key)[cell_idx]
+                    self.cells.fetch(source_sink_key, key=cell_key)[cell_idx][scored]
                 )
                 if sources is None:
                     sources = []
@@ -1978,23 +2064,40 @@ class GraphDataStore(BaseDataStore):
                         raise ValueError(
                             "ERROR: Parameter `sinks` should be of 'list' type"
                         )
-                ss_vec = make_source_sink_vector(clusts, sources, sinks)
+                ss_vec = make_source_sink_vector(clusts, sources, sinks, scored_cells)
         else:
             if source_sink_key is not None:
                 logger.warning(
                     "Sources/sinks from `source_sink_key` will not be because custom vector `ss_vec` is "
                     "provided"
                 )
-            ss_vec = np.array(ss_vec)
-            if ss_vec.shape[0] != graph.shape[0]:
+            ss_vec = np.array(ss_vec, dtype=float).ravel()
+            if ss_vec.shape[0] != n_selected:
                 raise ValueError(
                     f"ERROR: Size mismatch between `ss_vec` ({ss_vec.shape[0]}) and "
-                    f"graph ({graph.shape[0]:})"
+                    f"graph ({n_selected})"
                 )
-            if ss_vec.sum() > 1e-10:
+            if not np.isfinite(ss_vec).all():
                 raise ValueError(
-                    f"ERROR: The sum of all the values in `ss_vec` should be zero. Here we test if the sum is less"
-                    f" 1e-10"
+                    "`ss_vec` holds NaN or infinite values. Each selected cell needs a finite value: negative "
+                    "for a source, positive for a sink."
+                )
+            if abs(ss_vec.sum()) > balance_tolerance(ss_vec):
+                raise ValueError(
+                    f"The values in `ss_vec` should sum to zero, but they sum to {ss_vec.sum():.6g}. A "
+                    f"deviation of up to {balance_tolerance(ss_vec):.3g} is accepted for these values."
+                )
+            if n_scored != n_selected:
+                ss_vec = ss_vec[scored]
+                if abs(ss_vec.sum()) > balance_tolerance(ss_vec):
+                    logger.warning(
+                        f"The values of `ss_vec` for the {scored_cells} sum to {ss_vec.sum():.6g}, not to "
+                        f"zero. Scoring continues, because the pseudo-inverse centers the vector."
+                    )
+            if ss_vec.min() == ss_vec.max():
+                raise ValueError(
+                    f"`ss_vec` has the same value ({ss_vec[0]:.6g}) for each of the {scored_cells}, so it "
+                    f"marks no source and no sink among them."
                 )
 
         ss_vec = ss_vec.reshape(-1, 1)
@@ -2009,6 +2112,10 @@ class GraphDataStore(BaseDataStore):
             # noinspection PyArgumentList
             ptime = ptime - ptime.min()
             ptime = ptime / ptime.max()
+        if n_scored != n_selected:
+            scored_ptime = ptime
+            ptime = np.full(n_selected, np.nan)
+            ptime[scored] = scored_ptime
 
         self.cells.insert(
             self._col_renamer(from_assay, subset_cell_key, label),

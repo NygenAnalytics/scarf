@@ -457,7 +457,8 @@ class DataStore(MappingDatastore):
                         the cell metadata table. (Default value: 'I')
             feat_key:
             pseudotime_key: Required parameter. This has to be a column name from cell metadata table. This column
-                            contains values for pseudotime ordering of the cells.
+                            contains values for pseudotime ordering of the cells. Cells without a value (NaN)
+                            are left out of the test.
             min_cells: Minimum number of cells where a gene should have non-zero value to be considered for test.
                        (Default: 10)
             gene_batch_size: Number of genes to be loaded in memory at a time. (Default value: 50).
@@ -531,7 +532,8 @@ class DataStore(MappingDatastore):
             feat_key: To use only a subset of features, provide the name of a boolean column in the feature
                       metadata/attribute table. Default value: The cell key that was used to generate the latest graph)
             pseudotime_key: Required parameter. This has to be a column name from cell attribute table. This
-                            column contains values for pseudotime ordering of the cells.
+                            column contains values for pseudotime ordering of the cells. Cells without a value
+                            (NaN) are left out of the aggregation.
             cluster_label: Required parameter. Name of the column under which the feature cluster identity will be
                            saved in the feature attribute table.
             min_exp: Features with mean normalized expression than this value are dropped and hence not assigned
@@ -2016,7 +2018,8 @@ class DataStore(MappingDatastore):
         cell_ordering = assay.cells.fetch(pseudotime_key, key=cell_key)
         # noinspection PyProtectedMember
         cell_idx, feat_idx = assay._get_cell_feat_idx(cell_key, feat_key)
-        hashes = [hash(tuple(x)) for x in (cell_idx, feat_idx, cell_ordering)]
+        # noinspection PyProtectedMember
+        hashes = assay._aggregated_ordering_hashes(cell_idx, feat_idx, cell_ordering)
         location = f"aggregated_{cell_key}_{feat_key}_{pseudotime_key}"
         if location not in assay.z:
             raise KeyError(
@@ -2044,6 +2047,14 @@ class DataStore(MappingDatastore):
         da = da.compute()[idx]
 
         ordering = assay.cells.fetch(pseudotime_key, key=cell_key)
+        # The aggregated values leave out the cells without a pseudotime value, so the bar does too
+        without_value = pd.isna(ordering)
+        if without_value.any():
+            logger.info(
+                f"{int(without_value.sum())} of the {ordering.shape[0]} cells of cell key '{cell_key}' have no "
+                f"value (NaN) in '{pseudotime_key}' and are not shown."
+            )
+            ordering = ordering[~without_value]
 
         plot_annotated_heatmap(
             df=da,

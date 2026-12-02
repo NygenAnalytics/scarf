@@ -330,6 +330,31 @@ class Assay:
         return hash(tuple([hash(tuple(cell_idx)), hash(tuple(feat_idx))]))
 
     @staticmethod
+    def _aggregated_ordering_hashes(
+        cell_idx: np.ndarray, feat_idx: np.ndarray, cell_ordering: np.ndarray
+    ) -> list[int]:
+        """Hashes of the cells, the features and the cell ordering that
+        aggregated values were calculated from.
+
+        Args:
+            cell_idx: Cell row indices
+            feat_idx: Feature row indices
+            cell_ordering: Ordering value of each cell. NaN marks a cell without a value.
+
+        Returns: A list of three hashes
+        """
+        unordered = pd.isna(cell_ordering)
+        if unordered.any():
+            # The hash of NaN differs from one object to the next, so the cells without a value are
+            # hashed by their positions.
+            ordering_hash = hash(
+                (tuple(cell_ordering[~unordered]), tuple(np.flatnonzero(unordered)))
+            )
+        else:
+            ordering_hash = hash(tuple(cell_ordering))
+        return [hash(tuple(cell_idx)), hash(tuple(feat_idx)), ordering_hash]
+
+    @staticmethod
     def _get_summary_stats_loc(cell_key: str) -> Tuple[str, str]:
         """A convenience method that returns the location of feature-wise
         summary statistics Currently summaries are stored under pattern:
@@ -611,7 +636,20 @@ class Assay:
 
         cell_ordering = self.cells.fetch(ordering_key, key=cell_key)
         cell_idx, feat_idx = self._get_cell_feat_idx(cell_key, feat_key)
-        hashes = [hash(tuple(x)) for x in (cell_idx, feat_idx, cell_ordering)]
+        hashes = self._aggregated_ordering_hashes(cell_idx, feat_idx, cell_ordering)
+        # A cell without an ordering value has no place along the ordering. Sorting would put it last.
+        ordered = ~pd.isna(cell_ordering)
+        n_unordered = int((~ordered).sum())
+        if n_unordered == cell_ordering.shape[0]:
+            raise ValueError(
+                f"None of the {cell_ordering.shape[0]} cells of cell key '{cell_key}' has a value in "
+                f"'{ordering_key}', so the cells cannot be ordered."
+            )
+        if n_unordered > 0:
+            logger.warning(
+                f"{n_unordered} of the {cell_ordering.shape[0]} cells of cell key '{cell_key}' have no value "
+                f"(NaN) in '{ordering_key}'. These cells are left out of the aggregation."
+            )
         params = {
             "min_exp": min_exp,
             "window_size": window_size,
@@ -642,6 +680,8 @@ class Assay:
                 (feat_idx.shape[0], chunk_size),
             )
             ordering_idx = np.argsort(cell_ordering)
+            if n_unordered > 0:
+                ordering_idx = ordering_idx[ordered[ordering_idx]]
             feat_idx = []
             valid_feats = []
             s = 0
@@ -653,6 +693,8 @@ class Assay:
                 True,
                 **norm_params,
             ):
+                if n_unordered > 0:
+                    df = df[ordered]
                 valid_feats.extend(list((df.mean() > min_exp).values))
                 feat_idx.extend(list(df.columns))
                 if smoothen:
