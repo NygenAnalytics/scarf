@@ -367,6 +367,22 @@ def test_named_index_stored_as_a_group_gives_the_ids(write_h5ad, import_h5ad):
     assert sorted(store["cellData"].keys()) == ["I", "ids", "names", "score"]
 
 
+def test_index_name_recorded_as_a_byte_string_gives_the_ids(write_h5ad, import_h5ad):
+    """Writers other than anndata may store the attribute as fixed-length text."""
+    obs, var = named_index_tables()
+    path = write_h5ad(sp.csr_matrix(make_counts(N_INDEXED_CELLS)), obs=obs, var=var)
+    with h5py.File(path, "a") as h5:
+        for table, name in [("obs", b"barcode"), ("var", b"gene_id")]:
+            del h5[table].attrs["_index"]
+            h5[table].attrs["_index"] = np.bytes_(name)
+            assert isinstance(h5[table].attrs["_index"], bytes)
+
+    store = import_h5ad(path)
+
+    assert store["cellData/ids"][:].tolist() == BARCODES
+    assert store["RNA/featureData/ids"][:].tolist() == GENE_IDS
+
+
 def test_explicit_ids_key_wins_over_the_named_index(write_h5ad, import_h5ad):
     obs, var = named_index_tables()
     sample_ids = [f"sample-{i}" for i in range(N_INDEXED_CELLS)]

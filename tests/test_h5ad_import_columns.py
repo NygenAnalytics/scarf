@@ -334,6 +334,20 @@ def test_group_columns_that_cannot_be_decoded_are_skipped_with_a_warning(
         values=np.zeros((N_CELLS, 2)),
         mask=np.zeros((N_CELLS, 2), dtype=bool),
     )
+    add_group_column(
+        path,
+        "obs",
+        "complex_values",
+        values=np.zeros(N_CELLS, dtype="complex64"),
+        mask=np.zeros(N_CELLS, dtype=bool),
+    )
+    add_group_column(
+        path,
+        "obs",
+        "fractional_codes",
+        codes=np.array([0.0, 1.0] * 6),
+        categories=np.array([b"a", b"b"]),
+    )
 
     cells = import_h5ad(path)["cellData"]
 
@@ -345,6 +359,8 @@ def test_group_columns_that_cannot_be_decoded_are_skipped_with_a_warning(
         "too_few_codes": f"{N_CELLS - 1} values, expected {N_CELLS}",
         "mask_too_short": "mask",
         "two_dim_values": f"shape ({N_CELLS}, 2)",
+        "complex_values": "dtype complex64",
+        "fractional_codes": "dtype float64, expected integers",
     }
     for name, reason in expected_reasons.items():
         messages = [message for message in scarf_warnings if f"'{name}'" in message]
@@ -388,6 +404,25 @@ def test_feature_names_from_a_categorical_column_keep_their_dtype(
     assert sorted(features.keys()) == ["I", "ids", "names"]
     assert features["names"][:].tolist() == ["A", "B", "A", "C", "B", "A"]
     assert features["names"].dtype == np.dtype("<U4")
+
+
+def test_feature_name_codes_past_the_categories_give_numbered_names(
+    write_h5ad, import_h5ad, scarf_warnings
+):
+    """Pins the fallback that feature names have had since 0.32.3."""
+    path = write_h5ad(make_counts())
+    add_group_column(
+        path,
+        "var",
+        "gene_short_name",
+        codes=np.array([0, 1, 2, 0, 1, 0], dtype="int8"),
+        categories=np.array([b"A", b"B"]),
+    )
+
+    features = import_h5ad(path)["RNA/featureData"]
+
+    assert features["names"][:].tolist() == [f"feature_{i}" for i in range(N_FEATURES)]
+    assert [m for m in scarf_warnings if "Failed to decode categorical data" in m]
 
 
 def test_missing_feature_name_falls_back_to_the_feature_id(write_h5ad, import_h5ad):

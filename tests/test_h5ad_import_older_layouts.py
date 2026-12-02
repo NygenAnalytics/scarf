@@ -30,9 +30,13 @@ def write_category_lookup_file(write_h5ad, cluster_codes):
     with h5py.File(path, "a") as h5:
         obs, var = h5["obs"], h5["var"]
         obs.create_dataset("cluster", data=np.array(cluster_codes, dtype="int8"))
-        obs.create_group("__categories").create_dataset(
+        obs_categories = obs.create_group("__categories")
+        obs_categories.create_dataset(
             "cluster", data=np.array([b"alpha", b"beta", b"gamma"], dtype=vlen_bytes)
         )
+        # Code 5 has no category, so the column keeps its codes.
+        obs.create_dataset("phase", data=np.array([0, 5, 1] * 4, dtype="int8"))
+        obs_categories.create_dataset("phase", data=np.array([b"G1", b"S"]))
         obs.create_dataset("louvain", data=np.array([2, 1, 0] * 4, dtype="int8"))
         h5.require_group("uns").create_dataset(
             "louvain_categories", data=np.array([b"k0", b"k1", b"k2"], dtype="S2")
@@ -59,9 +63,11 @@ def test_category_lookups_import_to_the_same_columns(
     store = import_h5ad(path)
 
     cells, features = store["cellData"], store["RNA/featureData"]
-    assert sorted(cells.keys()) == ["I", "cluster", "ids", "louvain", "names"]
+    assert sorted(cells.keys()) == ["I", "cluster", "ids", "louvain", "names", "phase"]
     assert cells["cluster"].dtype == np.dtype("<U5")
     assert cells["cluster"][:].tolist() == ["alpha", "beta", "gamma"] * 4
+    assert cells["phase"].dtype == np.dtype("int8")
+    assert cells["phase"][:].tolist() == [0, 5, 1] * 4
     assert cells["louvain"].dtype == np.dtype("<U2")
     assert cells["louvain"][:].tolist() == ["k2", "k1", "k0"] * 4
     assert sorted(features.keys()) == ["I", "biotype", "ids", "names"]

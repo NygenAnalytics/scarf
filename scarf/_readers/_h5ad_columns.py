@@ -18,10 +18,8 @@ def is_nullable(node: h5py.Group | h5py.Dataset) -> bool:
     return isinstance(node, h5py.Group) and NULLABLE_KEYS.issubset(node.keys())
 
 
-def index_key(table: h5py.Group | h5py.Dataset) -> str | None:
+def index_key(table: h5py.Group) -> str | None:
     """Returns the dataframe index name that AnnData records in `_index`."""
-    if not isinstance(table, h5py.Group):
-        return None
     value = table.attrs.get("_index")
     if isinstance(value, bytes):
         return value.decode("utf-8")
