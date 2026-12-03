@@ -439,8 +439,6 @@ class GraphDataStore(BaseDataStore):
         latest_feat_key = self.zw[from_assay].attrs["latest_feat_key"]
         normed_loc = f"{from_assay}/normed__{latest_cell_key}__{latest_feat_key}"
         reduction_loc = self.zw[normed_loc].attrs["latest_reduction"]
-        if "reduction" not in self.zw[reduction_loc]:
-            raise ValueError(f"ERROR: PCA Reduction not found in {reduction_loc}")
         latest_ann = self.zw[reduction_loc].attrs["latest_ann"]
         ann_loc = self.zw[latest_ann]
         latest_knn = ann_loc.attrs["latest_knn"]

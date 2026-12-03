@@ -2164,23 +2164,28 @@ class DataStore(MappingDatastore):
         res_label: str = "leiden_cluster",
         from_assay: Optional[str] = None,
         knn_loc: Optional[str] = None,
-    ) -> Optional[np.ndarray]:
+    ) -> np.ndarray:
         """Calculate modified silhouette scores for evaluating cluster separation.
 
-        This implements a graph-based silhouette score that measures how similar cells
-        are to their own cluster compared to the nearest neighboring cluster.
+        The score of a cluster compares how far its cells are from each other with how
+        far they are from the cells of the nearest other cluster, in the reduced
+        dimensions that the KNN graph was made from.
 
         Args:
             use_latest_knn: Whether to use most recent KNN graph (default: True)
-            res_label: Column name containing cluster labels (default: "leiden_cluster")
-            from_assay: Name of assay to use if not using latest KNN (default: None)
+            res_label: Label of the clustering. The cluster labels are read from the cell
+                metadata column `<assay>_<res_label>` (default: "leiden_cluster")
+            from_assay: Name of the assay whose most recent KNN graph is used. It is ignored when
+                `knn_loc` is given, because the location names the assay (default: None)
             knn_loc: Location of KNN graph if not using latest (default: None)
 
         Returns:
-            numpy array of silhouette scores for each cluster, or None if computation fails
+            numpy array of silhouette scores, one for each cluster in the sorted order of the
+            cluster labels
 
         Raises:
-            ValueError: If using custom KNN graph but required parameters are missing
+            ValueError: If `knn_loc` is not the location of a KNN graph, or the cluster labels
+                are missing or hold fewer than two clusters
 
         Notes:
             Scores range from -1 to 1:
@@ -2192,18 +2197,10 @@ class DataStore(MappingDatastore):
             NaN values indicate clusters that couldn't be scored due to size constraints.
         """
 
-        def compute_graph_feats(knn_loc: str):
-            k = knn_loc.rsplit("/", 1)[-1].split("__")[-1]
-            dims = knn_loc.rsplit("/", 2)[0].split("__")[-2]
-            feat_key = knn_loc.split("/")[1].split("__")[-1]
-            return k, dims, feat_key
-
-        if from_assay is None:
-            from_assay = self._load_default_assay()
-
         if use_latest_knn and knn_loc is None:
+            if from_assay is None:
+                from_assay = self._load_default_assay()
             knn_loc = self._get_latest_knn_loc(from_assay)
-            k, dims, feat_key = compute_graph_feats(knn_loc)
             logger.info(
                 f"Using the latest knn graph at location: {knn_loc} for assay: {from_assay}"
             )
@@ -2213,35 +2210,73 @@ class DataStore(MappingDatastore):
                 raise ValueError("Please provide values for the KNN graph location.")
             if knn_loc not in self.zw:
                 raise ValueError(f"Could not find the knn graph at location: {knn_loc}")
-            k, dims, feat_key = compute_graph_feats(knn_loc)
-            from_assay = knn_loc.split("/")[0]
             logger.info(f"Using the knn graph at location: {knn_loc}")
 
-        from ..metrics import knn_to_csr_matrix, silhouette_scoring
+        from ..metrics import silhouette_scoring
 
-        isHarmonized = self.zw[knn_loc.rsplit("/", 1)[0]].attrs["isHarmonized"]
+        # The location of a KNN graph names every setting the graph was made with
+        levels = knn_loc.split("/")
+        if len(levels) != 5 or [x.split("__")[0] for x in levels[1:]] != [
+            "normed",
+            "reduction",
+            "ann",
+            "knn",
+        ]:
+            raise ValueError(
+                f"`knn_loc` is not the location of a KNN graph: {knn_loc}. A KNN graph is stored at "
+                "<assay>/normed__<cell key>__<feature key>/reduction__<method>__<dims>__<cell key>/"
+                "ann__<metric>__<efc>__<ef>__<m>__<random state>/knn__<k>"
+            )
+        from_assay = levels[0]
+        normed_loc = f"{from_assay}/{levels[1]}"
+        reduction_loc = f"{normed_loc}/{levels[2]}"
+        ann_loc = f"{reduction_loc}/{levels[3]}"
+        cell_key, feat_key = levels[1].split("__", 2)[1:]
+        reduction_method, dims, pca_cell_key = levels[2].split("__", 3)[1:]
+        ann_metric, ann_efc, ann_ef, ann_m, rand_state = levels[3].split("__")[1:]
+        k = levels[4].split("__")[1]
+
+        isHarmonized = self.zw[ann_loc].attrs["isHarmonized"]
 
         batches = None
         if isHarmonized:
-            batches = self.zw[knn_loc.rsplit("/", 2)[0] + "/harmonizedData"].attrs[
-                "batches"
-            ]
+            batches = self.zw[reduction_loc + "/harmonizedData"].attrs["batches"]
 
+        # make_graph marks the graph it returns as the latest one of its feature
+        # key. Scoring a graph should not change which graph later steps use.
+        latest = [
+            (loc, name, self.zw[loc].attrs[name])
+            for loc, name in (
+                (normed_loc, "latest_reduction"),
+                (reduction_loc, "latest_ann"),
+                (ann_loc, "latest_knn"),
+            )
+        ]
         ann_obj = self.make_graph(
+            from_assay=from_assay,
+            cell_key=cell_key,
             feat_key=feat_key,
-            dims=dims,
-            k=k,
+            pca_cell_key=pca_cell_key,
+            reduction_method=reduction_method,
+            dims=int(dims),
+            k=int(k),
+            ann_metric=ann_metric,
+            ann_efc=int(ann_efc),
+            ann_ef=int(ann_ef),
+            ann_m=int(ann_m),
+            rand_state=int(rand_state),
+            update_keys=False,
             return_ann_object=True,
             harmonize=isHarmonized,
             batch_columns=batches,
         )
+        for loc, name, value in latest:
+            self.zw[loc].attrs[name] = value
 
-        graph = knn_to_csr_matrix(self.z[knn_loc].indices, self.z[knn_loc].distances)
-        hvg_data = self.z[knn_loc.rsplit("/", 3)[0] + "/data"]
-        scores = silhouette_scoring(
-            self, ann_obj, graph, hvg_data, from_assay, res_label
+        hvg_data = self.z[normed_loc + "/data"]
+        return silhouette_scoring(
+            self, ann_obj, hvg_data, from_assay, res_label, cell_key
         )
-        return scores
 
     def metric_integration(
         self, batch_labels: List[str], metric: Literal["ari", "nmi"] = "ari"
