@@ -6,12 +6,11 @@ Run from the repository root, or through `make -C docs execute`:
 
 Every selected notebook of `docs/source/vignettes/` is submitted at once. A
 notebook that ran without errors replaces its source file, with its outputs,
-the time of the run, the commit of the code and a fingerprint of the cells
-that ran in its metadata. A notebook that failed is left as it was.
+the time of the run and a fingerprint of the code that ran in its metadata.
+A notebook that failed is left as it was.
 """
 
 import json
-import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -74,7 +73,7 @@ def execute_notebook(source: str) -> str:
     from nbclient import NotebookClient
 
     notebook = nbformat.reads(source, as_version=4)
-    for key in ("executed_at", "executed_code_sha256", "scarf_commit"):
+    for key in ("executed_at", "executed_code_sha256"):
         notebook.metadata.pop(key, None)
     for cell in notebook.cells:
         if cell.cell_type == "code":
@@ -97,15 +96,6 @@ def main(pages: str) -> None:
     paths = list(dict.fromkeys(notebook_path(name) for name in pages.split()))
     if not paths:
         raise ValueError("Name the tutorials to execute, for example --pages 'mnist'")
-    # The containers run the scarf package of this working tree. Its commit,
-    # marked dirty when the tree has uncommitted changes, goes into each notebook.
-    commit = subprocess.run(
-        ["git", "describe", "--tags", "--always", "--dirty"],
-        cwd=DOCS_ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
     submitted = []
     for path in paths:
         source = path.read_text()
@@ -122,7 +112,6 @@ def main(pages: str) -> None:
             if code_fingerprint(notebook) != fingerprint:
                 raise ValueError("The executed code differs from the submitted code")
             notebook["metadata"]["executed_code_sha256"] = fingerprint
-            notebook["metadata"]["scarf_commit"] = commit
             validate_execution(notebook, path.stem)
             if path.read_text() != source:
                 raise ValueError(
