@@ -8,7 +8,6 @@ comment:
 
 ignore:
   - "scarf/tests/*"
-  - "setup.py"
 
 github_checks: false
 

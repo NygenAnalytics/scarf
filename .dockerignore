@@ -4,16 +4,14 @@
 !.python-version
 !LICENSE
 !THIRD_PARTY_NOTICES.md
-!licenses/*.txt
 !pyproject.toml
 !pypi_README.rst
 !requirements.txt
 !requirements_extra.txt
 !requirements_harmony.txt
 !requirements_leiden.txt
-!setup.py
+!requirements_tsne.txt
 !uv.lock
-!bin/sgtsne
 !scarf/**/*.py
 scarf/tests
 scarf/_version.py

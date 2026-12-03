@@ -1,4 +1,3 @@
-import os
 from typing import Generator, Tuple, List, Dict, Union, Callable, Optional
 
 import numpy as np
@@ -14,7 +13,6 @@ from ..utils import (
     clean_array,
     tqdmbar,
     controlled_compute,
-    system_call,
 )
 from ..writers import create_zarr_dataset
 
@@ -583,7 +581,6 @@ class MappingDatastore(GraphDataStore):
         early_iter: int = 200,
         alpha: int = 10,
         box_h: float = 0.7,
-        temp_file_loc: str = ".",
         verbose: bool = True,
         ini_embed_with: str = "kmeans",
         label: str = "unified_tSNE",
@@ -591,6 +588,9 @@ class MappingDatastore(GraphDataStore):
         """Calculates the tSNE embedding for graph obtained using
         ``load_unified_graph``. The loaded graph is processed the same way as
         the graph as in ``run_tsne``.
+
+        This needs the optional `sgtsnepi` package, which can be installed with:
+        pip install scarf[tsne]
 
         Args:
             target_names: Names of target datasets to be included in the unified tSNE.
@@ -608,9 +608,8 @@ class MappingDatastore(GraphDataStore):
             alpha: Early exaggeration multiplier. (Default value: 10)
             box_h: Grid side length (accuracy control). Lower values might drastically slow down
                    the algorithm (Default value: 0.7)
-            temp_file_loc: Location of temporary file. By default, these files will be created in the current working
-                           directory. These files are deleted before the method returns.
-            verbose: If True (default) then the full log from SGtSNEpi algorithm is shown.
+            verbose: If True (default) then `sgtsnepi` writes its log to the standard output. If False, the log is
+                     discarded.
             ini_embed_with: Initial embedding coordinates for the cells in cell_key. Should have the same number of
                             columns as tsne_dims. If not value is provided then the initial embedding is obtained using
                             `get_ini_embed`.
@@ -618,10 +617,18 @@ class MappingDatastore(GraphDataStore):
 
         Returns:
         """
-        from uuid import uuid4
-        from ..knn_utils import export_knn_to_mtx
-        from pathlib import Path
+        from ..tsne import require_sgtsnepi, run_sgtsne, sgtsne_settings
 
+        # A missing package or a wrong setting stops the run before the graph is loaded.
+        require_sgtsnepi()
+        settings = sgtsne_settings(
+            tsne_dims=2,
+            lambda_scale=lambda_scale,
+            max_iter=max_iter,
+            early_iter=early_iter,
+            alpha=alpha,
+            box_h=box_h,
+        )
         if from_assay is None:
             from_assay = self._defaultAssay
         if feat_key is None:
@@ -637,27 +644,8 @@ class MappingDatastore(GraphDataStore):
         ini_embed = self._get_uni_ini_embed(
             from_assay, cell_key, feat_key, graph, ini_embed_with, n_cells[0]
         )
-
-        uid = str(uuid4())
-        ini_emb_fn = Path(temp_file_loc, f"{uid}.txt").resolve()
-        with open(ini_emb_fn, "w") as h:
-            h.write("\n".join(map(str, ini_embed.flatten())))
-        del ini_embed
-        knn_mtx_fn = Path(temp_file_loc, f"{uid}.mtx").resolve()
-        export_knn_to_mtx(str(knn_mtx_fn), graph)
-        out_fn = Path(temp_file_loc, f"{uid}_output.txt").resolve()
-        cmd = (
-            f"sgtsne -m {max_iter} -l {lambda_scale} -d {2} -e {early_iter} -p 1 -a {alpha}"
-            f" -h {box_h} -i {ini_emb_fn} -o {out_fn} {knn_mtx_fn}"
-        )
-        if verbose:
-            system_call(cmd)
-        else:
-            os.system(cmd)
-        t = pd.read_csv(out_fn, header=None, sep=" ")[[0, 1]].values
+        t = run_sgtsne(graph, ini_embed, settings, verbose=verbose)
         self._save_embedding(from_assay, cell_key, label, t, n_cells, target_names)
-        for fn in [out_fn, knn_mtx_fn, ini_emb_fn]:
-            Path.unlink(fn)
         return None
 
     def plot_unified_layout(

@@ -1720,6 +1720,15 @@ wheels = [
 ]
 
 [[package]]
+name = "nextprod"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e6/1a/d1fff6df6d7b24e4009d50428eb56855c5b7dcb50fe46d803ee6726095dc/nextprod-1.0.tar.gz", hash = "sha256:1c0eff048c819da613bff18fd3786763af776b75b36516b9a6e1843c2d598538", size = 1956, upload-time = "2019-09-11T01:31:33.412Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a6/df/24a79fbc8dd7aeeadfec1bcee3405810c9e6a3c1bb216a152bdab58fde8f/nextprod-1.0-py3-none-any.whl", hash = "sha256:a4e1199486ead04c75bc31a0030157c22d9c6870936f4e3e16a872cb55a21624", size = 2289, upload-time = "2019-09-11T01:31:30.791Z" },
+]
+
+[[package]]
 name = "numba"
 version = "0.68.1"
 source = { registry = "https://pypi.org/simple" }
@@ -2623,6 +2632,9 @@ harmony = [
 leiden = [
     { name = "leidenalg" },
 ]
+tsne = [
+    { name = "sgtsnepi" },
+]
 
 [package.dev-dependencies]
 docs = [
@@ -2677,6 +2689,7 @@ requires-dist = [
     { name = "scikit-network", specifier = ">=0.33.2" },
     { name = "scipy", specifier = ">=1.16.2" },
     { name = "seaborn", marker = "extra == 'extra'" },
+    { name = "sgtsnepi", marker = "extra == 'tsne'", specifier = ">=0.7" },
     { name = "statsmodels" },
     { name = "threadpoolctl" },
     { name = "tqdm" },
@@ -2684,7 +2697,7 @@ requires-dist = [
     { name = "zarr", specifier = ">=2.16.0,<3" },
     { name = "zstandard", specifier = ">=0.22.0" },
 ]
-provides-extras = ["extra", "harmony", "leiden"]
+provides-extras = ["extra", "harmony", "leiden", "tsne"]
 
 [package.metadata.requires-dev]
 docs = [
@@ -2888,6 +2901,27 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/24/34/b13340d5b4793ad5cd80118e0ebd484ac70250069110746da8026c34768c/session_info2-0.4.2.tar.gz", hash = "sha256:d85d730621d6f75df60e15dad21258f2750f04c0c0ee5958a7bf92342c039d76", size = 25385, upload-time = "2026-08-04T09:02:04.087Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/9b/41/b5af3c12d874fcbdb45abd67500aff8030de0d350a5d6163da45378609c4/session_info2-0.4.2-py3-none-any.whl", hash = "sha256:dbf5f58769115651fad28e8ffc930b6a848a629a242ce2ecd730d12f5e3e9315", size = 17665, upload-time = "2026-08-04T09:02:02.9Z" },
+]
+
+[[package]]
+name = "sgtsnepi"
+version = "0.7"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nextprod" },
+    { name = "numpy" },
+    { name = "scipy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e0/a2/8f9e5d8b1101938df1c6561a030f8f98233d07d15259acb90fa2afdf06b1/sgtsnepi-0.7.tar.gz", hash = "sha256:0dc99efd6be934a466e247ceb1aa6ec73bdd2062d15dce078af546cffe7faf9c", size = 17270990, upload-time = "2026-08-22T20:11:30.749Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6f/db/49515ac9844b937f5c8e4bfeb9cc19f2cbe1fe938c9a273ab839fd103df8/sgtsnepi-0.7-cp312-cp312-macosx_26_0_arm64.whl", hash = "sha256:74ac6386c88d5dd67b9337d6d23d177f06f3c0d06cdf05ed0ec2e0d7bc964627", size = 874573, upload-time = "2026-08-22T20:11:16.745Z" },
+    { url = "https://files.pythonhosted.org/packages/77/22/69fa6ff895fed068175f8850ee2b5b2dbe1072e4eae772ad0702510258ab/sgtsnepi-0.7-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:42a0f4aaddca4022095a8ed3f1c955a12736c49b26c9aad9e3b12893ba659547", size = 1543168, upload-time = "2026-08-22T20:11:18.032Z" },
+    { url = "https://files.pythonhosted.org/packages/2a/65/898ba46609c68141cfd211ed530800712d9204ee3ae3960258098438e35a/sgtsnepi-0.7-cp313-cp313-macosx_26_0_arm64.whl", hash = "sha256:6be89d8a7cc324e93b714d5c6d353611a1ba24d36ad23d77383305f7b635b1d1", size = 874585, upload-time = "2026-08-22T20:11:19.902Z" },
+    { url = "https://files.pythonhosted.org/packages/e5/7e/15cbe3aed594d16c3c84d5fb0a81b9fcef63cb19c0796bba7d5b4d0360ce/sgtsnepi-0.7-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:633262d2b20478c600d04a5283842d83a6e937da7128aac05bccd0e308226f8e", size = 1543210, upload-time = "2026-08-22T20:11:21.135Z" },
+    { url = "https://files.pythonhosted.org/packages/31/44/795e636b00900b35ffeb6d76aeb3bfd89daffd60933d7bdc61219b277bcb/sgtsnepi-0.7-cp314-cp314-macosx_26_0_arm64.whl", hash = "sha256:7a85efed4b1b5e2eecc72ba0b3e93e7ad111c2221c101bed31a5d43b0830a7e1", size = 874712, upload-time = "2026-08-22T20:11:22.426Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/7e/08602fd47785640a81ebe65a1fe67190989b91d5b970341ee48e9c39536a/sgtsnepi-0.7-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:7f57fccc0ef85bf328cee49480b8cea48720cee975e26bc03464e57e1df37444", size = 1543406, upload-time = "2026-08-22T20:11:23.749Z" },
+    { url = "https://files.pythonhosted.org/packages/97/73/ffe02913ef3363e628200926409eac0f0ea3145f606b9ed68cf8ae7f8d13/sgtsnepi-0.7-cp314-cp314t-macosx_26_0_arm64.whl", hash = "sha256:cc755a81fd9de543ee2c871d4bbcdd766c3d82eb47ea73a2ebadae14cc4b8c27", size = 879062, upload-time = "2026-08-22T20:11:25.242Z" },
+    { url = "https://files.pythonhosted.org/packages/be/fc/b2d8f3e659cbf6d20b1886bf8dd48f4c459f6d9e7e0082b0dd593233bec2/sgtsnepi-0.7-cp314-cp314t-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:d952772abd749ebfaa4d81efdb97551a37230d0c29fe2f4c7bc35676d8604661", size = 1544745, upload-time = "2026-08-22T20:11:26.505Z" },
 ]
 
 [[package]]

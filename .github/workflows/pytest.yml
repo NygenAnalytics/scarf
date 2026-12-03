@@ -37,7 +37,7 @@ jobs:
         python-version: ${{ matrix.python-version }}
         version: "0.13.5"
     - name: Install dependencies
-      run: uv sync --locked --group test --extra extra --extra harmony --extra leiden
+      run: uv sync --locked --group test --extra extra --extra harmony --extra leiden --extra tsne
     - name: Test with pytest
       run: |
         pytest_args=(--shard "${{ matrix.shard }}/3")
