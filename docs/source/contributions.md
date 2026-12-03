@@ -17,7 +17,7 @@ cd scarf
 uv sync --locked --group test --group docs --extra extra --extra harmony --extra leiden --extra tsne
 ```
 
-`uv sync --locked` installs the exact versions in `uv.lock`, which are the versions that the tests run with. The version ranges that the published package declares are in `requirements.txt` and in one `requirements_<extra>.txt` file for each extra. The setup compiles hnswlib and pcst-fast, so the machine needs a C++ compiler.
+`uv sync --locked` installs the exact versions in `uv.lock`, which are the versions that the tests run with. The version ranges that the published package declares are in `pyproject.toml`: `dependencies` for the default installation and `optional-dependencies` for each extra. The setup compiles hnswlib and pcst-fast, so the machine needs a C++ compiler.
 
 ## Run the tests
 

@@ -5,7 +5,6 @@
     - controlled_compute: performs computation with Dask
     - rescale_array: performs edge trimming on values of the input vector
     - show_progress: performs computation with Dask and shows progress bar
-    - system_call: executes a command in the underlying operative system
     - rolling_window: applies rolling window mean over a vector
 """
 
@@ -25,7 +24,6 @@ __all__ = [
     "tqdm_params",
     "set_verbosity",
     "get_log_level",
-    "system_call",
     "rescale_array",
     "clean_array",
     "load_zarr",
@@ -217,22 +215,6 @@ def show_dask_progress(arr: Array, msg: Optional[str] = None, nthreads: int = 1)
     with TqdmCallback(desc=msg, **params):
         res = controlled_compute(arr, nthreads)
     return res
-
-
-def system_call(command):
-    """Executes a command in the underlying operative system."""
-    import shlex
-    import subprocess
-
-    process = subprocess.Popen(shlex.split(command), stdout=subprocess.PIPE)
-    while True:
-        output = process.stdout.readline()  # type: ignore
-        if process.poll() is not None:
-            break
-        if output:
-            logger.info(output.strip())
-    process.poll()
-    return None
 
 
 @jit(nopython=True)

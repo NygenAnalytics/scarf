@@ -2,7 +2,7 @@
 `CyteArc <https://github.com/NygenAnalytics/CyteArc>`_ supersedes most of Scarf's
 memory-efficient analysis capabilities and provides a fast way to work with remote files.
 
-|PyPI| |Docs| |Tests| |Coverage| |Downloads| |Slack|
+|PyPI| |Docs| |Tests| |Coverage| |Downloads|
 
 `Installation`_ | `Documentation`_ | `Tutorials`_ | `Research-Article`_
 
@@ -18,8 +18,6 @@ memory-efficient analysis capabilities and provides a fast way to work with remo
              :target: https://codecov.io/gh/NygenAnalytics/scarf
 .. |Downloads| image:: https://pepy.tech/badge/scarf
               :target: https://pepy.tech/project/scarf
-.. |Slack| image:: https://img.shields.io/badge/Slack-4A154B?style=for-the-badge&logo=slack&logoColor=white
-          :target: https://scarf-group.slack.com/archives/C0418C7RXU4
 
 .. |IMG1| image:: https://raw.githubusercontent.com/NygenAnalytics/scarf/master/docs/source/logo_wide.png
          :target: https://github.com/NygenAnalytics/scarf
