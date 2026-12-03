@@ -12,6 +12,15 @@ from ..utils import clean_array, show_dask_progress, tqdmbar
 from ..writers import create_zarr_dataset
 from .base_datastore import BaseDataStore
 
+# The `make_graph` settings that the stored result of each reduction method
+# depends on, with their defaults. A PCA does not use `lsi_skip_first`, and an
+# LSI does not scale features.
+REDUCTION_PARAM_DEFAULTS: dict[str, dict[str, bool]] = {
+    "pca": {"feat_scaling": True},
+    "lsi": {"lsi_skip_first": True},
+    "custom": {},
+}
+
 
 class GraphDataStore(BaseDataStore):
     """This class extends BaseDataStore by providing methods required to
@@ -59,6 +68,19 @@ class GraphDataStore(BaseDataStore):
                 logger.debug("Using PCA for dimension reduction")
                 reduction_method = "pca"
         return reduction_method
+
+    def _stored_reduction_params(
+        self, reduction_loc: str, reduction_method: str
+    ) -> dict[str, bool] | None:
+        """Returns the settings that the reduction stored at `reduction_loc` was fitted with.
+
+        Returns None when no reduction is stored there. A reduction that Scarf 0.34.0 or an earlier release stored has no record of its settings, and is taken to be fitted with the defaults.
+        """
+        if reduction_loc not in self.zw:
+            return None
+        return self.zw[reduction_loc].attrs.get(
+            "reduction_params", REDUCTION_PARAM_DEFAULTS[reduction_method]
+        )
 
     def _set_graph_params(
         self,
@@ -534,8 +556,8 @@ class GraphDataStore(BaseDataStore):
         update_keys: bool = True,
         return_ann_object: bool = False,
         custom_loadings: Optional[np.ndarray] = None,
-        feat_scaling: bool = True,
-        lsi_skip_first: bool = True,
+        feat_scaling: bool | None = None,
+        lsi_skip_first: bool | None = None,
         harmonize: bool = False,
         batch_columns: Optional[List[str]] = None,
         show_elbow_plot: bool = False,
@@ -636,11 +658,13 @@ class GraphDataStore(BaseDataStore):
                              (d x p) where d is same the number of active features in feat_key and p is the number of
                              reduced dimensions. `dims` parameter is ignored when this is provided.
                              (Default value: None)
-            feat_scaling: If True (default) then the feature will be z-scaled otherwise not. It is highly recommended
-                          that this is kept as True unless you know what you are doing. `feat_scaling` is internally
-                          turned off when during cross sample mapping using CORAL normalized values are being used.
-                          Read more about this in `run_mapping` method.
-            lsi_skip_first: Whether to remove the first LSI dimension when using ATAC-Seq data.
+            feat_scaling: If True then the feature will be z-scaled otherwise not. It is highly recommended
+                          that this is kept as True unless you know what you are doing. A stored PCA that was fitted
+                          with the other value is replaced, together with the graphs made from it.
+                          (Default value: the value the stored PCA was fitted with, or True when none is stored)
+            lsi_skip_first: Whether to remove the first LSI dimension when using ATAC-Seq data. A stored LSI that was
+                            fitted with the other value is replaced, together with the graphs made from it.
+                            (Default value: the value the stored LSI was fitted with, or True when none is stored)
             harmonize: Run Harmony to perform batch integration. This needs the optional `harmonypy` package,
                        which can be installed with: pip install scarf[harmony]
             batch_columns: Columns in cell metadata table to use for batch integration
@@ -795,6 +819,25 @@ class GraphDataStore(BaseDataStore):
                     self.zw[normed_loc], "sigma", (100000,), "f8", sigma.shape
                 )
                 g[:] = sigma
+        stored_params = self._stored_reduction_params(reduction_loc, reduction_method)
+        requested_params = {
+            "feat_scaling": feat_scaling,
+            "lsi_skip_first": lsi_skip_first,
+        }
+        reduction_params = {}
+        for name, default in REDUCTION_PARAM_DEFAULTS[reduction_method].items():
+            if requested_params[name] is not None:
+                reduction_params[name] = bool(requested_params[name])
+            elif stored_params is not None:
+                reduction_params[name] = stored_params[name]
+            else:
+                reduction_params[name] = default
+        if stored_params is not None and stored_params != reduction_params:
+            logger.info(
+                f"The stored {reduction_method} reduction was fitted with {stored_params}. "
+                f"Replacing it and the graphs made from it with a fit that uses {reduction_params}."
+            )
+            del self.zw[reduction_loc]
         if reduction_loc in self.zw:
             if "reduction" in self.zw[reduction_loc]:
                 loadings = self.zw[reduction_loc]["reduction"][:]
@@ -889,7 +932,7 @@ class GraphDataStore(BaseDataStore):
         if kmeans_loc in self.zw:
             fit_kmeans = False
             logger.info(f"using existing kmeans cluster centers")
-        disable_scaling = True if feat_scaling is False else False
+        disable_scaling = reduction_params.get("feat_scaling") is False
 
         # TODO: expose the LSI solver settings (`lsi_params`)
         ann_obj = AnnStream(
@@ -912,7 +955,7 @@ class GraphDataStore(BaseDataStore):
             do_kmeans_fit=fit_kmeans,
             disable_scaling=disable_scaling,
             ann_idx=ann_idx,
-            lsi_skip_first=lsi_skip_first,
+            lsi_skip_first=reduction_params.get("lsi_skip_first", False),
             lsi_params={},
             harmonize=harmonize,
             harmonized_data=harmonized_data,
@@ -922,6 +965,7 @@ class GraphDataStore(BaseDataStore):
         if reduction_loc not in self.zw:
             logger.debug(f"Saving loadings to {reduction_loc}")
             self.zw.create_group(reduction_loc, overwrite=True)
+            self.zw[reduction_loc].attrs["reduction_params"] = reduction_params
             if ann_obj.loadings is not None:
                 # can be None when no dimred is performed
                 g = create_zarr_dataset(

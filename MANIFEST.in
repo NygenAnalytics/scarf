@@ -16,9 +16,4 @@ prune scarf/tests
 prune tests
 prune .circleci
 prune .github
-include requirements.txt
-include requirements_extra.txt
-include requirements_harmony.txt
-include requirements_leiden.txt
-include requirements_tsne.txt
 include pypi_README.rst

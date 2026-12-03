@@ -7,8 +7,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
-from cmocean import cm
 
+from . import _colormaps
 from .utils import logger
 
 plt.rcParams["svg.fonttype"] = "none"
@@ -398,7 +398,7 @@ def plot_heatmap(
     fontsize: float = 10,
     width_factor: float = 0.03,
     height_factor: float = 0.02,
-    cmap=cm.matter_r,
+    cmap=_colormaps.matter_r,
     savename: str = None,
     save_dpi: int = 300,
     figsize=None,
@@ -480,7 +480,7 @@ def _scatter_make_colors(
 
     if v.dtype.name != "category":
         if cmap is None:
-            return cm.deep, None
+            return _colormaps.deep, None
         else:
             return get_cmap(cmap), None
     else:
@@ -1367,7 +1367,7 @@ def plot_annotated_heatmap(
 
     binned_ptime = [x.mean() for x in np.array_split(sorted(xbar_values), df.shape[1])]
     if xbar_cmap is None:
-        xbar_cmap = cm.deep
+        xbar_cmap = _colormaps.deep
     ptime_ax.imshow([binned_ptime], aspect="auto", cmap=xbar_cmap)
     ptime_ax.set_xticks([])
     ptime_ax.set_yticks([])
