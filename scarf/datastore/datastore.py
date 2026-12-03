@@ -2211,7 +2211,8 @@ class DataStore(MappingDatastore):
                 raise ValueError("Please provide values for the KNN graph location.")
             if knn_loc not in self.zw:
                 raise ValueError(f"Could not find the knn graph at location: {knn_loc}")
-            k, dims, feat_key, from_assay = compute_graph_feats(knn_loc)
+            k, dims, feat_key = compute_graph_feats(knn_loc)
+            from_assay = knn_loc.split("/")[0]
             logger.info(f"Using the knn graph at location: {knn_loc}")
 
         from ..metrics import knn_to_csr_matrix, silhouette_scoring

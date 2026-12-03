@@ -174,8 +174,6 @@ def map_onto_own_graph(store, **mapping_settings):
         # The target cells are scaled the way the reference cells were
         ({"feat_scaling": False}, {}),
         ({"feat_scaling": True}, {}),
-        # CORAL scales the target cells itself, and needs the graph made with scaling
-        ({"feat_scaling": True}, {"run_coral": True}),
     ],
 )
 def test_mapping_keeps_the_stored_reduction(

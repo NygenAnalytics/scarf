@@ -169,17 +169,6 @@ def run_mapping(make_graph, datastore):
 
 
 @pytest.fixture(scope="class")
-def run_mapping_coral(make_graph, datastore):
-    datastore.run_mapping(
-        target_assay=datastore.RNA,
-        target_name="selfmap_coral",
-        target_feat_key="hvgs_self2",
-        save_k=3,
-        run_coral=True,
-    )
-
-
-@pytest.fixture(scope="class")
 def run_unified_umap(run_mapping, datastore):
     datastore.run_unified_umap(target_names=["selfmap"])
 

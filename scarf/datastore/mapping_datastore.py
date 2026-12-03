@@ -39,7 +39,6 @@ class MappingDatastore(GraphDataStore):
         batch_size: int = 1000,
         ref_mu: bool = True,
         ref_sigma: bool = True,
-        run_coral: bool = False,
         exclude_missing: bool = False,
         filter_null: bool = False,
         feat_scaling: bool = True,
@@ -69,26 +68,21 @@ class MappingDatastore(GraphDataStore):
             ref_sigma: If True (default), Then standard deviation values of features as present in the reference are
                        used, otherwise std. dev. is calculated using target cells. Turning this to False is not
                        recommended.
-            run_coral: If True then CORAL feature rescaling algorithm is used to correct for domain shift in target
-                       cells. Read more about CORAL algorithm in function ``coral``. This algorithm creates a m by m
-                       matrix where m is the number of features being used for mapping; so it is not advised to use this
-                       in a case where a large number of features are being used (>10k for example).
-                       (Default value: False)
             exclude_missing: If set to True then only those features that are present in both reference and
                              target are used. If not all reference features from `feat_key` are present in target data
                              then a new graph will be created for reference and mapping will be done onto that graph.
                              (Default value: False)
             filter_null: If True then those features that have a total sum of 0 in the target cells are removed.
                          This has an affect only when `exclude_missing` is True. (Default value: False)
-            feat_scaling: If False then features from target cells are not scaled. This is automatically set to False
-                          if `run_coral` is True (Default value: True). Setting this to False is not recommended.
+            feat_scaling: If False then features from target cells are not scaled. Setting this to False is not
+                          recommended. (Default value: True)
             ann_index_fetcher:
             ann_index_saver:
 
         Returns:
             None
         """
-        from ..mapping_utils import align_features, coral
+        from ..mapping_utils import align_features
 
         from_assay, cell_key, feat_key = self._get_latest_keys(
             from_assay, cell_key, feat_key
@@ -125,8 +119,8 @@ class MappingDatastore(GraphDataStore):
             self.nthreads,
         )
         logger.debug(f"{len(feat_idx)} features being used for mapping")
-        if np.all(
-            source_assay.feats.active_index(cell_key + "__" + feat_key) == feat_idx
+        if np.array_equal(
+            source_assay.feats.active_index(cell_key + "__" + feat_key), feat_idx
         ):
             ann_feat_key = feat_key
         else:
@@ -136,8 +130,6 @@ class MappingDatastore(GraphDataStore):
             source_assay.feats.insert(
                 cell_key + "__" + ann_feat_key, a, fill_value=False, overwrite=True
             )
-        if run_coral:
-            feat_scaling = False
         ann_obj = self.make_graph(
             from_assay=from_assay,
             cell_key=cell_key,
@@ -154,28 +146,12 @@ class MappingDatastore(GraphDataStore):
             target_assay.z[f"normed__{target_cell_key}__{target_feat_key}/data"],
             inline_array=True,
         )
-        if run_coral is True:
-            # Reversing coral here to correct target data
-            coral(
-                target_data,
-                ann_obj.data,
-                target_assay,
-                target_feat_key,
-                target_cell_key,
-                self.nthreads,
-            )
-            target_data = daskarr.from_zarr(
-                target_assay.z[
-                    f"normed__{target_cell_key}__{target_feat_key}/data_coral"
-                ],
-                inline_array=True,
-            )
         if ann_obj.method == "pca" and feat_scaling is False:
             # The target values are projected as they are, on the loadings that
-            # the reference graph was made with. CORAL has already scaled them.
+            # the reference graph was made with.
             ann_obj.mu = np.zeros_like(ann_obj.mu)
             ann_obj.sigma = np.ones_like(ann_obj.sigma)
-        if ann_obj.method == "pca" and run_coral is False:
+        if ann_obj.method == "pca":
             if ref_mu is False:
                 mu = show_dask_progress(
                     target_data.mean(axis=0),
