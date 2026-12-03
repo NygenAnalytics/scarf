@@ -1,48 +1,42 @@
 (colab)=
 # Run tutorials on Google Colab
 
-## Wish to try Scarf without installation?
+Google Colab runs notebooks on Google's servers, so you can try Scarf without installing anything on your computer. Each link on this page opens one tutorial of this documentation in Colab.
 
-Google Colab allows running Python code directly on Google's server through a notebook interface.
-With the following links you can try running any of the vignettes on Colab. This is a quick way to
-try Scarf without installing it.
+## Install Scarf in the notebook
 
-## Before you run notebooks on Colab
+Add a cell with this line at the top of the notebook, and run it before any other cell:
 
-Paste the following code on the top of the notebook before running any other cell on Colab notebook
+```
+!pip install "scarf[extra,leiden,harmony,tsne]"
+```
 
-    !pip install ipython-autotime
-    !pip install scarf
-    !pip install -U numpy scipy
-
-Google Colab has older versions of Numpy and Scipy which are not compatible with Scarf.
-Once `scipy` and `numpy` have updated you will see a `RESTART RUNTIME` button.
-Click on it to activate latest versions.
-Now you are free to execute rest of the notebook.
+If Colab asks to restart the session when the installation ends, restart it and run the remaining cells.
 
 ## Colab links
 
 ### Basic pipelines
 
-- [Workflow for scRNA-Seq data](https://colab.research.google.com/github/parashardhapola/scarf_vignettes/blob/main/basic_tutorial_scRNAseq.ipynb)
-- [Workflow for scATAC-Seq count matrices](https://colab.research.google.com/github//parashardhapola/scarf_vignettes/blob/main/basic_tutorial_scATACseq.ipynb)
+- [Workflow for scRNA-Seq data](https://colab.research.google.com/github/NygenAnalytics/scarf/blob/master/docs/source/vignettes/basic_tutorial_scRNAseq.ipynb)
+- [Workflow for scATAC-Seq data](https://colab.research.google.com/github/NygenAnalytics/scarf/blob/master/docs/source/vignettes/basic_tutorial_scATACseq.ipynb)
 
 ### Multi-omics/Multimodal analysis
 
-- [Analysis of Transcriptome + Surface Proteome](https://colab.research.google.com/github/parashardhapola/scarf_vignettes/blob/main/multiple_modalities.ipynb)
+- [Transcriptome + Surface Proteome](https://colab.research.google.com/github/NygenAnalytics/scarf/blob/master/docs/source/vignettes/multiple_modalities.ipynb)
 
 ### Data integration tutorials
 
-- [Projection of cells across datasets](https://colab.research.google.com/github/parashardhapola/scarf_vignettes/blob/main/data_projection.ipynb)
-- [Merging datasets and partial training](https://colab.research.google.com/github/parashardhapola/scarf_vignettes/blob/main/merging_datasets.ipynb)
+- [Integration through projection](https://colab.research.google.com/github/NygenAnalytics/scarf/blob/master/docs/source/vignettes/data_projection.ipynb)
+- [Merging samples and datasets](https://colab.research.google.com/github/NygenAnalytics/scarf/blob/master/docs/source/vignettes/merging_datasets.ipynb)
 
 ### Trajectory analysis tutorials
 
-- [Estimating pseudotime ordering and expression dynamics](https://colab.research.google.com/github/parashardhapola/scarf_vignettes/blob/main/pseudotime_dynamics.ipynb)
+- [Pseudotime dynamics](https://colab.research.google.com/github/NygenAnalytics/scarf/blob/master/docs/source/vignettes/pseudotime_dynamics.ipynb)
 
-### Other Vignettes
+### Vignettes
 
-- [Understanding how data is organized in Scarf](https://colab.research.google.com/github/parashardhapola/scarf_vignettes/blob/main/zarr_explanation.ipynb)
-- [Getting data in and out of Scarf](https://colab.research.google.com/github/parashardhapola/scarf_vignettes/blob/main/download_conversion.ipynb)
-- [Cell subsampling using TopACeDo](https://colab.research.google.com/github/parashardhapola/scarf_vignettes/blob/main/cell_subsampling_tutorial.ipynb)
-- [Demonstrating Scarf on MNIST dataset](https://colab.research.google.com/github/parashardhapola/scarf_vignettes/blob/main/mnist.ipynb)
+- [Data organization in Scarf](https://colab.research.google.com/github/NygenAnalytics/scarf/blob/master/docs/source/vignettes/zarr_explanation.ipynb)
+- [Data import and export](https://colab.research.google.com/github/NygenAnalytics/scarf/blob/master/docs/source/vignettes/download_conversion.ipynb)
+- [Automated cell downsampling](https://colab.research.google.com/github/NygenAnalytics/scarf/blob/master/docs/source/vignettes/cell_subsampling_tutorial.ipynb), which also needs the packages in {ref}`topacedo_installation`
+- [Estimate cell-cycle phases](https://colab.research.google.com/github/NygenAnalytics/scarf/blob/master/docs/source/vignettes/cell_cycle.ipynb)
+- [Exploring MNIST dataset](https://colab.research.google.com/github/NygenAnalytics/scarf/blob/master/docs/source/vignettes/mnist.ipynb)
