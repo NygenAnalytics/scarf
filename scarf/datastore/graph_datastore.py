@@ -891,7 +891,7 @@ class GraphDataStore(BaseDataStore):
             logger.info(f"using existing kmeans cluster centers")
         disable_scaling = True if feat_scaling is False else False
 
-        # TODO: expose LSImodel parameters
+        # TODO: expose the LSI solver settings (`lsi_params`)
         ann_obj = AnnStream(
             data=data,
             k=k,
