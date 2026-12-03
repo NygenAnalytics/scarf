@@ -144,7 +144,6 @@ class MappingDatastore(GraphDataStore):
             feat_key=ann_feat_key,
             return_ann_object=True,
             update_keys=False,
-            feat_scaling=feat_scaling,
             ann_index_fetcher=ann_index_fetcher,
             ann_index_saver=ann_index_saver,
         )
@@ -171,6 +170,11 @@ class MappingDatastore(GraphDataStore):
                 ],
                 inline_array=True,
             )
+        if ann_obj.method == "pca" and feat_scaling is False:
+            # The target values are projected as they are, on the loadings that
+            # the reference graph was made with. CORAL has already scaled them.
+            ann_obj.mu = np.zeros_like(ann_obj.mu)
+            ann_obj.sigma = np.ones_like(ann_obj.sigma)
         if ann_obj.method == "pca" and run_coral is False:
             if ref_mu is False:
                 mu = show_dask_progress(

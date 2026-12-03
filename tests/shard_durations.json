@@ -50,6 +50,7 @@
   "tests/test_reader_files.py": 0.0,
   "tests/test_reader_id_checks.py": 0.0,
   "tests/test_reader_support.py": 0.0,
+  "tests/test_reduction_settings.py": 8.0,
   "tests/test_seurat_hdf5_helpers.py": 0.0,
   "tests/test_seurat_import.py": 5.3,
   "tests/test_seurat_matrix_sources.py": 5.0,
