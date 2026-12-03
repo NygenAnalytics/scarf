@@ -169,9 +169,9 @@ def run_sgtsne(
         raise ValueError("ini_embed must hold only finite numbers, got NaN or infinity")
 
     def embed() -> np.ndarray:
-        # sgtsnepi takes and returns one row per dimension. The silent mode of
-        # sgtsnepi before 0.7 closes file descriptors 1 and 2 for the rest of
-        # the process, so a quiet run redirects them around the call instead.
+        # sgtsnepi takes and returns one row per dimension. In its silent mode,
+        # sgtsnepi 0.6 closes file descriptors 1 and 2 for the rest of the
+        # process, so a quiet run redirects them around the call instead.
         return np.asarray(
             sgtsnepi(graph.tocsr(), y0=ini_embed.T, silent=False, **settings)
         )

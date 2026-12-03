@@ -610,10 +610,10 @@ class MappingDatastore(GraphDataStore):
                    the algorithm (Default value: 0.7)
             verbose: If True (default) then `sgtsnepi` writes its log to the standard output. If False, the log is
                      discarded.
-            ini_embed_with: Initial embedding coordinates for the cells in cell_key. Should have the same number of
-                            columns as tsne_dims. If not value is provided then the initial embedding is obtained using
-                            `get_ini_embed`.
-            label: Base label for tSNE dimensions in the cell metadata column. (Default value: 'tSNE')
+            ini_embed_with: Where the reference cells start. 'kmeans' (default) starts them as `run_tsne` does. Any
+                            other value is the base name of a layout in the cell metadata, such as 'RNA_UMAP', whose
+                            two columns give the start. Each target cell starts at its nearest reference cell.
+            label: Base label for tSNE dimensions in the cell metadata column. (Default value: 'unified_tSNE')
 
         Returns:
         """
