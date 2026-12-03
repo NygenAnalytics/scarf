@@ -89,6 +89,63 @@ def test_target_lacking_features_is_mapped_on_the_common_features(reference, new
     assert reference.zw["RNA"].attrs["latest_feat_key"] == "graph_features"
 
 
+def graph_settings(store, feat_key):
+    """The settings of the latest graph of a feature key, as its location and its attributes name them."""
+    graph_loc = store._get_latest_graph_loc("RNA", "I", feat_key)
+    normed, reduction, ann, knn, graph = graph_loc.split("/")[1:]
+    reduction_group = store.zw[f"RNA/{normed}/{reduction}"]
+    return {
+        "reduction": reduction,
+        "ann": ann,
+        "knn": knn,
+        "graph": graph,
+        "kmeans": sorted(x for x in reduction_group.group_keys() if "kmeans" in x),
+        "reduction_params": dict(reduction_group.attrs["reduction_params"]),
+        "subset_params": dict(store.zw[f"RNA/{normed}"].attrs["subset_params"]),
+    }
+
+
+def test_common_features_graph_is_made_with_the_settings_of_the_reference_graph(
+    new_store,
+):
+    reference = new_store("reference.zarr", np.arange(N_FEATURES))
+    reference.RNA.feats.insert(
+        "I__graph_features", np.isin(np.arange(N_FEATURES), GRAPH_FEATURES)
+    )
+    # Each setting differs from the value make_graph takes for a new feature key
+    reference.make_graph(
+        feat_key="graph_features",
+        k=9,
+        dims=7,
+        n_centroids=10,
+        ann_efc=70,
+        ann_ef=60,
+        rand_state=11,
+        local_connectivity=2.0,
+        bandwidth=2.5,
+        log_transform=False,
+        feat_scaling=False,
+    )
+    expected = {
+        "reduction": "reduction__pca__7__I",
+        "ann": "ann__l2__70__60__48__11",
+        "knn": "knn__9",
+        "graph": "graph__2.0__2.5",
+        "kmeans": ["kmeans__10__11"],
+        "reduction_params": {"feat_scaling": False},
+        "subset_params": {"log_transform": False, "renormalize_subset": True},
+    }
+    assert graph_settings(reference, "graph_features") == expected
+    target = new_store("target.zarr", REDUCED_FEATURES)
+
+    nearest = nearest_reference_cells(reference, target, exclude_missing=True)
+
+    assert graph_settings(reference, "graph_features_common_target") == expected
+    # The target is normalized the way the reference graph was, so each cell
+    # finds its own reference cell
+    assert np.mean(nearest == np.arange(N_CELLS)) > 0.99
+
+
 @pytest.mark.parametrize(
     "target_features, exclude_missing",
     [(EVERY_FEATURE, True), (EVERY_FEATURE, False), (REDUCED_FEATURES, False)],
