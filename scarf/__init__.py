@@ -23,11 +23,11 @@ Exports:
     - utils: Utility methods.
     - downloader: Used to download datasets included in Scarf.
 
-GitHub: https://github.com/parashardhapola/scarf
+GitHub: https://github.com/NygenAnalytics/scarf
 
 Documentation: https://scarf.readthedocs.io/en/latest/index.html
 
-Pre-print: https://www.biorxiv.org/content/10.1101/2021.05.02.441899v1
+Article: https://doi.org/10.1038/s41467-022-32097-3
 
 PyPI: https://pypi.org/project/scarf/
 """

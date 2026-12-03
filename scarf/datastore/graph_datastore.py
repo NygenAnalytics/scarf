@@ -1361,8 +1361,8 @@ class GraphDataStore(BaseDataStore):
                        used feature for the given assay will be used.
             resolution: Resolution parameter for `RBConfigurationVertexPartition` configuration
             integrated_graph:
-            symmetric_graph: This parameter is forwarded to `load_graph` and is same as there. (Default value: True)
-            graph_upper_only: This parameter is forwarded to `load_graph` and is same as there. (Default value: True)
+            symmetric_graph: This parameter is forwarded to `load_graph` and is same as there. (Default value: False)
+            graph_upper_only: This parameter is forwarded to `load_graph` and is same as there. (Default value: False)
             label: base label for cluster identity in the cell metadata column (Default value: 'leiden_cluster')
             random_seed: (Default value: 4444)
 
@@ -1594,7 +1594,7 @@ class GraphDataStore(BaseDataStore):
                                will lead to a larger penalty. (Default value: 5.0)
             max_sampling_rate: Maximum fraction of cells to sample from each group. The effective sampling rate is lower
                                than this value depending on the neighbourhood degree and SNN density of cells.
-                               Should be greater than 0 and less than 1. (Default value: 0.1)
+                               Should be greater than 0 and less than 1. (Default value: 0.05)
             min_sampling_rate: Minimum sampling rate. Effective sampling rate is not allowed to be lower than this
                                value. Should be greater than 0 and less than 1. (Default value: 0.01)
             min_cells_per_group: Minimum number of cells to sample from each group. (Default value: 3)
@@ -1602,10 +1602,10 @@ class GraphDataStore(BaseDataStore):
                            lower sampling penalty. This value, is raised to mean SNN value of the cluster to obtain
                            sampling reward of the cluster. (Default value: 5.0)
             seed_reward: Reward/prize value for seed nodes. (Default value: 3.0)
-            non_seed_reward: Reward/prize for non-seed nodes. (Default value: 0.1)
+            non_seed_reward: Reward/prize for non-seed nodes. (Default value: 0)
             edge_cost_multiplier: This value is multiplier to each edge's cost. Higher values will make graph traversal
                                   costly and might lead to removal of poorly connected nodes (Default value: 1.0)
-            edge_cost_bandwidth: This value is raised to edge cost to get an adjusted edge cost (Default value: 1.0)
+            edge_cost_bandwidth: This value is raised to edge cost to get an adjusted edge cost (Default value: 10.0)
             save_sampling_key: base label for marking the cells that were sampled into a cell metadata column
                                (Default value: 'sketched')
             save_density_key: base label for saving the cell neighbourhood densities into a cell metadata column
