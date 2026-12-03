@@ -8,6 +8,12 @@ import pytest
 from tests import shards
 
 
+@pytest.mark.parametrize("plugin", ["tests.network", "tests.shards"])
+def test_pytest_options_load_the_plugin(pytestconfig, plugin):
+    # No conftest.py covers both test directories, so `addopts` in pyproject.toml names the plugins
+    assert pytestconfig.pluginmanager.has_plugin(plugin)
+
+
 def test_every_file_lands_in_exactly_one_shard():
     files = [f"tests/test_{index}.py" for index in range(17)]
     seconds = {name: float(index % 5) for index, name in enumerate(files)}
@@ -42,7 +48,11 @@ def test_files_that_record_no_time_still_spread_across_shards():
 
 
 def test_test_files_of_every_test_directory_are_listed(tmp_path):
-    for name in ("pkg/tests/test_old.py", "tests/test_new.py", "tests/sub/test_deep.py"):
+    for name in (
+        "pkg/tests/test_old.py",
+        "tests/test_new.py",
+        "tests/sub/test_deep.py",
+    ):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("")

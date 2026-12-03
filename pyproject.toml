@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "scarf"
 dynamic = ["version"]
 description = "Scarf: A scalable tool for single-cell omics data analysis"
-readme = "pypi_README.rst"
+readme = "README.md"
 requires-python = ">=3.12"
 license = "BSD-3-Clause AND MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
@@ -122,7 +122,10 @@ hnswlib = { HNSWLIB_NO_NATIVE = "1" }
 
 [tool.pytest.ini_options]
 minversion = "6.0"
-addopts = "-ra -v"
+# The two plugins apply to both test directories. They are imported from the
+# repository root, which `pythonpath` puts on the import path.
+addopts = "-ra -v -p tests.network -p tests.shards"
+pythonpath = ["."]
 testpaths = [
     "scarf/tests",
     "tests",
