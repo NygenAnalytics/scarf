@@ -17,7 +17,7 @@ Each extra adds the packages that one group of methods needs.
 
 | Extra | Packages | Needed for |
 |---|---|---|
-| `extra` | matplotlib, seaborn, cmocean, datashader, kneed, requests, ipywidgets, ipython-autotime | the plotting methods, `fetch_dataset` and `show_available_datasets`, and the tutorial notebooks |
+| `extra` | matplotlib, seaborn, datashader, kneed, requests, ipywidgets, ipython-autotime | the plotting methods, `fetch_dataset` and `show_available_datasets`, and the tutorial notebooks |
 | `leiden` | [leidenalg](https://github.com/vtraag/leidenalg) (GPL-3.0-or-later) and [igraph](https://github.com/igraph/python-igraph) (GPL-2.0-or-later) | `run_leiden_clustering` |
 | `harmony` | [harmonypy](https://github.com/slowkow/harmonypy) (GPL-3.0-or-later) | Harmony batch correction (`make_graph` with `harmonize=True`) and `metric_lisi` |
 | `tsne` | [sgtsnepi](https://github.com/alex-unofficial/sgtsnepi-python) (GPL-3.0) | `run_tsne` and `run_unified_tsne` |
