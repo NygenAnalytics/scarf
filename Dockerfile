@@ -17,11 +17,14 @@ COPY --from=cilk-runtime /usr/share/doc/libcilkrts5/copyright /usr/share/doc/lib
 RUN ldconfig
 
 WORKDIR /workspace
-COPY pyproject.toml uv.lock setup.py VERSION requirements.txt requirements_extra.txt requirements_harmony.txt requirements_leiden.txt pypi_README.rst LICENSE THIRD_PARTY_NOTICES.md .python-version ./
+COPY pyproject.toml uv.lock setup.py requirements.txt requirements_extra.txt requirements_harmony.txt requirements_leiden.txt pypi_README.rst LICENSE THIRD_PARTY_NOTICES.md .python-version ./
 COPY licenses ./licenses
 COPY bin/sgtsne ./bin/sgtsne
-COPY scarf/*.py ./scarf/
-COPY scarf/datastore/*.py ./scarf/datastore/
+COPY scarf ./scarf
+# .dockerignore keeps .git out of the image, so setuptools-scm cannot read the
+# version. To record it, pass a PEP 440 version, for example
+# --build-arg SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SCARF=0.34.0
+ARG SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SCARF=0+unknown
 RUN uv sync --locked --no-editable --extra extra --extra harmony --extra leiden --python 3.12 \
     && uv cache clean
 

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77", "wheel"]
+requires = ["setuptools>=77", "setuptools-scm>=8", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -34,7 +34,6 @@ exclude = ["scarf.tests*"]
 namespaces = false
 
 [tool.setuptools.dynamic]
-version = {file = ["VERSION"]}
 dependencies = {file = ["requirements.txt"]}
 
 [tool.setuptools.dynamic.optional-dependencies]
@@ -65,6 +64,19 @@ docs = [
     "sphinx-tabs",
     "topacedo",
     "nbclient<=0.8",
+]
+
+[tool.setuptools_scm]
+version_file = "scarf/_version.py"
+
+[tool.uv]
+# The version comes from git, so an environment is rebuilt when the commit or
+# a tag changes. The dependencies come from the requirement files.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "setup.py" },
+    { file = "requirements*.txt" },
+    { git = { commit = true, tags = true } },
 ]
 
 [tool.uv.extra-build-variables]

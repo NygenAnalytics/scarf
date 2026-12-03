@@ -33,17 +33,33 @@ PyPI: https://pypi.org/project/scarf/
 """
 
 import warnings
+from importlib.metadata import PackageNotFoundError as _PackageNotFoundError
+from importlib.metadata import version as _distribution_version
 
 from dask.array import PerformanceWarning
-from importlib_metadata import version
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", category=PerformanceWarning)
 
-try:
-    __version__ = version("scarf")
-except ImportError:
-    print("Scarf is not installed", flush=True)
+
+def _resolve_version() -> str:
+    """Returns the version of the installed distribution.
+
+    A source tree that is imported without being installed has no distribution
+    metadata. Its version is then the one the last build wrote to
+    `_version.py`, or "unavailable" when the tree was never built.
+    """
+    try:
+        return _distribution_version("scarf")
+    except _PackageNotFoundError:
+        try:
+            from ._version import version as built_version
+        except ImportError:
+            return "unavailable"
+        return built_version
+
+
+__version__ = _resolve_version()
 
 from .datastore.datastore import DataStore
 from .readers import *

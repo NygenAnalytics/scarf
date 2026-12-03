@@ -4,6 +4,8 @@ __pycache__
 build
 dist
 scarf.egg-info
+# Written by setuptools-scm when the package is built or installed.
+scarf/_version.py
 scarf_toolkit.egg-info
 dask-worker-space
 *.ipynb_checkpoints

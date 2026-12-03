@@ -1,7 +1,6 @@
 dask[array]<=2024.7.1
 h5py>=3.3.0
 hnswlib==0.8.0
-importlib_metadata
 joblib
 loguru
 networkx==3.4.2
