@@ -2118,7 +2118,6 @@ class DataStore(MappingDatastore):
 
         if use_latest_knn and knn_loc is None:
             knn_loc = self._get_latest_knn_loc(from_assay)
-            cell_key = self.zw[self._load_default_assay()].attrs["latest_cell_key"]
             logger.info(f"Using the latest knn graph at location: {knn_loc}")
 
         else:
@@ -2129,6 +2128,8 @@ class DataStore(MappingDatastore):
 
             logger.info(f"Using the knn graph at location: {knn_loc}")
 
+        # The graph holds the cells of the cell key that its location names
+        cell_key = self._knn_loc_levels(knn_loc)[1].split("__", 2)[1]
         knn = self.zw[knn_loc]
 
         distances = knn["distances"]
@@ -2151,7 +2152,9 @@ class DataStore(MappingDatastore):
         if save_result:
             for col, vals in zip(label_colnames, lisi_scores.T):
                 col_name = f"lisi__{col}__{knn_loc.split('/')[-1]}"
-                self.cells.insert(column_name=col_name, values=vals, overwrite=True)
+                self.cells.insert(
+                    column_name=col_name, values=vals, key=cell_key, overwrite=True
+                )
 
         if return_lisi:
             return list(zip(label_colnames, lisi_scores.T))
@@ -2215,18 +2218,7 @@ class DataStore(MappingDatastore):
         from ..metrics import silhouette_scoring
 
         # The location of a KNN graph names every setting the graph was made with
-        levels = knn_loc.split("/")
-        if len(levels) != 5 or [x.split("__")[0] for x in levels[1:]] != [
-            "normed",
-            "reduction",
-            "ann",
-            "knn",
-        ]:
-            raise ValueError(
-                f"`knn_loc` is not the location of a KNN graph: {knn_loc}. A KNN graph is stored at "
-                "<assay>/normed__<cell key>__<feature key>/reduction__<method>__<dims>__<cell key>/"
-                "ann__<metric>__<efc>__<ef>__<m>__<random state>/knn__<k>"
-            )
+        levels = self._knn_loc_levels(knn_loc)
         from_assay = levels[0]
         normed_loc = f"{from_assay}/{levels[1]}"
         reduction_loc = f"{normed_loc}/{levels[2]}"

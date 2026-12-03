@@ -130,6 +130,53 @@ class MappingDatastore(GraphDataStore):
             source_assay.feats.insert(
                 cell_key + "__" + ann_feat_key, a, fill_value=False, overwrite=True
             )
+        graph_settings: Dict = {}
+        if ann_feat_key != feat_key:
+            # The graph of the common features is made with the settings of the
+            # reference graph. The target is normalized with those settings too.
+            (
+                log_transform,
+                renormalize_subset,
+                reduction_method,
+                dims,
+                pca_cell_key,
+                ann_metric,
+                ann_efc,
+                ann_ef,
+                ann_m,
+                rand_state,
+                k,
+                n_centroids,
+                local_connectivity,
+                bandwidth,
+            ) = self._set_graph_params(from_assay, cell_key, feat_key)
+            reduction_loc = (
+                f"{from_assay}/normed__{cell_key}__{feat_key}/"
+                f"reduction__{reduction_method}__{dims}__{pca_cell_key}"
+            )
+            graph_settings = dict(
+                log_transform=log_transform,
+                renormalize_subset=renormalize_subset,
+                # Custom loadings have a row for each reference feature, so they
+                # do not fit the common features
+                reduction_method="auto"
+                if reduction_method == "custom"
+                else reduction_method,
+                dims=dims,
+                pca_cell_key=pca_cell_key,
+                ann_metric=ann_metric,
+                ann_efc=ann_efc,
+                ann_ef=ann_ef,
+                ann_m=ann_m,
+                rand_state=rand_state,
+                k=k,
+                n_centroids=n_centroids,
+                local_connectivity=local_connectivity,
+                bandwidth=bandwidth,
+                **(
+                    self._stored_reduction_params(reduction_loc, reduction_method) or {}
+                ),
+            )
         ann_obj = self.make_graph(
             from_assay=from_assay,
             cell_key=cell_key,
@@ -138,6 +185,7 @@ class MappingDatastore(GraphDataStore):
             update_keys=False,
             ann_index_fetcher=ann_index_fetcher,
             ann_index_saver=ann_index_saver,
+            **graph_settings,
         )
         if save_k > ann_obj.k:
             logger.warning(f"`save_k` was decreased to {ann_obj.k}")
