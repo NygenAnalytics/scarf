@@ -125,8 +125,8 @@ class MappingDatastore(GraphDataStore):
             self.nthreads,
         )
         logger.debug(f"{len(feat_idx)} features being used for mapping")
-        if np.all(
-            source_assay.feats.active_index(cell_key + "__" + feat_key) == feat_idx
+        if np.array_equal(
+            source_assay.feats.active_index(cell_key + "__" + feat_key), feat_idx
         ):
             ann_feat_key = feat_key
         else:
