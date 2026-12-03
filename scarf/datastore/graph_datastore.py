@@ -2206,5 +2206,5 @@ def _require_working_pcst_fast() -> None:
             "The installed pcst-fast, which TopACeDo uses to select cells, returns "
             f"wrong results with NumPy {np.__version__}: its prebuilt wheels were "
             "compiled against NumPy 1. Reinstall it from source with: "
-            "pip install --force-reinstall --no-binary pcst-fast pcst-fast"
+            "pip install --force-reinstall --no-deps --no-binary pcst-fast pcst-fast"
         )

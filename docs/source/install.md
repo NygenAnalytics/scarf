@@ -42,7 +42,7 @@ pip install topacedo
 topacedo selects cells with pcst-fast. The wheels of pcst-fast were compiled against NumPy 1 and return wrong results under NumPy 2. Scarf checks pcst-fast before it samples, and raises an error when pcst-fast returns a wrong result. The fix is to compile pcst-fast from source:
 
 ```bash
-pip install --force-reinstall --no-binary pcst-fast pcst-fast
+pip install --force-reinstall --no-deps --no-binary pcst-fast pcst-fast
 ```
 
 ## Next steps
