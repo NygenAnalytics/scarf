@@ -14,7 +14,10 @@ polars<=1.25
 pyarrow<26
 scikit-learn==1.6.1
 scikit-network<=0.33.2
-scipy==1.15.2
+# scipy 1.15.0 to 1.16.1 bundle OpenBLAS 0.3.28, which crashes once a process
+# raises its BLAS threads above the count BLAS started with, as make_graph does
+# with nthreads above OMP_NUM_THREADS.
+scipy>=1.16.2
 setuptools
 statsmodels
 threadpoolctl

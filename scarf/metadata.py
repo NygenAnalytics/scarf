@@ -331,7 +331,7 @@ class MetaData:
                     f" Chosen key ({key}) has {v_n} active rows"
                 )
             else:
-                a = np.empty(self.N).astype(values.dtype)
+                a = np.empty(self.N, dtype=values.dtype)
                 a[k] = values
                 a[~k] = fill_value
                 return a
