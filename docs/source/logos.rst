@@ -26,10 +26,6 @@
 	:height: 25px
 	:target: http://scikit-learn.org
 	:figwidth: 28px
-.. figure:: _static/external_logos/gensim.png
-	:height: 25px
-	:target: http://radimrehurek.com/gensim
-	:figwidth: 28px
 .. figure:: _static/external_logos/pandas.png
 	:height: 25px
 	:target: http://pandas.pydata.org

@@ -156,11 +156,21 @@ scarf.H5adToZarr(reader, zarr_loc="pbmc.zarr").dump()
 ### Seurat (RDS) inspection
 ```{eval-rst}
 .. autofunction:: scarf.readers.inspect_seurat
+
+.. autoclass:: scarf.readers.SeuratInspectResult
+    :members:
+    :undoc-members:
 ```
 
 ### Nabo H5 reader
 ```{eval-rst}
 .. autoclass:: scarf.readers.NaboH5Reader
+    :members:
+```
+
+### CSV reader
+```{eval-rst}
+.. autoclass:: scarf.readers.CSVReader
     :members:
 ```
 
@@ -196,6 +206,30 @@ scarf.H5adToZarr(reader, zarr_loc="pbmc.zarr").dump()
     :members:
 ```
 
+### CSV to Zarr
+```{eval-rst}
+.. autoclass:: scarf.writers.CSVtoZarr
+    :members:
+```
+
+### Sparse matrix to Zarr
+```{eval-rst}
+.. autoclass:: scarf.writers.SparseToZarr
+    :members:
+```
+
+### Assay merge
+```{eval-rst}
+.. autoclass:: scarf.merge.AssayMerge
+    :members:
+```
+
+### Dataset merge
+```{eval-rst}
+.. autoclass:: scarf.merge.DatasetMerge
+    :members:
+```
+
 ### Zarr Merge
 ```{eval-rst}
 .. autoclass:: scarf.merge.ZarrMerge
@@ -206,4 +240,36 @@ scarf.H5adToZarr(reader, zarr_loc="pbmc.zarr").dump()
 ```{eval-rst}
 .. autoclass:: scarf.writers.SubsetZarr
     :members:
+```
+
+## Export functions
+
+### Assay to H5ad (Anndata)
+```{eval-rst}
+.. autofunction:: scarf.writers.to_h5ad
+```
+
+### Assay to Matrix Market (MTX)
+```{eval-rst}
+.. autofunction:: scarf.writers.to_mtx
+```
+
+## Dataset download functions
+```{eval-rst}
+.. autofunction:: scarf.downloader.show_available_datasets
+
+.. autofunction:: scarf.downloader.fetch_dataset
+```
+
+## Assay melding
+
+### GFF3 reader
+```{eval-rst}
+.. autoclass:: scarf.meld_assay.GffReader
+    :members:
+```
+
+### Coordinate melding
+```{eval-rst}
+.. autofunction:: scarf.meld_assay.coordinate_melding
 ```

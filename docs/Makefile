@@ -3,7 +3,7 @@
 
 # You can set these variables from the command line, and also
 # from the environment for the first two.
-SPHINXOPTS    ?=
+SPHINXOPTS    ?= -W --keep-going
 SPHINXBUILD   ?= uv run --locked --group docs --extra extra sphinx-build
 SOURCEDIR     = source
 BUILDDIR      = build
@@ -15,15 +15,13 @@ help:
 
 .PHONY: help execute Makefile
 
+# Runs the named tutorials on Modal, each in its own container, and replaces
+# the notebooks that ran without errors. The html build runs no notebook.
+#   make execute PAGES="cell_cycle mnist" MODAL_ENVIRONMENT=your_environment
 execute:
-	MPLBACKEND=module://matplotlib_inline.backend_inline $(SPHINXBUILD) -E -a -b html \
-		-D nb_execution_mode=force -D nb_execution_in_temp=1 \
-		-D nb_execution_timeout=1800 -D nb_execution_allow_errors=0 \
-		-D nb_execution_raise_on_error=1 \
-		"$(SOURCEDIR)" "$(BUILDDIR)/execute/html"
-	@for notebook in "$(SOURCEDIR)"/vignettes/*.ipynb; do \
-		cp "$(BUILDDIR)/execute/jupyter_execute/vignettes/$${notebook##*/}" "$$notebook" || exit; \
-	done
+	$(if $(strip $(PAGES)),,$(error PAGES is required; name the tutorials to execute))
+	$(if $(strip $(MODAL_ENVIRONMENT)),,$(error MODAL_ENVIRONMENT is required))
+	@cd .. && uvx modal run --env "$(MODAL_ENVIRONMENT)" -m docs.modal_docs --pages "$(strip $(PAGES))"
 
 # Catch-all target: route all unknown targets to Sphinx using the new
 # "make mode" option.  $(O) is meant as a shortcut for $(SPHINXOPTS).

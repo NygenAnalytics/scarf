@@ -1,46 +1,91 @@
 # How to contribute
 
-## Contributions through pull requests:
-If you would like to add a new feature, fix a bug or make some improvements please
-follow this [guideline]. Usually when planning to add a new feature it is a good
-idea to introduce the proposed feature and discuss it. This can be done on the [discussion
-page]. The code is written using [black] style. Please make sure you blacken any edited files. 
+Scarf is in maintenance mode. Report a bug on the [issue tracker]. Before you start on a new feature, describe it on the [discussion page].
 
-## Testing locally
-You can run the tests locally on your branch by running [pytest]. The configurations
-for pytest are already set in `pyproject.toml`. The extra requirements for running the
-tests can be installed from the `requirements.txt` file that is under the 'tests' folder.
+## Pull requests
 
-## Contributions to the documentation
-You may contribute to the documentation by either adding new sections or modifying existing
-sections. All the required packages for building the documentation locally can be installed
-from another `requirements.txt` file that is under the 'docs' directory. The documentation is built
-using [Sphinx]. The markdown files are parsed using [MyST] parser. If you want to add a notebook
-to  the documentation then please convert your `ipynb` files to `markdown` format using [Jupytext].
-The markdown files are saved with extension `mdnb` so that they can be recognized by [nbshpinx]
-extension. 
+To fix a bug or improve Scarf, fork the repository, commit to a branch and open a pull request against `master`. This [guideline] walks through those steps on GitHub.
 
-# Acknowledgements
+(development_setup)=
+## Development setup
 
-## Contributors
+Scarf manages its environment with [uv]. Clone the repository, then install Scarf with its extras, the test tools and the documentation tools:
+
+```bash
+git clone https://github.com/NygenAnalytics/scarf.git
+cd scarf
+uv sync --locked --group test --group docs --extra extra --extra harmony --extra leiden --extra tsne
+```
+
+`uv sync --locked` installs the exact versions in `uv.lock`, which are the versions that the tests run with. The version ranges that the published package declares are in `requirements.txt` and in one `requirements_<extra>.txt` file for each extra. The setup compiles hnswlib and pcst-fast, so the machine needs a C++ compiler.
+
+## Run the tests
+
+Run the tests in `scarf/tests` and `tests` with [pytest]:
+
+```bash
+uv run pytest
+```
+
+Tests that download a dataset from OSF skip when the network is unreachable, and the run then ends with a warning that names them.
+
+The tests run on Python 3.12, 3.13 and 3.14 for each pull request, in three shards for each version. A shard is a third of the test files, balanced by the duration recorded for each file in `tests/shard_durations.json`. To run one shard:
+
+```bash
+uv run pytest --shard 1/3
+```
+
+After a change that makes test files much slower or faster, record the durations again with a full run:
+
+```bash
+uv run pytest --store-shard-durations
+```
+
+## Build the documentation
+
+The pages are Markdown files in `docs/source/`, which [Sphinx] builds with the [MyST] parser. The tutorials are Jupyter notebooks in `docs/source/vignettes/`, and `docs/source/toctree.yml` lists the pages of the site. Build the site with:
+
+```bash
+make -C docs html
+```
+
+The build writes the site to `docs/build/html/`. The build renders the outputs saved in each notebook and runs no code, and any warning makes the build fail.
+
+## Execute a tutorial
+
+The outputs of a tutorial change only when its notebook is executed again. The `execute` target runs the notebooks on [Modal], each in its own container, and needs a Modal account:
+
+```bash
+make -C docs execute PAGES="cell_cycle mnist" MODAL_ENVIRONMENT=<environment>
+```
+
+`PAGES` names the notebooks, such as `cell_cycle` for `cell_cycle.ipynb`, and `MODAL_ENVIRONMENT` names the Modal environment to run in. A notebook that ran without an error replaces the file in `docs/source/vignettes/` and records a fingerprint of its code. `tests/test_docs_notebooks.py` fails when the code of a notebook changed after its execution, so execute a notebook again whenever you edit its code cells.
+
+## Releases
+
+Scarf reads its version from git tags with setuptools-scm, so the repository has no file with a version number to edit. To release, publish a GitHub release whose tag is the plain version, such as `0.34.0`, without a leading `v`. Publishing the release runs the tests, builds the package and uploads the package to PyPI.
+
+## Acknowledgements
+
+### Contributors
 Contributors to the Scarf repository. Thank you everyone!
 
 ```{eval-rst}
 .. include:: contributors.rst
 ```
 
-## Open-source stack
-A diverse number of open-source packages in Python scientific stack are being used to build Scarf.
-Here we acknowledge some of them (atleast those with pretty logos..)
+### Open-source stack
+Scarf is built on many open-source packages of the scientific Python stack. These are some of them:
 
 ```{eval-rst}
 .. include:: logos.rst
 ```
 
+[issue tracker]: https://github.com/NygenAnalytics/scarf/issues
+[discussion page]: https://github.com/NygenAnalytics/scarf/discussions
 [guideline]: https://www.dataschool.io/how-to-contribute-on-github
-[discussion page]: https://www.dataschool.io/how-to-contribute-on-github
-[black]: https://black.readthedocs.io/en/stable
+[uv]: https://docs.astral.sh/uv/
+[pytest]: https://docs.pytest.org
 [Sphinx]: https://www.sphinx-doc.org
 [MyST]: https://myst-parser.readthedocs.io/en/latest/index.html
-[Jupytext]: https://jupytext.readthedocs.io/en/latest/index.html
-[nbsphinx]: https://nbsphinx.readthedocs.io
+[Modal]: https://modal.com

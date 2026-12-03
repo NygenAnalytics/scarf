@@ -21,14 +21,14 @@ import pytest
 import zarr
 import zstandard
 from scipy.sparse import csc_matrix, csr_matrix
-from test_seurat_partial_import import (
+from tests.test_seurat_partial_import import (
     _classed,
     _dimreduc,
     _legacy,
     _real_bytes,
     _sct_object,
 )
-from test_seurat_reader import (
+from tests.test_seurat_reader import (
     _FRAGMENT_COUNTS,
     _raw_char,
     _seurat_document,

@@ -13,7 +13,7 @@ from functools import partial
 import numpy as np
 import pytest
 import zarr
-from matrix_market_files import (
+from tests.matrix_market_files import (
     ANTIBODY,
     BANNER,
     DATASETS,

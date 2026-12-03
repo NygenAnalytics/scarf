@@ -2,9 +2,14 @@ recursive-exclude * __pycache__
 recursive-exclude * *.pyc
 recursive-exclude * *.pyo
 exclude .gitignore
-exclude .gitattribute
+exclude .gitattributes
 exclude .readthedocs.yml
 exclude Dockerfile
+exclude .dockerignore
+exclude .python-version
+exclude conftest.py
+exclude uv.lock
+exclude README.rst
 prune scarf_toolkit.egg-info
 prune docs
 prune scarf/tests
@@ -15,6 +20,5 @@ include requirements.txt
 include requirements_extra.txt
 include requirements_harmony.txt
 include requirements_leiden.txt
-include VERSION
+include requirements_tsne.txt
 include pypi_README.rst
-graft bin

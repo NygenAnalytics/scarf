@@ -1,24 +1,6 @@
 # Third-party notices
 
-Scarf is licensed under the BSD 3-Clause License in the `LICENSE` file. Parts of Scarf derive from
-the third-party software listed below, and Scarf's packages include one third-party program,
-`sgtsne`. Each keeps its own license. The license texts of the adapted software are at the end of
-this file, and the GPL-3.0 text that covers `sgtsne` is in `licenses/GPL-3.0.txt`. A later section
-lists GPL-licensed packages that Scarf can use but does not install by default.
-
-## Bundled program
-
-### SG-t-SNE-Π
-
-- Source: <https://github.com/fcdimitr/sgtsnepi>
-- Authors: Nikos Pitsianis, Dimitris Floros, Alexandros-Stavros Iliopoulos and Xiaobai Sun
-- License: GPL-3.0-only. The full text is in `licenses/GPL-3.0.txt`.
-- Included as: `bin/sgtsne`, an executable built from release v1.0.1. The source code of that
-  release is at <https://github.com/fcdimitr/sgtsnepi/tree/v1.0.1>.
-- Used by: `DataStore.run_tsne` and `DataStore.run_unified_tsne`, which run `sgtsne` as a separate
-  program and exchange data with it through files. No Scarf code links to it.
-- The executable loads FFTW, METIS, the TBB memory allocator and the Cilk Plus runtime from the
-  system. Scarf does not include these libraries.
+Scarf is licensed under the BSD 3-Clause License in the `LICENSE` file. Parts of Scarf derive from the third-party software listed below. Each keeps its own license. The license texts of the adapted software are at the end of this file. A later section lists GPL-licensed packages that Scarf can use but does not install by default.
 
 ## Software
 
@@ -89,6 +71,7 @@ and the extras named below install them:
 - [leidenalg](https://github.com/vtraag/leidenalg) (GPL-3.0-or-later) and
   [igraph](https://github.com/igraph/python-igraph) (GPL-2.0-or-later), with the `leiden` extra.
   They compute Leiden clustering (`DataStore.run_leiden_clustering`).
+- [sgtsnepi](https://github.com/alex-unofficial/sgtsnepi-python) (GPL-3.0), with the `tsne` extra. It computes t-SNE (`DataStore.run_tsne` and `DataStore.run_unified_tsne`).
 
 ## Test datasets
 

@@ -1,6 +1,13 @@
+# The Tests workflow uploads one coverage report from each of the three
+# Python 3.12 shards. Codecov merges them and reports only after all three.
+codecov:
+  notify:
+    after_n_builds: 3
+comment:
+  after_n_builds: 3
+
 ignore:
   - "scarf/tests/*"
-  - "setup.py"
 
 github_checks: false
 

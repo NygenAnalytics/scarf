@@ -21,15 +21,6 @@ def test_crtozarr_fromdir(crdir_reader):
     remove(fn)
 
 
-def test_h5adtozarr(h5ad_reader):
-    from ..writers import H5adToZarr
-
-    fn = full_path("bastidas.zarr")
-    writer = H5adToZarr(h5ad_reader, zarr_loc=fn)
-    writer.dump()
-    remove(fn)
-
-
 def test_loomtozarr(loom_reader):
     from ..writers import LoomToZarr
 

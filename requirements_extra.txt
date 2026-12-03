@@ -1,5 +1,4 @@
 requests
-gensim
 kneed
 matplotlib
 seaborn

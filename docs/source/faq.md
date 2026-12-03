@@ -33,15 +33,7 @@ Scarf and then bring the downsampled cells into Scanpy to perform other downstre
 analyses.
 
 ## Should I use tSNE or UMAP?
-tSNE and UMAP are complementary data visualization tools. tSNE focuses on highlighting
-the largest differences in the dataset while tSNE highlights the even smaller ones. UMAP
-preserves the global structure which may sometimes come at cost of local resolution. We
-suggest using tSNE for large (>50k cells) and atlas scale datasets because of its quick
-runtime and ability to reveal the cellular diversity. UMAP is favoured when identification
-of relationship of clusters is important. UMAP runtime can span in hours on atlas scale
-datasets. In Scarf, UMAP and tSNE use the same initial embedding by default and have the
-same input graph.
-
+tSNE and UMAP are complementary data visualization tools. UMAP highlights the largest differences in a dataset: it preserves the global structure, which may sometimes come at the cost of local resolution. UMAP is favoured when the relationships between clusters are important. tSNE highlights the smaller differences, which reveals more of the cellular diversity. In Scarf, `run_umap` and `run_tsne` lay out the same graph and use the same initial embedding by default. `run_tsne` needs the optional `tsne` extra; see {ref}`installation`.
 
 ## Which clustering should we use, Paris or Leiden?
 The Leiden clustering method is faster than Paris, especially when it comes to large scale
@@ -49,10 +41,12 @@ datasets. On small datasets that we have tested, Leiden clustering results seem 
 concordant with UMAP clustering. Paris, however, clearly shows relationship between clusters
 using the `plot_cluster_tree` method of the DataStore class. Due to low computational
 requirements of both the methods we suggest that you run both the clustering methods and
-visualize them together using `plot_cluster_tree` like this::
+visualize them together using `plot_cluster_tree` like this:
 
-    ds.plot_cluster_tree(cluster_key='RNA_cluster',
-                         fill_by_value='RNA_leiden_cluster')
+```python
+ds.plot_cluster_tree(cluster_key='RNA_cluster',
+                     fill_by_value='RNA_leiden_cluster')
+```
 
 This will allow you test the robustness of clusters and visualize the relationship between
 Leiden clusters as well. Leiden clustering needs the optional `leiden` extra; see
@@ -74,7 +68,7 @@ be used if your data was generated using 10x's kit.
 [Cell Ranger ATAC]: https://support.10xgenomics.com/single-cell-atac/software/pipelines/latest/what-is-cell-ranger-atac
 
 ## Can I use Scarf from R?
-Unfortunately, not yet! Please let the developers know if you would like to create an R API for Scarf.
+No, Scarf has only a Python API.
 
 ## Can I try Scarf without installing anything on my computer?
 Yes, you may try Scarf on Google Colab, an online notebook environment that allows running any

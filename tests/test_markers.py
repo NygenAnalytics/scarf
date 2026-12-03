@@ -45,6 +45,10 @@ def test_mannwhitneyu_matches_scipy(groups):
     )
     group_set = np.unique(groups)
     actual = mannwhitneyu_from_ranks(values.rank(), groups, group_set)
+    # A feature with one value for every cell has no evidence of a difference.
+    # Scarf gives it a p-value of 1. SciPy gave 1 up to 1.17 and gives NaN from
+    # 1.18, so the expected value does not come from SciPy.
+    varying = [feature for feature in values.columns if feature != "constant"]
     expected = pd.DataFrame(
         [
             [
@@ -54,14 +58,15 @@ def test_mannwhitneyu_matches_scipy(groups):
                     alternative="two-sided",
                     method="asymptotic",
                 ).pvalue
-                for feature in values.columns
+                for feature in varying
             ]
             for group in group_set
         ],
         index=group_set,
-        columns=values.columns,
+        columns=varying,
     )
-    pd.testing.assert_frame_equal(actual, expected, rtol=1e-12, atol=0)
+    pd.testing.assert_frame_equal(actual[varying], expected, rtol=1e-12, atol=0)
+    np.testing.assert_array_equal(actual["constant"], 1.0)
     if len(group_set) == 2:
         np.testing.assert_array_equal(actual.loc["a"], actual.loc["b"])
 

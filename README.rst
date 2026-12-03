@@ -7,8 +7,8 @@ memory-efficient analysis capabilities and provides a fast way to work with remo
      <embed>
           <p align="center">
                <div align="center">
-                    <a href="https://github.com/parashardhapola/scarf">
-                         <img src="https://rawcdn.githack.com/parashardhapola/scarf/eefd75a0893a8903b8fcf8c51b5e7cb8e672a272/docs/source/logo_wide.png" alt="Scarf logo" width="600px" />
+                    <a href="https://github.com/NygenAnalytics/scarf">
+                         <img src="https://rawcdn.githack.com/NygenAnalytics/scarf/eefd75a0893a8903b8fcf8c51b5e7cb8e672a272/docs/source/logo_wide.png" alt="Scarf logo" width="600px" />
                     </a>
                     <h3>A framework for memory-efficient analysis of single-cell genomics data</h3>
                </div>
@@ -23,17 +23,14 @@ memory-efficient analysis capabilities and provides a fast way to work with remo
                <a href="https://scarf.readthedocs.io">
                     <img src="https://readthedocs.org/projects/scarf/badge/?version=latest" alt="ReadTheDocs" />
                </a>
-               <a href="https://github.com/parashardhapola/scarf/actions/workflows/pytest.yml">
-                    <img src="https://github.com/parashardhapola/scarf/actions/workflows/pytest.yml/badge.svg" alt="TestStatus" />
+               <a href="https://github.com/NygenAnalytics/scarf/actions/workflows/pytest.yml">
+                    <img src="https://github.com/NygenAnalytics/scarf/actions/workflows/pytest.yml/badge.svg" alt="TestStatus" />
                </a>
-               <a href="https://codecov.io/gh/parashardhapola/scarf">
-                    <img src="https://codecov.io/gh/parashardhapola/scarf/branch/master/graph/badge.svg?token=ZvJXuYq3pd" alt="TestCoverage" />
+               <a href="https://codecov.io/gh/NygenAnalytics/scarf">
+                    <img src="https://codecov.io/gh/NygenAnalytics/scarf/branch/master/graph/badge.svg" alt="TestCoverage" />
                </a>
                <a href="https://pepy.tech/project/scarf">
                     <img src="https://pepy.tech/badge/scarf" alt="PyPiDownloads" />
-               </a>
-               <a href="https://github.com/psf/black">
-                    <img src="https://img.shields.io/badge/code%20style-black-000000.svg" alt="GitHub tweet" />
                </a>
           </p>
           
@@ -48,12 +45,12 @@ memory-efficient analysis capabilities and provides a fast way to work with remo
          
           <p align="center">
                Install with all the dependencies:
-               <code style="background-color: #F0F0F0; padding: 2px 4px; border-radius: 4px; font-family: monospace;">pip install scarf[extra,leiden,harmony]</code>
+               <code style="background-color: #F0F0F0; padding: 2px 4px; border-radius: 4px; font-family: monospace;">pip install scarf[extra,leiden,harmony,tsne]</code>
           </p>          
 
           <br />
           <p align="center">
-               <strong>Need support?</strong> Create an issue <a href="https://github.com/parashardhapola/scarf/issues">on Github</a>.
+               <strong>Need support?</strong> Create an issue <a href="https://github.com/NygenAnalytics/scarf/issues">on Github</a>.
           </p>
          
      </embed>

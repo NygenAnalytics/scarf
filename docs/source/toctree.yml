@@ -45,9 +45,9 @@ subtrees:
     entries:
         - url: https://www.nature.com/articles/s41467-022-32097-3
           title: Scarf paper in Nature Comm
-        - url: https://github.com/parashardhapola/scarf/discussions
+        - url: https://github.com/NygenAnalytics/scarf/discussions
           title: Discussion page
-        - url: https://github.com/parashardhapola/scarf/issues
+        - url: https://github.com/NygenAnalytics/scarf/issues
           title: Report bug
   - caption: Reference manual
     entries:

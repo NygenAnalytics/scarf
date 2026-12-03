@@ -10,6 +10,30 @@ from .utils import controlled_compute, logger, tqdmbar
 
 __all__ = ["AnnStream", "instantiate_knn_index", "fix_knn_query"]
 
+_LSI_PARAM_DEFAULTS = {"n_iter": 2, "n_oversamples": 100}
+
+
+def _lsi_solver_params(lsi_params: dict) -> tuple[int, int]:
+    """Checks `lsi_params` and returns `n_iter` and `n_oversamples`, with the default for a missing key."""
+    unknown = [repr(x) for x in lsi_params if x not in _LSI_PARAM_DEFAULTS]
+    if unknown:
+        raise ValueError(
+            f"Unknown LSI parameter: {', '.join(unknown)}. "
+            f"`lsi_params` accepts only: {', '.join(_LSI_PARAM_DEFAULTS)}."
+        )
+    params = {**_LSI_PARAM_DEFAULTS, **lsi_params}
+    for name, value in params.items():
+        # True and False are integers in Python, and neither is a count.
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, np.integer))
+            or value < 0
+        ):
+            raise ValueError(
+                f"LSI parameter `{name}` must be a non-negative integer, but is {value!r}."
+            )
+    return int(params["n_iter"]), int(params["n_oversamples"])
+
 
 def instantiate_knn_index(
     space, dim, max_elements, ef_construction, M, random_seed, ef, num_threads
@@ -141,9 +165,8 @@ class AnnStream:
                     if disable_reduction is False:
                         self._fit_lsi(lsi_skip_first, lsi_params)
                 else:
-                    # First dimension of LSI captures depth
-                    if lsi_skip_first:
-                        self.loadings = self.loadings[:, 1:]
+                    # Stored loadings are the ones a fit kept. The fit already
+                    # dropped the first component, which tracks sequencing depth.
                     self.dims = self.loadings.shape[1]
                 if disable_reduction:
                     self.reducer = lambda x: x
@@ -261,36 +284,46 @@ class AnnStream:
         self.loadings = self._pca.components_[:-1, :].T
 
     def _fit_lsi(self, lsi_skip_first, lsi_params) -> None:
-        import warnings
+        """Fits the LSI loadings: the leading right singular vectors of the data.
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            from gensim.models import LsiModel
-            from gensim.matutils import Dense2Corpus
+        The right singular vectors are the leading eigenvectors of the Gram matrix, the data transposed times the data. A randomized subspace iteration finds them without holding that features by features matrix. Each pass over the blocks of the data multiplies a basis by the Gram matrix, and a QR decomposition makes the basis orthonormal again. A last pass projects the data on the basis and rotates the basis to the singular vectors.
 
-        for i in ["corpus", "num_topics", "id2word", "chunksize", "dtype"]:
-            if i in lsi_params:
-                del lsi_params[i]
-                logger.warning(
-                    f"Provided parameter, {i}, for LSI model will not be used"
+        Args:
+            lsi_skip_first: If True, one more component is fitted and the first one, which tracks the sequencing depth, is dropped.
+            lsi_params: Solver settings. `n_iter` (default 2) is the number of passes that refine the basis after the first one, so the data is read `n_iter + 2` times. `n_oversamples` (default 100) is the number of columns the basis has beyond the components to fit. More passes and more columns bring the loadings closer to the exact singular vectors.
+        """
+        n_iter, n_oversamples = _lsi_solver_params(lsi_params)
+        n_components = self.dims + int(lsi_skip_first)
+        if n_components > self.nFeats:
+            raise ValueError(
+                f"LSI was asked for {n_components} components, but the data has only {self.nFeats} "
+                "features. Use a smaller `dims` or more features."
+            )
+        width = min(self.nCells, self.nFeats, n_components + n_oversamples)
+        n_passes = n_iter + 2
+        rng = np.random.default_rng(self.randState)
+        basis = np.linalg.qr(rng.standard_normal((self.nFeats, width)))[0]
+        for n in range(1, n_passes):
+            gram_action = np.zeros_like(basis)
+            for block in self.iter_blocks(msg=f"Fitting LSI model ({n}/{n_passes})"):
+                gram_action += block.T @ (block @ basis)
+            if not np.isfinite(gram_action).all():
+                raise ValueError(
+                    "The data given to LSI has NaN or infinite values. LSI needs a finite value "
+                    "for every cell and feature."
                 )
-        self._lsiModel = LsiModel(
-            corpus=Dense2Corpus(
-                controlled_compute(self.data.blocks[0], self.nthreads).T
-            ),
-            num_topics=self.dims + 1,  # +1 because first dim will be discarded
-            chunksize=self.data.chunksize[0],
-            id2word={x: x for x in range(self.data.shape[1])},
-            **lsi_params,
-        )
-        for n, i in enumerate(self.iter_blocks(msg="Fitting LSI model")):
-            if n == 0:
-                continue
-            self._lsiModel.add_documents(Dense2Corpus(i.T))
-        if lsi_skip_first:
-            self.loadings = self._lsiModel.get_topics().T[:, 1:]
-        else:
-            self.loadings = self._lsiModel.get_topics().T
+            basis = np.linalg.qr(gram_action)[0]
+        projected_gram = np.zeros((width, width))
+        for block in self.iter_blocks(msg=f"Fitting LSI model ({n_passes}/{n_passes})"):
+            projected = block @ basis
+            projected_gram += projected.T @ projected
+        eigenvalues, rotations = np.linalg.eigh(projected_gram)
+        order = np.argsort(eigenvalues)[::-1][:n_components]
+        loadings = basis @ rotations[:, order]
+        # A singular vector is defined up to its sign, so the sign that makes the largest entry positive is kept.
+        largest = np.abs(loadings).argmax(axis=0)
+        loadings *= np.sign(loadings[largest, np.arange(n_components)])
+        self.loadings = loadings[:, 1:] if lsi_skip_first else loadings
 
     def _fit_ann(self):
         def _transform_values():

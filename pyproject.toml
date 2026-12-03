@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77", "wheel"]
+requires = ["setuptools>=77", "setuptools-scm>=8", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,17 +7,18 @@ name = "scarf"
 dynamic = ["version", "dependencies", "optional-dependencies"]
 description = "Scarf: A scalable tool for single-cell omics data analysis"
 readme = "pypi_README.rst"
-requires-python = ">=3.11,<3.13"
-license = "BSD-3-Clause AND MIT AND GPL-3.0-only"
-license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/*.txt"]
+requires-python = ">=3.12"
+license = "BSD-3-Clause AND MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{name = "Parashar Dhapola", email = "parashar.dhapola@gmail.com"}]
 keywords = ["single-cell"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Natural Language :: English",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 ]
 
 [project.urls]
@@ -26,7 +27,6 @@ Documentation = "https://scarf.readthedocs.io/en/latest/"
 
 [tool.setuptools]
 include-package-data = false
-script-files = ["bin/sgtsne"]
 
 [tool.setuptools.packages.find]
 include = ["scarf*"]
@@ -34,7 +34,6 @@ exclude = ["scarf.tests*"]
 namespaces = false
 
 [tool.setuptools.dynamic]
-version = {file = ["VERSION"]}
 dependencies = {file = ["requirements.txt"]}
 
 [tool.setuptools.dynamic.optional-dependencies]
@@ -42,17 +41,18 @@ extra = {file = ["requirements_extra.txt"]}
 # GPL-licensed packages, which the default installation leaves out
 harmony = {file = ["requirements_harmony.txt"]}
 leiden = {file = ["requirements_leiden.txt"]}
+tsne = {file = ["requirements_tsne.txt"]}
 
 [dependency-groups]
 test = [
     "pytest",
     "pytest-cov",
     "topacedo",
-    "anndata==0.11.4",
+    "anndata>=0.11.4",
     "pcst-fast",
 ]
 docs = [
-    "anndata==0.11.4",
+    "anndata>=0.11.4",
     "jinja2",
     "jedi",
     "myst-parser",
@@ -66,6 +66,21 @@ docs = [
     "topacedo",
     "nbclient<=0.8",
 ]
+
+[tool.setuptools_scm]
+version_file = "scarf/_version.py"
+
+[tool.uv]
+# The version comes from git, so an environment is rebuilt when the commit or
+# a tag changes. The dependencies come from the requirement files.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "requirements*.txt" },
+    { git = { commit = true, tags = true } },
+]
+# The wheels of pcst-fast 1.0.10, which topacedo uses, were compiled against
+# NumPy 1 and return wrong results under NumPy 2. A build from source is correct.
+no-binary-package = ["pcst-fast"]
 
 [tool.uv.extra-build-variables]
 hnswlib = { HNSWLIB_NO_NATIVE = "1" }
@@ -94,7 +109,6 @@ ignore-nested-classes = true
 ignore-setters = false
 fail-under = 50
 exclude = [
-    "setup.py",
     "docs",
     "scarf/tests"
 ]

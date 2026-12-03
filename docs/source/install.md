@@ -1,139 +1,50 @@
 (installation)=
 # Installation
 
-## Installation through PyPi
-If you already have Python version 3.11.0 or greater, then you can install scarf using `pip`
+Scarf needs Python 3.12 or newer. Install Scarf from PyPI with `pip`:
 
-    pip install scarf[extra,leiden,harmony]
-
-
-````{note}
-On Windows you will need to run the following on PowerShell (run as Administrator):
-
-```{code-block} powershell
-New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" `
--Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
+```bash
+pip install "scarf[extra,leiden,harmony,tsne]"
 ```
 
-This will enable long path lengths on Window. Read more [here](https://docs.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation?tabs=powershell)
+This command installs Scarf with all four extras. A plain `pip install scarf` installs the core: data import, the cell neighbourhood graph, UMAP, Paris clustering, marker search and mapping between datasets.
 
-````
+The installation needs a C++ compiler, such as `g++` or `clang++`. Scarf depends on [hnswlib](https://github.com/nmslib/hnswlib), which has no prebuilt packages (wheels), so `pip` compiles hnswlib on every platform.
 
-## Optional GPL-licensed packages
+## Extras
 
-Scarf is licensed under the BSD 3-Clause License. A few of its methods use packages that are
-licensed under the GPL, which a plain `pip install scarf` leaves out. The command above adds them
-through two extras:
+Each extra adds the packages that one group of methods needs.
 
-- `leiden` installs [leidenalg](https://github.com/vtraag/leidenalg) (GPL-3.0-or-later) and
-  [igraph](https://github.com/igraph/python-igraph) (GPL-2.0-or-later), for `run_leiden_clustering`.
-- `harmony` installs [harmonypy](https://github.com/slowkow/harmonypy) (GPL-3.0-or-later), for
-  Harmony batch correction (`make_graph` with `harmonize=True`) and `metric_lisi`.
+| Extra | Packages | Needed for |
+|---|---|---|
+| `extra` | matplotlib, seaborn, cmocean, datashader, kneed, requests, ipywidgets, ipython-autotime | the plotting methods, `fetch_dataset` and `show_available_datasets`, and the tutorial notebooks |
+| `leiden` | [leidenalg](https://github.com/vtraag/leidenalg) (GPL-3.0-or-later) and [igraph](https://github.com/igraph/python-igraph) (GPL-2.0-or-later) | `run_leiden_clustering` |
+| `harmony` | [harmonypy](https://github.com/slowkow/harmonypy) (GPL-3.0-or-later) | Harmony batch correction (`make_graph` with `harmonize=True`) and `metric_lisi` |
+| `tsne` | [sgtsnepi](https://github.com/alex-unofficial/sgtsnepi-python) (GPL-3.0) | `run_tsne` and `run_unified_tsne` |
 
-Without them, these methods raise an `ImportError` that names the extra to install. Everything
-else works without them, including Paris clustering with `run_clustering`.
+Scarf is licensed under the BSD 3-Clause License. The packages of the `leiden`, `harmony` and `tsne` extras are licensed under the GPL, so a plain `pip install scarf` leaves them out. Without one of these packages, the methods in its row raise an `ImportError` that names the extra to install, and everything else works. The [License](license.md) page holds Scarf's license and the third-party notices.
 
-Scarf also includes the `sgtsne` program, which `run_tsne` runs. It is licensed under the GPL-3.0;
-see the [License](license.md) page.
+## Platforms
 
-## Installing Python
+Scarf is tested on Linux (Ubuntu 24.04) with Python 3.12, 3.13 and 3.14. macOS and Windows are not tested.
 
-To use Scarf you need the Python programming language, version 3.10 or upwards, installed.
+Scarf itself is pure Python. `pip` compiles hnswlib on every platform, and compiles sgtsnepi, which the `tsne` extra installs, where sgtsnepi has no wheel. sgtsnepi has wheels for Linux on x86_64 and for macOS 26 or newer on Apple silicon. On other systems the build of sgtsnepi needs FFTW beside the C++ compiler. sgtsnepi does not support Windows, so leave `tsne` out of the command there: `pip install "scarf[extra,leiden,harmony]"`.
 
-**Step 1:**
+(topacedo_installation)=
+## Cell subsampling with TopACeDo
 
-First, check whether you already have Python installed. To do so, you need to open a terminal
-window (aka command prompt).
+`run_topacedo_sampler` needs the separate [topacedo](https://github.com/parashardhapola/topacedo) package:
 
-```{eval-rst}
-.. tabs::
-
-  .. tab:: Linux
-
-     Pressing key combination `Ctrl+Alt+T` together works on most Linux distributions.
-
-  .. tab:: Windows
-
-     If you have Anaconda installed and see it in the Start Menu then you can skip this step.
-
-     Press `Win+R` keys on your keyboard. Then, type `cmd` and press `Enter`.
-    
-
-  .. tab:: MacOS
-
-     Press `CMD+Space` to open spotlight search, and type `terminal` and hit `RETURN`.
-
+```bash
+pip install topacedo
 ```
 
-**Step 2:**
+topacedo selects cells with pcst-fast. The wheels of pcst-fast were compiled against NumPy 1 and return wrong results under NumPy 2. Scarf checks pcst-fast before it samples, and raises an error when pcst-fast returns a wrong result. The fix is to compile pcst-fast from source:
 
-Okay, once you have got a terminal window open, type `python --version` and press `ENTER`:
+```bash
+pip install --force-reinstall --no-deps --no-binary pcst-fast pcst-fast
+```
 
-Now you may see one of the following three kinds of output:
+## Next steps
 
-- If your output shows you have `Python 3.11.0` or a more recent version.
-  In this case, you are good to go, and you can skip Step 3.
-- If you have an earlier version than 3.10, for example 3.5 or 2.7, then see step 3.
-- If you see an error containing words `not found` or `not recognized` then most
-  likely you do not have a Python version installed on your system. Move to step 3.
-- On Windows you may see a blank line which means that either Python is not installed or that Windows doesn't know where it is installed
-
-
-**Step 3:**
-
-To install the latest version of Python, we suggest using Miniconda. Download appropriate
-version based on your operating system from here:
-https://conda.io/miniconda.html (version Python 3.10 or above).
-
-64-bit version will be suitable for most of the users. If you are confused about 64-bit or 32-bit see this nice
-[post](https://www.techsoup.org/support/articles-and-how-tos/do-i-need-the-32bit-or-64bit)
-
-Once you have downloaded Miniconda please follow their instructions
-[here](https://conda.io/projects/conda/en/latest/user-guide/install/index.html#regular-installation)
-to install it.
-
-Once installed, please confirm that you now have a Python version greater than 3.10.0 by
-typing `python --version` in your terminal. (On Windows if you see a `Anaconda3` directory on your Start Menu then it
-means that Python is installed, and you don't need to check on terminal)
-
-**Additional steps for Windows:**
-
-Windows does not come with essential build tools for compiling C and C++ code. We need to install these:
-- Click on `Download Build Tools` from this webpage: https://visualstudio.microsoft.com/visual-cpp-build-tools
-- Run the downloaded file and in the `Workloads` section check the module called: `Desktop development with C++`.
-- Click on `Install` button on lower right corner.
-
-That's it now you have the required build tools.
-
-
-**Step 3.5 (Optional but highly recommended)**
-
-We recommend that you first create an environment that you then install scarf into. 
-If you have followed the steps above, and you are using conda you create an environment
-by typing ``conda create --name scarf_env python=3.11`` in your terminal (Windows users must use Anaconda Prompt)
-
-This will also install python 3.10 into that environment. One of the benefits of working with
-environments is that you minimize the risk of some required package that you are using for
-something different (e.g. if you have another package that requires numpy to be of an older
-version) is being updated without you wanting it to. This way you can keep the installation
-contained.
-
-To activate the environment type `conda activate scarf_env`. 
-To know more about conda's environment management check this out: 
-https://conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html
-
-
-**Step 4:**
-
-Now, in your terminal, type this to install the latest version of Scarf:
-`pip install scarf[extra,leiden,harmony]`
-
-**Step 4.5 (Optional)**
-
-Most users will use Scarf as in an interactive environment using Jupyter notebooks/lab.
-You can install Jupyter lab like using command: `pip install jupyterlab` .
-Thereafter, you can launch the Jupyter server by typing `jupyter lab`
-
-
-**Additional steps for Windows:**
-Run the following command before launching Jupyter server for the first time: `conda install -y pywin32`
+Follow the {ref}`workflow for scRNA-Seq data <scrna_seq_workflow>` to analyse a first dataset. To install Scarf from a clone of the repository instead, see {ref}`development_setup`.

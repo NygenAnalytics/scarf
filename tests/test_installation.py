@@ -1,23 +1,28 @@
-import os
-import shutil
-import sys
-import sysconfig
-from pathlib import Path
+"""What the installed Scarf distribution requires."""
+
+from importlib import metadata
 
 import pytest
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+
+# GPL-licensed packages that Scarf can call, and the extra that installs each
+EXTRA_OF_GPL_PACKAGE = {
+    "harmonypy": "harmony",
+    "leidenalg": "leiden",
+    "sgtsnepi": "tsne",
+}
 
 
-def test_sgtsne_is_installed():
-    executable = Path(sysconfig.get_path("scripts")) / "sgtsne"
-    source = Path(__file__).resolve().parents[1] / "bin" / "sgtsne"
-    assert executable.is_file()
-    assert executable.read_bytes() == source.read_bytes()
+@pytest.mark.parametrize("package, extra", EXTRA_OF_GPL_PACKAGE.items())
+def test_gpl_package_is_required_only_by_its_extra(package, extra):
+    requirements = [Requirement(line) for line in metadata.requires("scarf")]
+    (requirement,) = [r for r in requirements if canonicalize_name(r.name) == package]
 
-
-@pytest.mark.skipif(sys.platform != "linux", reason="SG-tSNE targets Linux")
-def test_sgtsne_is_on_path():
-    executable = Path(sysconfig.get_path("scripts")) / "sgtsne"
-    assert os.access(executable, os.X_OK)
-    command = shutil.which("sgtsne")
-    assert command is not None
-    assert Path(command).resolve() == executable.resolve()
+    assert requirement.marker is not None
+    assert requirement.marker.evaluate({"extra": extra})
+    # A plain installation and the other extras leave the package out
+    other_extras = set(metadata.metadata("scarf").get_all("Provides-Extra")) - {extra}
+    assert other_extras >= {"extra"}
+    for other in ["", *other_extras]:
+        assert not requirement.marker.evaluate({"extra": other})

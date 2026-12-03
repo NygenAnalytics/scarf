@@ -1716,7 +1716,7 @@ class CSVReader:
         cell_data_cols: Names of columns to include in cell metadata rather than count matrix. Must be provided as a
                        list even if just one column. (Default value: None)
         batch_size: Number of lines to read at a time. Decrease this value if you have too many columns.
-                    (Default value: 50,000)
+                    (Default value: 10,000)
         pandas_kwargs: A dictionary of keyword arguments to be passed to Pandas read_csv function.
 
     Attributes:

@@ -606,7 +606,7 @@ class AssayMerge:
         """Copy the values from individual assays to the merged assay.
 
         Args:
-            nthreads: Number of compute threads to use. (Default value: 2)
+            nthreads: Number of compute threads to use. (Default value: 4)
 
         Returns:
         """

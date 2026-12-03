@@ -9,7 +9,7 @@ an import of such files writes.
 import h5py
 import numpy as np
 import pytest
-from matrix_market_files import (
+from tests.matrix_market_files import (
     import_store,
     store_content,
     write_10x_h5,

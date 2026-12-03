@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from test_seurat_reader import _Wire
+from tests.test_seurat_reader import _Wire
 
 import scarf._readers.seurat as seurat_module
 from scarf._readers._rds import R_INT_NA, RdsFormatError, RType

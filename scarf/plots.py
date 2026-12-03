@@ -351,8 +351,11 @@ def plot_mean_var(
 ):
     """Shows a mean-variance plot."""
     _, ax = plt.subplots(1, 1, figsize=fig_size)
-    nzm = np.log2(nzm)
-    fv = np.log2(fv)
+    # A feature with a mean or a variance of zero has no place on a log axis.
+    # Its logarithm is -inf, which the scatter leaves out.
+    with np.errstate(divide="ignore"):
+        nzm = np.log2(nzm)
+        fv = np.log2(fv)
     ax.scatter(nzm[~hvg], fv[~hvg], alpha=0.6, c=n_cells[~hvg], cmap=cmaps[0], s=ss[0])
     ax.scatter(
         nzm[hvg],
@@ -594,7 +597,7 @@ def _scatter_legends(
             else:
                 ax.title.set_text(vc)
             ax.title.set_fontsize(title_fontsize)
-        centers = df[[x, y, vc]].groupby(vc).median().T
+        centers = df[[x, y, vc]].groupby(vc, observed=True).median().T
         for i in centers:
             if ondata:
                 ax.text(

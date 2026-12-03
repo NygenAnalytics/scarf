@@ -15,23 +15,35 @@ jobs:
 
   build:
     name: Build distribution
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
 
     steps:
     - uses: actions/checkout@v7
       with:
         ref: ${{ github.sha }}
-    - name: Require the release tag to match VERSION
+        # setuptools-scm reads the version from the tags.
+        fetch-depth: 0
+    - name: Require the release tag to name the tested commit
       env:
         RELEASE_TAG: ${{ github.event.release.tag_name }}
-      run: test "$RELEASE_TAG" = "$(cat VERSION)"
+      run: test "$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")" = "$GITHUB_SHA"
     - name: Install uv
       uses: astral-sh/setup-uv@v9.0.0
       with:
         python-version: "3.12"
-        version: "0.11.7"
+        version: "0.13.5"
     - name: Build a binary wheel and a source tarball
       run: uv build --python 3.12
+    - name: Require the built files to carry the release tag as their version
+      env:
+        RELEASE_TAG: ${{ github.event.release.tag_name }}
+      # A tag that is not the plain version, such as v0.34.0, or a build that
+      # is not exactly at the tag, gives other file names.
+      run: |
+        ls -l dist
+        test -f "dist/scarf-${RELEASE_TAG}-py3-none-any.whl"
+        test -f "dist/scarf-${RELEASE_TAG}.tar.gz"
+        test "$(ls dist | wc -l)" -eq 2
     - name: Store the distribution packages
       uses: actions/upload-artifact@v7
       with:
@@ -44,7 +56,7 @@ jobs:
     needs:
       - verify
       - build
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     environment:
       name: pypi
       url: https://pypi.org/p/scarf
