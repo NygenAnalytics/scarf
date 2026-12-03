@@ -6,7 +6,6 @@ from typing import Iterable, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
-from scipy.sparse import csr_matrix
 from zarr.core import Array as zarrArrayType
 
 from .ann import AnnStream
@@ -101,98 +100,6 @@ def compute_simpson(
 
 
 # SILHOUETTE SCORE - The Silhouette Score
-def knn_to_csr_matrix(
-    neighbor_indices: np.ndarray, neighbor_distances: np.ndarray
-) -> csr_matrix:
-    """Convert k-nearest neighbors data to a Compressed Sparse Row (CSR) matrix.
-
-    Creates a sparse adjacency matrix representation of the k-nearest neighbors graph
-    where edge weights are the distances between points.
-
-    Args:
-        neighbor_indices: Indices matrix from k-nearest neighbors, shape (n_samples, k)
-        neighbor_distances: Distances matrix from k-nearest neighbors, shape (n_samples, k)
-
-    Returns:
-        scipy.sparse.csr_matrix: Sparse adjacency matrix of shape (n_samples, n_samples)
-        where non-zero entries represent distances between neighboring points
-    """
-    num_samples, num_neighbors = neighbor_indices.shape
-    row_indices = np.repeat(np.arange(num_samples), num_neighbors)
-    return csr_matrix(
-        (neighbor_distances[:].flatten(), (row_indices, neighbor_indices[:].flatten())),
-        shape=(num_samples, num_samples),
-    )
-
-
-def calculate_weighted_cluster_similarity(
-    knn_graph: csr_matrix, cluster_labels: np.ndarray
-) -> np.ndarray:
-    """Calculate similarity between clusters based on shared weighted edges.
-
-    Uses a weighted Jaccard index to compute similarities between clusters in a KNN graph.
-
-    Args:
-        knn_graph: CSR matrix representing the KNN graph, shape (n_samples, n_samples)
-        cluster_labels: Cluster assignments for each node, must be contiguous integers
-            starting from 0
-
-    Returns:
-        np.ndarray: Symmetric matrix of shape (n_clusters, n_clusters) containing
-        pairwise similarities between clusters
-
-    Raises:
-        AssertionError: If cluster labels are not contiguous integers starting from 0
-    """
-    unique_cluster_ids = np.unique(cluster_labels)
-    expected_cluster_ids = np.arange(0, len(unique_cluster_ids))
-    assert np.array_equal(unique_cluster_ids, expected_cluster_ids), (
-        "Cluster labels must be contiguous integers starting at 1"
-    )
-
-    num_clusters = len(unique_cluster_ids)
-    inter_cluster_weights = np.zeros((num_clusters, num_clusters))
-
-    for cluster_id in unique_cluster_ids:
-        nodes_in_cluster = np.where(cluster_labels == cluster_id)[0]
-        neighbor_cluster_labels = cluster_labels[knn_graph[nodes_in_cluster].indices]
-        neighbor_edge_weights = knn_graph[nodes_in_cluster].data
-
-        for neighbor_cluster, edge_weight in zip(
-            neighbor_cluster_labels, neighbor_edge_weights
-        ):
-            inter_cluster_weights[cluster_id, neighbor_cluster] += edge_weight
-
-    # assert inter_cluster_weights.sum() == knn_graph.data.sum()
-
-    # Ensure symmetry
-    inter_cluster_weights = (inter_cluster_weights + inter_cluster_weights.T) / 2
-
-    # Calculate total weights for each cluster
-    total_cluster_weights = np.array(
-        [inter_cluster_weights[i - 1].sum() for i in unique_cluster_ids]
-    )
-
-    # Calculate similarity using weighted Jaccard index
-    similarity_matrix = np.zeros((num_clusters, num_clusters))
-
-    for i in range(num_clusters):
-        for j in range(i, num_clusters):
-            weight_union = (
-                total_cluster_weights[i]
-                + total_cluster_weights[j]
-                - inter_cluster_weights[i, j]
-            )
-            if weight_union > 0:
-                similarity = inter_cluster_weights[i, j] / weight_union
-                similarity_matrix[i, j] = similarity_matrix[j, i] = similarity
-
-    # Set diagonal to 1 (self-similarity)
-    # np.fill_diagonal(similarity_matrix, 1.0)
-
-    return similarity_matrix
-
-
 def calculate_top_k_neighbor_distances(
     matrix_a: np.ndarray, matrix_b: np.ndarray, k: int
 ) -> np.ndarray:
@@ -271,114 +178,98 @@ def process_cluster(
 def silhouette_scoring(
     ds: DataStore,
     ann_obj: AnnStream,
-    graph: csr_matrix,
     hvg_data: Union[np.ndarray, zarrArrayType],
     assay_type: str,
     res_label: str,
-) -> Optional[np.ndarray]:
+    cell_key: str = "I",
+) -> np.ndarray:
     """Compute modified silhouette scores for clusters in single-cell data.
 
-    This implementation differs from the standard silhouette score by using
-    a graph-based approach and comparing clusters to their nearest neighbors.
+    Two samples of up to 11 cells are drawn from every cluster. The score of a
+    cluster compares the distances between its two samples with the distances
+    from its first sample to the nearest other cluster, which is the cluster
+    whose sample is closest.
 
     Args:
         ds: DataStore object containing cell metadata
         ann_obj: Object containing dimensionality reduction method
-        graph: CSR matrix representing the KNN graph
-        hvg_data: Expression data for highly variable genes
-        assay_type: Type of assay (e.g., 'RNA', 'ATAC')
+        hvg_data: Normalized data of the cells of `cell_key`, which `ann_obj` reduces
+        assay_type: Name of the assay. The cluster labels are read from the
+            cell metadata column `<assay_type>_<res_label>`
         res_label: Label for clustering resolution
+        cell_key: Cell key of the graph that the clusters are scored on
 
     Returns:
-        Optional[np.ndarray]: Array of silhouette scores for each cluster,
-        or None if cluster labels are not found
+        np.ndarray: Array of silhouette scores, one for each cluster in the
+        sorted order of the cluster labels
+
+    Raises:
+        ValueError: If the cluster labels are not found, do not cover the cells
+            of `hvg_data`, or hold fewer than two clusters
 
     Notes:
         Scores are calculated using a sampling approach for efficiency.
         NaN values indicate clusters that couldn't be scored due to size constraints.
     """
-    try:
-        clusters = ds.cells.fetch(f"{assay_type}_{res_label}") - 1  # RNA_{res_label}
-    except KeyError:
-        logger.error(f"Cluster labels not found for {assay_type}_{res_label}")
-        return None
+    column = f"{assay_type}_{res_label}"
+    if column not in ds.cells.columns:
+        raise ValueError(
+            f"The cell metadata has no column '{column}' to read the cluster labels from. "
+            f"`res_label` is the column name without the assay name: '{res_label}' was given."
+        )
+    clusters = ds.cells.fetch(column, key=cell_key)
+    if clusters.shape[0] != hvg_data.shape[0]:
+        raise ValueError(
+            f"The column '{column}' has {clusters.shape[0]} cluster labels for cell key '{cell_key}', "
+            f"but the data to score has {hvg_data.shape[0]} cells."
+        )
+    cluster_ids = np.unique(clusters)
+    if len(cluster_ids) < 2:
+        raise ValueError(
+            f"Silhouette scores compare clusters, and the column '{column}' holds {len(cluster_ids)} "
+            f"cluster for cell key '{cell_key}'. At least two are needed."
+        )
 
-    cluster_similarity = calculate_weighted_cluster_similarity(graph, clusters)
+    samples = []
+    for cluster_id in tqdmbar(cluster_ids, desc="Calculating Silhouette Scores"):
+        cluster_cells = np.where(clusters == cluster_id)[0]
+        # Each cluster is sampled at its own size, so a small cluster does not
+        # shrink the samples of the others.
+        k = min(11, len(cluster_cells) // 2)
+        if k < 2:
+            logger.warning(
+                f"Cluster {cluster_id} has fewer than 4 cells, which is too few to sample twice. "
+                "It gets no score."
+            )
+            samples.append(None)
+        else:
+            samples.append(process_cluster(cluster_cells, hvg_data, ann_obj, k))
 
-    k = 11
     score = []
-
-    for n, i in enumerate(cluster_similarity):
-        this_cluster_cells = np.where(clusters == n)[0]
-        if len(this_cluster_cells) < 2 * k:
-            k = int(len(this_cluster_cells) / 2)
-            logger.warning(
-                f"Warning: Cluster {n} has fewer than 22 cells. Will adjust k to {k} instead"
-            )
-
-    for n, i in tqdmbar(
-        enumerate(cluster_similarity),
-        total=len(cluster_similarity),
-        desc="Calculating Silhouette Scores",
-    ):
-        this_cluster_cells = np.where(clusters == n)[0]
-        np.random.shuffle(this_cluster_cells)
-        data_this_cells, data_this_cells_2 = process_cluster(
-            # n,
-            this_cluster_cells,
-            hvg_data,
-            ann_obj,
-            k,
-        )
-
-        if data_this_cells.size == 0 or data_this_cells_2.size == 0:
-            logger.warning(f"Warning: Reduced data for cluster {n} is empty. Skipping.")
+    for n, sample in enumerate(samples):
+        if sample is None:
             score.append(np.nan)
             continue
-
-        k_neighbors = min(k - 1, data_this_cells_2.shape[0] - 1)
-
-        if k_neighbors < 1:
-            logger.warning(
-                f"Warning: Not enough points in cluster {n} for comparison. Skipping."
-            )
-            score.append(np.nan)
-            continue
-
+        data_this_cells, data_this_cells_2 = sample
         self_dist = calculate_top_k_neighbor_distances(
-            data_this_cells, data_this_cells_2, k - 1
+            data_this_cells, data_this_cells_2, data_this_cells_2.shape[0] - 1
         ).mean()
-
-        nearest_cluster = np.argsort(i)[-1]
-        nearest_cluster_cells = np.where(clusters == nearest_cluster)[0]
-        np.random.shuffle(nearest_cluster_cells)
-
-        if len(nearest_cluster_cells) < k:
+        # The nearest cluster is the other cluster whose sample is closest
+        other_dists = [
+            calculate_top_k_neighbor_distances(
+                data_this_cells, other[0], other[0].shape[0] - 1
+            ).mean()
+            for m, other in enumerate(samples)
+            if m != n and other is not None
+        ]
+        if len(other_dists) == 0:
             logger.warning(
-                f"Warning: Nearest cluster {nearest_cluster} has fewer than {k} cells. Skipping."
+                f"Cluster {cluster_ids[n]} has no other cluster of at least 4 cells to compare with. "
+                "It gets no score."
             )
             score.append(np.nan)
             continue
-
-        data_nearest_cells, _ = process_cluster(
-            # nearest_cluster,
-            nearest_cluster_cells,
-            hvg_data,
-            ann_obj,
-            k,
-        )
-
-        if data_nearest_cells.size == 0:
-            logger.warning(
-                f"Warning: Reduced data for nearest cluster {nearest_cluster} is empty. Skipping."
-            )
-            score.append(np.nan)
-            continue
-
-        other_dist = calculate_top_k_neighbor_distances(
-            data_this_cells, data_nearest_cells, k - 1
-        ).mean()
-
+        other_dist = min(other_dists)
         score.append((other_dist - self_dist) / max(self_dist, other_dist))
 
     return np.array(score)

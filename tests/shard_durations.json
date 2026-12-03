@@ -60,6 +60,7 @@
   "tests/test_seurat_values.py": 0.0,
   "tests/test_shards.py": 0.0,
   "tests/test_silhouette_named_graph.py": 1.9,
+  "tests/test_silhouette_scores.py": 25.2,
   "tests/test_sparse_row_store.py": 6.5,
   "tests/test_summary_statistics.py": 1.5,
   "tests/test_text_columns.py": 0.5,
