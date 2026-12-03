@@ -2,97 +2,13 @@
 
 from typing import Tuple
 
-import dask.array as daskarr
 import numpy as np
 import pandas as pd
 
 from .assay import Assay
-from .utils import controlled_compute, show_dask_progress, logger, tqdmbar
+from .utils import controlled_compute, logger, tqdmbar
 
-__all__ = ["align_features", "coral"]
-
-
-def _cov_diaged(da: daskarr) -> daskarr:
-    a = daskarr.cov(da, rowvar=0)
-    a[a == np.inf] = 0
-    a[a == np.nan] = 0
-    return a + np.eye(a.shape[0])
-
-
-def _correlation_alignment(s: daskarr, t: daskarr, nthreads: int) -> daskarr:
-    from scipy.linalg import fractional_matrix_power as fmp
-    from threadpoolctl import threadpool_limits
-
-    s_cov = show_dask_progress(
-        _cov_diaged(s), f"CORAL: Computing source covariance", nthreads
-    )
-    t_cov = show_dask_progress(
-        _cov_diaged(t), f"CORAL: Computing target covariance", nthreads
-    )
-    logger.info(
-        "Calculating fractional power of covariance matrices. This might take a while... "
-    )
-    with threadpool_limits(limits=nthreads):
-        a_coral = np.dot(fmp(s_cov, -0.5), fmp(t_cov, 0.5))
-    logger.info("Fractional power calculation complete")
-    return daskarr.dot(s, a_coral)
-
-
-def coral(source_data, target_data, assay, feat_key: str, cell_key: str, nthreads: int):
-    """Applies CORAL error correction to the input data.
-
-    Args:
-        source_data ():
-        target_data ():
-        assay ():
-        feat_key ():
-        cell_key ():
-        nthreads ():
-    """
-    from .writers import dask_to_zarr
-    from .utils import clean_array
-
-    sm = clean_array(
-        show_dask_progress(
-            source_data.mean(axis=0),
-            "CORAL: Computing source feature means",
-            nthreads,
-        )
-    )
-    sd = clean_array(
-        show_dask_progress(
-            source_data.std(axis=0),
-            "CORAL: Computing source feature stdev",
-            nthreads,
-        ),
-        1,
-    )
-    tm = clean_array(
-        show_dask_progress(
-            target_data.mean(axis=0),
-            "CORAL: Computing target feature means",
-            nthreads,
-        )
-    )
-    td = clean_array(
-        show_dask_progress(
-            target_data.std(axis=0),
-            "CORAL: Computing target feature stdev",
-            nthreads,
-        ),
-        1,
-    )
-    data = _correlation_alignment(
-        (source_data - sm) / sd, (target_data - tm) / td, nthreads
-    )
-    dask_to_zarr(
-        data,
-        assay.z["/"],
-        f"{assay.z.name}/normed__{cell_key}__{feat_key}/data_coral",
-        1000,
-        nthreads,
-        msg="Writing out coral corrected data",
-    )
+__all__ = ["align_features"]
 
 
 def _order_features(

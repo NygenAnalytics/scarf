@@ -637,9 +637,7 @@ class GraphDataStore(BaseDataStore):
                              reduced dimensions. `dims` parameter is ignored when this is provided.
                              (Default value: None)
             feat_scaling: If True (default) then the feature will be z-scaled otherwise not. It is highly recommended
-                          that this is kept as True unless you know what you are doing. `feat_scaling` is internally
-                          turned off when during cross sample mapping using CORAL normalized values are being used.
-                          Read more about this in `run_mapping` method.
+                          that this is kept as True unless you know what you are doing.
             lsi_skip_first: Whether to remove the first LSI dimension when using ATAC-Seq data.
             harmonize: Run Harmony to perform batch integration. This needs the optional `harmonypy` package,
                        which can be installed with: pip install scarf[harmony]
