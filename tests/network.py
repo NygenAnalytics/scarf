@@ -5,7 +5,7 @@ be reached they skip with a reason that starts with `NETWORK_SKIP`, and the run
 ends with a warning that names each of them, so a run without a network is not
 mistaken for a run of the whole suite.
 
-The root `conftest.py` loads this module as a plugin.
+The pytest options in `pyproject.toml` load this module as a plugin.
 """
 
 import pytest

@@ -7,7 +7,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace
-COPY pyproject.toml uv.lock pypi_README.rst LICENSE THIRD_PARTY_NOTICES.md .python-version ./
+COPY pyproject.toml uv.lock README.md LICENSE THIRD_PARTY_NOTICES.md .python-version ./
 COPY scarf ./scarf
 # .dockerignore keeps .git out of the image, so setuptools-scm cannot read the
 # version. To record it, pass a PEP 440 version, for example

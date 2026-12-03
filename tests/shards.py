@@ -10,7 +10,7 @@ first, so that a long file does not start late and finish after the rest.
 `--store-shard-durations` records the seconds of every file that ran into the
 same file, keeping the records of files that did not run.
 
-The root `conftest.py` loads this module as a plugin.
+The pytest options in `pyproject.toml` load this module as a plugin.
 """
 
 import json

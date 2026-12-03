@@ -7,13 +7,8 @@ exclude .readthedocs.yml
 exclude Dockerfile
 exclude .dockerignore
 exclude .python-version
-exclude conftest.py
 exclude uv.lock
-exclude README.rst
-prune scarf_toolkit.egg-info
 prune docs
 prune scarf/tests
 prune tests
-prune .circleci
 prune .github
-include pypi_README.rst
