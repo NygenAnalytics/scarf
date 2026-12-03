@@ -6,11 +6,6 @@
 !THIRD_PARTY_NOTICES.md
 !pyproject.toml
 !pypi_README.rst
-!requirements.txt
-!requirements_extra.txt
-!requirements_harmony.txt
-!requirements_leiden.txt
-!requirements_tsne.txt
 !uv.lock
 !scarf/**/*.py
 scarf/tests

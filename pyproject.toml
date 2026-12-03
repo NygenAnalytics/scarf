@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scarf"
-dynamic = ["version", "dependencies", "optional-dependencies"]
+dynamic = ["version"]
 description = "Scarf: A scalable tool for single-cell omics data analysis"
 readme = "pypi_README.rst"
 requires-python = ">=3.12"
@@ -20,6 +20,53 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
 ]
+dependencies = [
+    "dask[array]<=2024.7.1",
+    "h5py>=3.3.0",
+    "hnswlib==0.8.0",
+    "joblib",
+    "loguru",
+    "networkx>=3.4.2",
+    "numba>=0.61.2",
+    # Zarr 2 reads and writes its chunks with numcodecs, which dropped what Zarr 2
+    # uses in 0.16.
+    "numcodecs<0.16",
+    "numpy>=1.26.4",
+    "packaging",
+    "pandas<3",
+    "polars<=1.25",
+    "pyarrow<26",
+    "scikit-learn>=1.6.1",
+    "scikit-network>=0.33.2",
+    # scipy 1.15.0 to 1.16.1 bundle OpenBLAS 0.3.28, which crashes once a process
+    # raises its BLAS threads above the count BLAS started with, as make_graph does
+    # with nthreads above OMP_NUM_THREADS.
+    "scipy>=1.16.2",
+    "statsmodels",
+    "threadpoolctl",
+    "tqdm",
+    # umap-learn 0.6 changed the layout functions that run_umap calls.
+    "umap-learn<0.6",
+    # Scarf stores are Zarr version 2 stores.
+    "zarr>=2.16.0,<3",
+    "zstandard>=0.22.0",
+]
+
+[project.optional-dependencies]
+extra = [
+    "requests",
+    "kneed",
+    "matplotlib",
+    "seaborn",
+    "cmocean",
+    "datashader",
+    "ipython-autotime",
+    "ipywidgets",
+]
+# GPL-licensed packages, which the default installation leaves out
+harmony = ["harmonypy==0.0.10"]
+leiden = ["leidenalg==0.10.2"]
+tsne = ["sgtsnepi>=0.7"]
 
 [project.urls]
 Homepage = "https://github.com/NygenAnalytics/scarf"
@@ -32,16 +79,6 @@ include-package-data = false
 include = ["scarf*"]
 exclude = ["scarf.tests*"]
 namespaces = false
-
-[tool.setuptools.dynamic]
-dependencies = {file = ["requirements.txt"]}
-
-[tool.setuptools.dynamic.optional-dependencies]
-extra = {file = ["requirements_extra.txt"]}
-# GPL-licensed packages, which the default installation leaves out
-harmony = {file = ["requirements_harmony.txt"]}
-leiden = {file = ["requirements_leiden.txt"]}
-tsne = {file = ["requirements_tsne.txt"]}
 
 [dependency-groups]
 test = [
@@ -72,10 +109,9 @@ version_file = "scarf/_version.py"
 
 [tool.uv]
 # The version comes from git, so an environment is rebuilt when the commit or
-# a tag changes. The dependencies come from the requirement files.
+# a tag changes.
 cache-keys = [
     { file = "pyproject.toml" },
-    { file = "requirements*.txt" },
     { git = { commit = true, tags = true } },
 ]
 # The wheels of pcst-fast 1.0.10, which topacedo uses, were compiled against
