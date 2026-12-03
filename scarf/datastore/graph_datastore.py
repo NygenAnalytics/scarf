@@ -444,6 +444,34 @@ class GraphDataStore(BaseDataStore):
         latest_knn = ann_loc.attrs["latest_knn"]
         return latest_knn
 
+    @staticmethod
+    def _knn_loc_levels(knn_loc: str) -> List[str]:
+        """Splits the location of a KNN graph into its five levels: the assay,
+        the normalized data, the reduction, the ANN index and the KNN graph.
+
+        Args:
+            knn_loc: Location of a KNN graph in the Zarr hierarchy.
+
+        Returns:
+            The names of the five levels
+
+        Raises:
+            ValueError: If `knn_loc` is not the location of a KNN graph
+        """
+        levels = knn_loc.split("/")
+        if len(levels) != 5 or [x.split("__")[0] for x in levels[1:]] != [
+            "normed",
+            "reduction",
+            "ann",
+            "knn",
+        ]:
+            raise ValueError(
+                f"`knn_loc` is not the location of a KNN graph: {knn_loc}. A KNN graph is stored at "
+                "<assay>/normed__<cell key>__<feature key>/reduction__<method>__<dims>__<cell key>/"
+                "ann__<metric>__<efc>__<ef>__<m>__<random state>/knn__<k>"
+            )
+        return levels
+
     def _get_ini_embed(
         self, from_assay: str, cell_key: str, feat_key: str, n_comps: int
     ) -> np.ndarray:
