@@ -1670,9 +1670,12 @@ class GraphDataStore(BaseDataStore):
 
         try:
             from topacedo import TopacedoSampler
-        except ImportError:
-            logger.error("Could not find topacedo package")
-            return None
+        except ImportError as error:
+            raise ImportError(
+                "run_topacedo_sampler needs the topacedo package, which could not "
+                "be imported. Install it with: pip install topacedo"
+            ) from error
+        _require_working_pcst_fast()
 
         from_assay, cell_key, feat_key = self._get_latest_keys(
             from_assay, cell_key, feat_key
@@ -2228,3 +2231,28 @@ class GraphDataStore(BaseDataStore):
         zge[:, 0] = merged_graph.row
         zge[:, 1] = merged_graph.col
         zgw[:] = merged_graph.data
+
+
+def _require_working_pcst_fast() -> None:
+    """Raises RuntimeError when the installed pcst-fast gives a wrong answer.
+
+    TopACeDo selects cells with pcst-fast. The wheels of pcst-fast 1.0.10 were
+    compiled against NumPy 1. Under NumPy 2 they return arrays of zeros and
+    raise nothing, so the sampler would keep a single cell. A pcst-fast that is
+    compiled from source against the installed NumPy is correct. The check
+    solves a path of four nodes whose answer is known: the two nodes with a
+    prize and the node between them.
+    """
+    import pcst_fast
+
+    edges = np.array([[0, 1], [1, 2], [2, 3]], dtype=np.int64)
+    prizes = np.array([10.0, 0.0, 10.0, 0.0])
+    costs = np.ones(3)
+    nodes, kept_edges = pcst_fast.pcst_fast(edges, prizes, costs, -1, 1, "strong", 0)
+    if sorted(nodes.tolist()) != [0, 1, 2] or sorted(kept_edges.tolist()) != [0, 1]:
+        raise RuntimeError(
+            "The installed pcst-fast, which TopACeDo uses to select cells, returns "
+            f"wrong results with NumPy {np.__version__}: its prebuilt wheels were "
+            "compiled against NumPy 1. Reinstall it from source with: "
+            "pip install --force-reinstall --no-binary pcst-fast pcst-fast"
+        )

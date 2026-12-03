@@ -7,7 +7,7 @@ RUN apt-get update \
 
 FROM ubuntu:22.04
 
-COPY --from=ghcr.io/astral-sh/uv:0.11.7 /uv /uvx /usr/local/bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.5 /uv /uvx /usr/local/bin/
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential ca-certificates libfftw3-double3 libmetis5 libtbbmalloc2 \
