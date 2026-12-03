@@ -456,8 +456,11 @@ def knn_clustering(
         ann_params = {}
     default_ann_params.update(ann_params)
     ann_idx = instantiate_knn_index(**default_ann_params)
-    return fix_cluster_order(
-        d_array,
-        make_clusters(make_knn_mat(d_array, n_neighbours, n_threads), n_clusters),
-        n_threads,
-    )
+    clusters = make_clusters(make_knn_mat(d_array, n_neighbours, n_threads), n_clusters)
+    n_found = len(np.unique(clusters))
+    if n_found != n_clusters:
+        raise ValueError(
+            f"The clustering gave {n_found} clusters, not the {n_clusters} asked for with `n_clusters`. This "
+            f"happens when many of the {d_array.shape[0]} rows are copies of each other or hold NaN."
+        )
+    return fix_cluster_order(d_array, clusters, n_threads)

@@ -8,6 +8,7 @@ for other graphs. The last tests cover what `run_pseudotime_marker_search`,
 cells that have no pseudotime.
 """
 
+import re
 from contextlib import contextmanager
 from itertools import pairwise
 from pathlib import Path
@@ -880,9 +881,9 @@ def test_marker_search_leaves_out_cells_without_pseudotime(trajectory):
     )
 
 
-def aggregate(ds, cell_key, cluster_label):
+def aggregate(ds, cell_key, cluster_label, **settings):
     """Aggregates with typical arguments, in sizes that fit 24 scored cells."""
-    ds.run_pseudotime_aggregation(
+    arguments = dict(
         from_assay="RNA",
         cell_key=cell_key,
         feat_key="I",
@@ -899,6 +900,7 @@ def aggregate(ds, cell_key, cluster_label):
         ann_params=None,
         nan_cluster_value=-1,
     )
+    ds.run_pseudotime_aggregation(**(arguments | settings))
     group = ds.zw[f"RNA/aggregated_{cell_key}_I_{TRAJECTORY_PTIME}"]
     return group["data"][:], group["feature_indices"][:], group["valid_features"][:]
 
@@ -1039,3 +1041,62 @@ def test_heatmap_is_drawn_when_cells_have_no_pseudotime(trajectory):
     )
     expected = np.sort(ptime[SCORED]).reshape(6, 4).mean(axis=1)
     np.testing.assert_allclose(bar, expected, rtol=0, atol=1e-9)
+
+
+def test_fewer_ordered_cells_than_two_windows_are_refused(trajectory):
+    ds, _, _ = trajectory
+    # 24 of the 36 selected cells have pseudotime. The rolling mean gives the first
+    # and the last `window_size` cells one value each, so 12 is the largest window
+    # that leaves a cell a window of its own.
+    message = (
+        "Smoothing with `window_size`=13 needs at least 26 ordered cells, but only 24 of the 36 "
+        f"cells of cell key 'trajectory' have a value in '{TRAJECTORY_PTIME}'"
+    )
+
+    with pytest.raises(ValueError, match=re.escape(message)) as error:
+        aggregate(ds, "trajectory", "modules", window_size=13)
+
+    assert "use a `window_size` of at most 12" in str(error.value)
+    # Nothing is stored for the refused call
+    assert "modules" not in ds.RNA.feats.columns
+    assert f"aggregated_trajectory_I_{TRAJECTORY_PTIME}" not in ds.zw["RNA"]
+
+    data, _, valid = aggregate(ds, "trajectory", "modules", window_size=12)
+    assert np.isfinite(data[valid]).all()
+    modules = ds.RNA.feats.fetch_all("modules")
+    assert set(modules[valid]) == {1, 2}
+    assert modules[GENES.index("up")] != modules[GENES.index("down")]
+
+
+@pytest.mark.parametrize("smoothen", [True, False])
+def test_more_bins_than_ordered_cells_are_refused(trajectory, smoothen):
+    ds, _, _ = trajectory
+    message = (
+        "`chunk_size`=25 bins need at least 25 ordered cells, but only 24 of the 36 cells of "
+        f"cell key 'trajectory' have a value in '{TRAJECTORY_PTIME}'"
+    )
+
+    with pytest.raises(ValueError, match=re.escape(message)) as error:
+        aggregate(ds, "trajectory", "modules", chunk_size=25, smoothen=smoothen)
+
+    assert "use a `chunk_size` of at most 24" in str(error.value)
+
+    # With as many bins as ordered cells, each bin holds one cell
+    data, _, valid = aggregate(
+        ds, "trajectory", "modules", chunk_size=24, smoothen=smoothen
+    )
+    assert data.shape == (len(GENES), 24)
+    assert np.isfinite(data[valid]).all()
+
+
+def test_without_smoothing_the_window_does_not_limit_the_cells(trajectory):
+    ds, _, _ = trajectory
+
+    data, _, valid = aggregate(
+        ds, "trajectory", "modules", smoothen=False, window_size=200
+    )
+
+    # Each of the 6 bins holds 4 cells of the path, along which `up` rises and `down` falls
+    assert np.all(np.diff(data[GENES.index("up")]) > 0)
+    assert np.all(np.diff(data[GENES.index("down")]) < 0)
+    assert set(ds.RNA.feats.fetch_all("modules")[valid]) == {1, 2}
