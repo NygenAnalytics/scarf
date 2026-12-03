@@ -24,6 +24,23 @@ def test_knn_clustering_orders_tied_peaks_by_cluster_size():
     np.testing.assert_array_equal(counts, np.sort(counts)[::-1])
 
 
+def test_knn_clustering_refuses_another_number_of_clusters_than_asked_for():
+    import dask.array as da
+
+    # Rows that are copies of two profiles, which is what smoothing over too few
+    # ordered cells gives every feature
+    profiles = np.array([np.linspace(-1, 1, 10), np.linspace(1, -1, 10)])
+    data = profiles[np.arange(200) % 2]
+
+    with pytest.raises(ValueError, match="not the 3 asked for with `n_clusters`"):
+        knn_clustering(
+            da.from_array(data, chunks=(100, 10)),
+            n_neighbours=11,
+            n_clusters=3,
+            n_threads=1,
+        )
+
+
 @pytest.mark.parametrize(
     "groups",
     [

@@ -541,9 +541,11 @@ class DataStore(MappingDatastore):
             window_size: The window for calculating rolling mean of feature values along pseudotime ordering. Larger
                          values will slow down processing but produce more smoothened. The choice of value here depends
                          on the number of cells in the analysis. Larger value will be useful to produce smooth profiles
-                         when number of cells are large. (Default value: 200)
+                         when number of cells are large. At least twice this number of cells need a pseudotime
+                         value, otherwise a ValueError is raised. (Default value: 200)
             chunk_size: Number of bins of cells to create. Larger values will increase memory consumption but will
-                        provide improved resolution (Default value: 50)
+                        provide improved resolution. At least this number of cells need a pseudotime value,
+                        otherwise a ValueError is raised. (Default value: 50)
             smoothen: Whether to perform the rolling window averaging (Default value: True)
             z_scale: Whether to perform standard scaling of each feature. Turning this off may not be a good choice.
                      (Default value: True)

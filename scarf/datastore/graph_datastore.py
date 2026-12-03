@@ -1856,6 +1856,10 @@ class GraphDataStore(BaseDataStore):
         component that holds the lowest cell index is scored. The other selected cells get NaN, like the cells
         outside the selection, and the source and sink values are taken from the scored cells only.
 
+        The scores are saved in the cell metadata column `<assay>_<label>`, or `<assay>_<cell key>_<label>` when
+        the scored cells have a cell key other than 'I'. The number of scored cells is the number of values in
+        that column that are not NaN. `run_pseudotime_aggregation` needs at least twice its `window_size` of them.
+
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
             cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')

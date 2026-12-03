@@ -886,6 +886,31 @@ class Assay:
                 f"{n_unordered} of the {cell_ordering.shape[0]} cells of cell key '{cell_key}' have no value "
                 f"(NaN) in '{ordering_key}'. These cells are left out of the aggregation."
             )
+        n_ordered = cell_ordering.shape[0] - n_unordered
+        ordered_cells = (
+            f"{n_ordered} of the {cell_ordering.shape[0]} cells of cell key '{cell_key}' have a value in "
+            f"'{ordering_key}'"
+        )
+        # The rolling mean gives the first `window_size` cells one value and the last
+        # `window_size` cells another. Only cells between them get a window of their own.
+        if smoothen and n_ordered < 2 * window_size:
+            smaller_window = (
+                f", or use a `window_size` of at most {n_ordered // 2}"
+                if n_ordered >= 4
+                else ""
+            )
+            raise ValueError(
+                f"Smoothing with `window_size`={window_size} needs at least {2 * window_size} ordered cells, "
+                f"but only {ordered_cells}. With fewer cells the smoothed values of a feature take at most two "
+                f"levels, and the feature clusters made from them carry no information. Order more "
+                f"cells{smaller_window}."
+            )
+        if n_ordered < chunk_size:
+            raise ValueError(
+                f"`chunk_size`={chunk_size} bins need at least {chunk_size} ordered cells, but only "
+                f"{ordered_cells}. With fewer cells some bins are empty. Order more cells, or use a "
+                f"`chunk_size` of at most {n_ordered}."
+            )
         params = {
             "min_exp": min_exp,
             "window_size": window_size,
