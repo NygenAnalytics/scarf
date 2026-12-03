@@ -165,9 +165,8 @@ class AnnStream:
                     if disable_reduction is False:
                         self._fit_lsi(lsi_skip_first, lsi_params)
                 else:
-                    # First dimension of LSI captures depth
-                    if lsi_skip_first:
-                        self.loadings = self.loadings[:, 1:]
+                    # Stored loadings are the ones a fit kept. The fit already
+                    # dropped the first component, which tracks sequencing depth.
                     self.dims = self.loadings.shape[1]
                 if disable_reduction:
                     self.reducer = lambda x: x

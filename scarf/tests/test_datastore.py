@@ -80,12 +80,12 @@ class TestDataStore:
     def test_graph_distances(self, make_graph, datastore):
         a = np.load(full_path("knn_distances.npy"))
         b = datastore.z[make_graph]["distances"][:]
-        assert np.all((a - b) < 1e-3)
+        assert np.all(np.abs(a - b) < 1e-3)
 
     def test_graph_weights(self, make_graph, datastore):
         a = np.load(full_path("knn_weights.npy"))
         b = datastore.z[make_graph]["graph__1.0__1.5"]["weights"][:]
-        assert np.all((a - b) < 1e-5)
+        assert np.all(np.abs(a - b) < 1e-5)
 
     def test_atac_graph_indices(self, make_atac_graph, atac_datastore):
         a = np.load(full_path("atac_knn_indices.npy"))
@@ -158,7 +158,7 @@ class TestDataStore:
         # Check feature names and scores (always required)
         assert markers.feature_name.equals(precalc_markers.feature_name)
         diff = (markers.score - precalc_markers.score).values
-        assert np.all(diff < 1e-3)
+        assert np.all(np.abs(diff) < 1e-3)
         
         # Check p_values only if they exist in reference data (backward compatible)
         if 'p_value' in precalc_markers.columns:
@@ -190,8 +190,11 @@ class TestDataStore:
 
     def test_get_mapping_score(self, run_mapping, cell_attrs, datastore):
         scores = next(datastore.get_mapping_score(target_name="selfmap"))[1]
-        diff = scores - cell_attrs["mapping_scores"].values
-        assert np.all(diff < 1e-2)
+        # The reference was stored before the scores were divided by the
+        # number of neighbours saved for each target cell, 3 in this mapping.
+        # The division comes before the log transform.
+        expected = np.log1p(np.expm1(cell_attrs["mapping_scores"].values) / 3)
+        np.testing.assert_allclose(scores, expected, rtol=0, atol=1e-6)
 
     def test_coral_mapping_score(self, run_mapping_coral, cell_attrs, datastore):
         # TODO: add test values for coral
@@ -231,7 +234,7 @@ class TestDataStore:
 
     def test_run_pseudotime_scoring(self, pseudotime_scoring, cell_attrs):
         diff = pseudotime_scoring - cell_attrs["RNA_pseudotime"].values
-        assert np.all(diff < 1e-3)
+        assert np.all(np.abs(diff) < 1e-3)
 
     def test_run_pseudotime_marker_search(self, pseudotime_markers):
         precalc_markers = pd.read_csv(
