@@ -4,7 +4,7 @@ import sys
 sys.path.insert(0, os.path.abspath("../.."))
 
 project = "Scarf"
-copyright = "2020-2024, Parashar Dhapola"
+copyright = "2020-2026, Parashar Dhapola"
 author = "Parashar Dhapola"
 
 extensions = [
@@ -44,7 +44,7 @@ html_favicon = "favicon.ico"
 html_logo = "logo.png"
 html_title = "Scarf documentation"
 html_theme_options = {
-    "repository_url": "https://github.com/parashardhapola/scarf",
+    "repository_url": "https://github.com/NygenAnalytics/scarf",
     "home_page_in_toc": True,
     "path_to_docs": "docs/source",
     "show_navbar_depth": 2,
