@@ -48,7 +48,7 @@ from scarf._readers.seurat import (
     SeuratStringVector,
     inspect_seurat,
 )
-from test_seurat_matrix_sources import (
+from tests.test_seurat_matrix_sources import (
     _bpcells_payload,
     _write_bpcells_directory,
     _write_bpcells_hdf5,

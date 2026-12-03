@@ -13,8 +13,8 @@ import pandas as pd
 import pytest
 import zarr
 from scipy import sparse
-from test_h5ad_inspection import _h5ad_with, _text, _write_sparse_group
-from test_h5ad_matrix_choice import (
+from tests.test_h5ad_inspection import _h5ad_with, _text, _write_sparse_group
+from tests.test_h5ad_matrix_choice import (
     CELLS,
     GENE_IDS,
     GENES,

@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
-from test_h5ad_import_columns import GROUP_COLUMNS, N_CELLS, N_FEATURES, make_counts
+from tests.test_h5ad_import_columns import GROUP_COLUMNS, N_CELLS, N_FEATURES, make_counts
 
 from scarf._readers._h5ad_columns import (
     SPARSE_KEYS,

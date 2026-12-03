@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import scipy.io
-from matrix_market_files import (
+from tests.matrix_market_files import (
     ANTIBODY,
     BANNER,
     GENE,
