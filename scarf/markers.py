@@ -8,7 +8,8 @@ from numba import jit
 from scipy.stats import linregress, norm
 from scipy.stats import rankdata
 
-from scarf.assay import Assay
+from scarf.assay import Assay, RNAassay, norm_lib_size
+from scarf.marker_statistics import marker_statistics
 from scarf.utils import logger, tqdmbar
 
 
@@ -104,6 +105,28 @@ def mannwhitneyu_from_ranks(ranked_df, groups, group_set):
     return pd.DataFrame(pvals, index=ranked_df.columns).T
 
 
+def can_rank_stored_counts(assay: Assay) -> bool:
+    """Tells whether `marker_statistics` gives the marker statistics of an assay.
+
+    It does for an RNA assay that normalizes its stored counts by library size.
+    The values of any other assay are ranked as `Assay.normed` returns them.
+
+    Args:
+        assay: The assay of the marker search.
+
+    Returns:
+        Whether to compute the statistics with `marker_statistics`.
+    """
+    dtype = assay._counts.dtype
+    return (
+        type(assay) is RNAassay
+        and assay.normMethod is norm_lib_size
+        and assay.rawData is getattr(assay, "_stored_raw_data", None)
+        and dtype.isnative
+        and (dtype.kind in "iu" or dtype in (np.float32, np.float64))
+    )
+
+
 def find_markers_by_rank(
     assay: Assay,
     group_key: str,
@@ -121,15 +144,20 @@ def find_markers_by_rank(
     that are differentially expressed (either up or down) in each group compared
     to all other groups.
 
+    The statistics of an RNA assay that normalizes its stored counts by library
+    size come from `marker_statistics`, which reads each stored chunk once and
+    runs on `n_threads` threads. Any other assay is read `batch_size` features
+    at a time through `iter_normed_feature_wise`.
+
     Args:
-        assay: An Assay object containing the data to analyze (accessed via iter_normed_feature_wise)
+        assay: An Assay object containing the data to analyze
         group_key: Column name in cell metadata containing group labels
         cell_key: Column name in cell metadata indicating which cells to use
         feat_key: Column name in feature metadata indicating which features to analyze
-        batch_size: Number of features to process at once for memory efficiency
+        batch_size: Number of features to process at once. Not used by `marker_statistics`.
         use_prenormed: Whether to use pre-normalized data if available
         prenormed_store: Name of the store containing pre-normalized data
-        n_threads: Number of threads to use for parallel processing
+        n_threads: Number of threads of `marker_statistics` or of the search with `use_prenormed`
         **norm_params: Additional parameters to pass to normalization functions
 
     Returns:
@@ -256,16 +284,33 @@ def find_markers_by_rank(
             )
         return results
     else:
-        batch_iterator = assay.iter_normed_feature_wise(
-            cell_key=cell_key,
-            feat_key=feat_key,
-            batch_size=batch_size,
-            msg="Finding markers",
-            **norm_params,
-        )
-        temp = np.vstack([calc(x) for x in batch_iterator])
-        results = {}
         feat_index = assay.feats.active_index(feat_key)
+        if can_rank_stored_counts(assay):
+            cell_idx = assay.cells.active_index(cell_key)
+            # `normed` leaves the value that divides the counts of each cell
+            # in `assay.scalar`.
+            assay.normed(cell_idx=cell_idx, feat_idx=feat_index, **norm_params)
+            temp = marker_statistics(
+                counts=assay._counts,
+                cell_idx=cell_idx,
+                feat_idx=feat_index,
+                cell_groups=int_indices,
+                n_groups=n_groups,
+                cell_divisor=assay.scalar,
+                size_factor=assay.sf,
+                log_transform=bool(norm_params.get("log_transform", False)),
+                n_threads=n_threads,
+            )
+        else:
+            batch_iterator = assay.iter_normed_feature_wise(
+                cell_key=cell_key,
+                feat_key=feat_key,
+                batch_size=batch_size,
+                msg="Finding markers",
+                **norm_params,
+            )
+            temp = np.vstack([calc(x) for x in batch_iterator])
+        results = {}
         pval_col = "p_value"
         for n, i in enumerate(group_set):
             df = pd.DataFrame(
