@@ -112,6 +112,24 @@ def cells_per_feature(counts: daskArrayType) -> daskArrayType:
     return per_block.rechunk({1: -1}).sum(axis=0)
 
 
+def integer_counts_as_float64(counts: daskArrayType) -> daskArrayType:
+    """Converts counts of an integer or boolean dtype to 64-bit floats.
+
+    A store keeps the dtype of the counts it was imported from, and numpy
+    computes in that dtype: 1000 times a 16-bit count wraps around above a
+    count of 65, and the logarithm of an 8-bit count is a 16-bit float. Counts
+    of a float dtype are returned as they are.
+
+    Args:
+        counts: A dask array with raw counts data
+
+    Returns: A dask array of the counts
+    """
+    if counts.dtype.kind in "biu":
+        return counts.astype(np.float64)
+    return counts
+
+
 def norm_dummy(_, counts: daskArrayType) -> daskArrayType:
     """A dummy normalizer. Doesn't perform any normalization. This is useful
     when the 'raw data' is already normalized.
@@ -135,7 +153,8 @@ def norm_lib_size(assay, counts: daskArrayType) -> daskArrayType:
 
     Returns:  A dask array (delayed matrix) containing normalized data.
     """
-    return assay.sf * counts / assay.scalar.reshape(-1, 1)
+    # Integer counts are multiplied in float64, where the product is exact.
+    return assay.sf * integer_counts_as_float64(counts) / assay.scalar.reshape(-1, 1)
 
 
 def norm_lib_size_log(assay, counts: daskArrayType) -> daskArrayType:
@@ -148,7 +167,9 @@ def norm_lib_size_log(assay, counts: daskArrayType) -> daskArrayType:
 
     Returns: A dask array (delayed matrix) containing normalized data.
     """
-    return np.log1p(assay.sf * counts / assay.scalar.reshape(-1, 1))
+    return np.log1p(
+        assay.sf * integer_counts_as_float64(counts) / assay.scalar.reshape(-1, 1)
+    )
 
 
 def norm_clr(_, counts: daskArrayType) -> daskArrayType:
@@ -161,6 +182,7 @@ def norm_clr(_, counts: daskArrayType) -> daskArrayType:
 
     Returns: A dask array (delayed matrix) containing normalized data.
     """
+    counts = integer_counts_as_float64(counts)
     f = np.exp(np.log1p(counts).sum(axis=0) / len(counts))
     return np.log1p(counts / f)
 
