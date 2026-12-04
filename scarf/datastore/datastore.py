@@ -379,13 +379,15 @@ class DataStore(MappingDatastore):
             cell_key: To run the test on specific subset of cells, provide the name of a boolean column in
                         the cell metadata table. (Default value: 'I')
             feat_key:
-            gene_batch_size: Number of genes to be loaded in memory at a time. All cells (from ell_key) are loaded for
-                             these number of cells at a time.
+            gene_batch_size: Number of genes to be loaded in memory at a time, for all cells of `cell_key`. An RNA
+                             assay with its default normalization does not use this value: its counts are read one
+                             stored column chunk at a time. (Default value: 50)
             use_prenormed: If True then prenormalized cache generated using Assay.save_normed_for_query is used.
                            This can speed up the results. (Default value: True)
             prenormed_store: If prenormalized values were computed in a custom manner then, the Zarr group's location
                              can be provided here. (Default value: None)
-            n_threads: Number of threads to use to run the marker search. Only used if use_prenormed is True.
+            n_threads: Number of threads that run the marker search of an RNA assay with its default normalization,
+                       or the search with `use_prenormed`. (Default value: the number of threads of the DataStore)
             skip_save: If True then the results are not saved to the Zarr hierarchy.
 
         Returns:

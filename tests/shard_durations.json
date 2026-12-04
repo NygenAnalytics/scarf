@@ -38,6 +38,7 @@
   "tests/test_lsi_fit.py": 3.2,
   "tests/test_lsi_loadings_reuse.py": 4.7,
   "tests/test_mapping_common_features.py": 2.0,
+  "tests/test_marker_statistics.py": 12.8,
   "tests/test_markers.py": 0.2,
   "tests/test_matrix_market_parser.py": 0.2,
   "tests/test_merge_features.py": 4.2,
