@@ -45,6 +45,7 @@
   "tests/test_metadata_fill.py": 0.0,
   "tests/test_mtx_batches.py": 0.3,
   "tests/test_mtx_reader.py": 3.6,
+  "tests/test_normalization.py": 2.2,
   "tests/test_pca_fit.py": 0.1,
   "tests/test_plot_warnings.py": 0.0,
   "tests/test_pseudotime.py": 3.0,
