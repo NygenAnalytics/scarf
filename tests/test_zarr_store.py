@@ -356,3 +356,18 @@ def test_a_store_listed_in_reverse_gives_sorted_assays_columns_and_markers():
     assert columns[:3] == ["I", "ids", "names"]
     stored = [c for c in columns if c in ("zeta", "alpha", "mid")]
     assert stored == ["alpha", "mid", "zeta"]
+
+
+def test_prenormed_batches_are_read_in_the_order_of_their_names():
+    from scarf.markers import read_prenormed_batches
+
+    store = ReversedListingStore()
+    root = load_zarr(store, "w")
+    for name in ["2", "10", "0", "1"]:
+        create_zarr_obj_array(root, name, np.arange(5) * int(name), np.float64)
+
+    batches = list(read_prenormed_batches(root, np.array([1, 3]), 3, "reading"))
+
+    # Names sort as text, as Zarr 2 listed them: 0, 1, 10, 2
+    assert [list(b.columns) for b in batches] == [[0, 1, 10], [2]]
+    assert batches[0][10].tolist() == [10.0, 30.0]
