@@ -201,7 +201,9 @@ def test_a_column_written_through_another_table_is_seen_at_once(store):
 # Paths that write or read the store in other ways
 
 
-def test_markers_from_prenormed_values_equal_those_from_the_counts(store, load_datastore):
+def test_markers_from_prenormed_values_equal_those_from_the_counts(
+    store, load_datastore
+):
     ds = load_datastore(store)
     ds.cells.insert("group", np.arange(N_CELLS) % 3)
     ds.run_marker_search(group_key="group", cell_key="I", gene_batch_size=4)
@@ -247,7 +249,9 @@ def test_umap_with_a_density_map_reads_the_stored_neighbours(store, load_datasto
     assert layout.shape == (N_CELLS, 2) and np.isfinite(layout).all()
 
 
-def test_an_integrated_graph_records_its_cells_and_neighbours(write_store, load_datastore):
+def test_an_integrated_graph_records_its_cells_and_neighbours(
+    write_store, load_datastore
+):
     x = make_counts()
     path = write_store(
         "two.zarr",
