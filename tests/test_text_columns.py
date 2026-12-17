@@ -121,11 +121,14 @@ def test_inserted_column_of_empty_strings_reads_back(tmp_path):
     assert reopened[:].tolist() == [""] * N_CELLS
 
 
-def test_zero_width_column_of_an_older_store_is_repaired_on_reading(
+def test_zero_width_column_of_an_older_store_is_repaired_on_opening(
     tmp_path, scarf_warnings
 ):
-    cells = make_cell_table(tmp_path)
-    column = add_zero_width_column(cells.locations["primary"], "note")
+    root = load_zarr(str(tmp_path / "table.zarr"), "w")
+    ids = np.array([f"cell{i}" for i in range(N_CELLS)])
+    group = create_cell_data(root, None, ids, ids)
+    column = add_zero_width_column(group, "note")
+    cells = MetaData(group)
     zattrs_before = (column.parent / "ids" / ".zarray").read_bytes()
     kept = np.arange(N_CELLS) % 3 == 0
     cells.update_key(kept, "I")
@@ -142,7 +145,7 @@ def test_zero_width_column_of_an_older_store_is_repaired_on_reading(
     assert table["note"].to_list() == [""] * N_CELLS
     assert table["ids"].to_list() == ids
     assert cells.head(2)["note"].tolist() == ["", ""]
-    # The first read repaired the column, once, and said so.
+    # Opening the table repaired the column, once, and said so.
     assert cells.get_dtype("note") == np.dtype("<U1")
     assert len(scarf_warnings) == 1
     assert "note" in scarf_warnings[0] and "cellData" in scarf_warnings[0]
