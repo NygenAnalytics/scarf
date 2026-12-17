@@ -211,7 +211,7 @@ def clean_array(x, fill_val: int = 0):
     return x
 
 
-ZarrMode: TypeAlias = Literal["r", "r+", "a", "w", "w-"]
+type ZarrMode = Literal["r", "r+", "a", "w", "w-"]
 ZARR_MODES = ("r", "r+", "a", "w", "w-")
 
 
