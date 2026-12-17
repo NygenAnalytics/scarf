@@ -46,7 +46,10 @@ def make_counts():
 
 def open_datastore(store):
     return scarf.DataStore(
-        str(store.store.root), nthreads=1, min_features_per_cell=0, min_cells_per_feature=0
+        str(store.store.root),
+        nthreads=1,
+        min_features_per_cell=0,
+        min_cells_per_feature=0,
     )
 
 

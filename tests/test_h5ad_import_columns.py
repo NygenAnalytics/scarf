@@ -131,7 +131,10 @@ def test_categorical_and_nullable_obs_columns_import_as_plain_arrays(
     assert not [message for message in scarf_warnings if "Skipping" in message]
 
     ds = scarf.DataStore(
-        str(store.store.root), nthreads=1, min_features_per_cell=0, min_cells_per_feature=0
+        str(store.store.root),
+        nthreads=1,
+        min_features_per_cell=0,
+        min_cells_per_feature=0,
     )
     assert ds.cells.fetch_all("I").all()
     for name, (_, dtype, stored) in GROUP_COLUMNS.items():
@@ -386,7 +389,10 @@ def test_dataset_column_of_the_wrong_length_is_skipped_with_a_warning(
         assert len([m for m in scarf_warnings if f"'{name}'" in m]) == 1, name
     # Every stored column has one row per cell, so the store opens.
     ds = scarf.DataStore(
-        str(store.store.root), nthreads=1, min_features_per_cell=0, min_cells_per_feature=0
+        str(store.store.root),
+        nthreads=1,
+        min_features_per_cell=0,
+        min_cells_per_feature=0,
     )
     assert ds.cells.N == N_CELLS
 

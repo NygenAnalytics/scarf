@@ -37,7 +37,7 @@ class GraphDataStore(BaseDataStore):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
 
-    def _ann_index_path(self, ann_loc: str) -> Optional[str]:
+    def _ann_index_path(self, ann_loc: str) -> str | None:
         """Returns the path of the file that holds the ANN index of `ann_loc`.
 
         The file is kept below the directory of a local store, at `ann_loc`

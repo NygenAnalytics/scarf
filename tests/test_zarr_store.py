@@ -67,7 +67,9 @@ def test_arrays_are_written_as_scarf_wrote_them_with_zarr_2(
     assert zarray(tmp_path / "s.zarr" / "RNA" / "data") == expected_zarray(
         shape, stored_chunks, stored_dtype, fill_value
     )
-    assert json.loads((tmp_path / "s.zarr" / ".zgroup").read_text()) == {"zarr_format": 2}
+    assert json.loads((tmp_path / "s.zarr" / ".zgroup").read_text()) == {
+        "zarr_format": 2
+    }
     assert json.loads((tmp_path / "s.zarr" / "RNA" / ".zgroup").read_text()) == {
         "zarr_format": 2
     }
@@ -91,7 +93,9 @@ def test_columns_are_written_as_scarf_wrote_them_with_zarr_2(
     create_zarr_obj_array(root, "column", values, dtype, chunk_size=chunk_size)
 
     found = zarray(tmp_path / "s.zarr" / "column")
-    assert found == expected_zarray(values.shape, stored_chunks, stored_dtype, fill_value)
+    assert found == expected_zarray(
+        values.shape, stored_chunks, stored_dtype, fill_value
+    )
     assert zarr.open(str(tmp_path / "s.zarr"), mode="r")["column"][:].tolist() == (
         values.tolist()
     )
@@ -104,7 +108,9 @@ def test_a_column_is_written_one_chunk_at_a_time(tmp_path):
 
     create_zarr_obj_array(root, "column", values, np.float64, chunk_size=10)
 
-    chunk_writes = [k for k in store.writes if k.startswith("column/") and "/." not in k]
+    chunk_writes = [
+        k for k in store.writes if k.startswith("column/") and "/." not in k
+    ]
     assert sorted(chunk_writes) == ["column/0", "column/1", "column/2"]
     assert root["column"][:].tolist() == values.tolist()
 
@@ -122,15 +128,30 @@ def test_an_array_is_named_with_text_only(tmp_path):
 def test_an_array_is_written_only_in_a_zarr_format_2_group(tmp_path):
     root = zarr.open_group(str(tmp_path / "v3.zarr"), mode="w", zarr_format=3)
 
-    with pytest.raises(ValueError, match="Zarr format 2, and the group / is Zarr format 3"):
+    with pytest.raises(
+        ValueError, match="Zarr format 2, and the group / is Zarr format 3"
+    ):
         create_zarr_dataset(root, "data", (10,), "float64", (10,))
     assert list(root.keys()) == []
+
+
+def test_an_empty_column_needs_a_shape(tmp_path):
+    root = load_zarr(str(tmp_path / "s.zarr"), "w")
+
+    with pytest.raises(ValueError, match="needs `shape` when `data` is None"):
+        create_zarr_obj_array(root, "column", None, "int64")
+    create_zarr_obj_array(root, "column", None, "int64", chunk_size=4, shape=7)
+    assert zarray(tmp_path / "s.zarr" / "column") == expected_zarray(
+        (7,), (4,), "<i8", 0
+    )
 
 
 def test_more_chunk_axes_than_shape_axes_are_refused(tmp_path):
     root = load_zarr(str(tmp_path / "s.zarr"), "w")
 
-    with pytest.raises(ValueError, match=r"chunks \(5, 5\) has more axes than shape \(10,\)"):
+    with pytest.raises(
+        ValueError, match=r"chunks \(5, 5\) has more axes than shape \(10,\)"
+    ):
         create_zarr_dataset(root, "data", (5, 5), "float64", 10)
 
 
@@ -151,7 +172,7 @@ def test_each_mode_opens_or_creates_as_zarr_does(tmp_path):
     assert member_names(load_zarr(path, "r+")) == ["kept"]
     read_only = load_zarr(path, "r")
     assert read_only.read_only
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError, match="read-only"):
         read_only.create_group("refused")
     with pytest.raises(FileExistsError):
         load_zarr(path, "w-")
@@ -163,7 +184,9 @@ def test_each_mode_opens_or_creates_as_zarr_does(tmp_path):
 def test_a_new_group_is_zarr_format_2(tmp_path, mode):
     load_zarr(str(tmp_path / "s.zarr"), mode)
 
-    assert json.loads((tmp_path / "s.zarr" / ".zgroup").read_text()) == {"zarr_format": 2}
+    assert json.loads((tmp_path / "s.zarr" / ".zgroup").read_text()) == {
+        "zarr_format": 2
+    }
     assert not (tmp_path / "s.zarr" / "zarr.json").exists()
 
 
@@ -261,7 +284,10 @@ def test_a_value_json_cannot_hold_is_refused_and_the_node_stays_writable(
         set_attrs(root, {"bad": value, "other": 2})
 
     set_attrs(root, {"later": 3})
-    assert dict(load_zarr(str(tmp_path / "s.zarr"), "r").attrs) == {"kept": 1, "later": 3}
+    assert dict(load_zarr(str(tmp_path / "s.zarr"), "r").attrs) == {
+        "kept": 1,
+        "later": 3,
+    }
 
 
 # Members
@@ -304,7 +330,12 @@ def test_a_store_listed_in_reverse_gives_sorted_assays_columns_and_markers():
     rng = np.random.default_rng(0)
     for name in ["RNA", "ADT"]:
         counts = scarf.writers.create_zarr_count_assay(
-            root, name, None, (10, 4), 30, [f"{name}{i}" for i in range(8)],
+            root,
+            name,
+            None,
+            (10, 4),
+            30,
+            [f"{name}{i}" for i in range(8)],
             [f"{name}{i}" for i in range(8)],
         )
         counts[:] = rng.integers(0, 5, size=(30, 8))
@@ -312,8 +343,12 @@ def test_a_store_listed_in_reverse_gives_sorted_assays_columns_and_markers():
         create_zarr_obj_array(root["cellData"], column, np.arange(30))
 
     ds = scarf.DataStore(
-        store, default_assay="RNA", nthreads=1, min_features_per_cell=0,
-        min_cells_per_feature=0, assay_types={"ADT": "ADT"},
+        store,
+        default_assay="RNA",
+        nthreads=1,
+        min_features_per_cell=0,
+        min_cells_per_feature=0,
+        assay_types={"ADT": "ADT"},
     )
 
     assert ds.assay_names == ["ADT", "RNA"]

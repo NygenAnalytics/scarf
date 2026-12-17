@@ -75,9 +75,15 @@ def run(tmp_path, code, env=None):
         OTHER_LIBRARY.replace("__KEY__", repr(LIBRARY_KEY))
     )
     environment = {k: v for k, v in os.environ.items() if not k.startswith("LOGURU_")}
-    environment["PYTHONPATH"] = f"{tmp_path}{os.pathsep}{Path(scarf.__file__).parents[1]}"
+    environment["PYTHONPATH"] = (
+        f"{tmp_path}{os.pathsep}{Path(scarf.__file__).parents[1]}"
+    )
     done = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(code).replace("__KEY__", repr(LIBRARY_KEY))],
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent(code).replace("__KEY__", repr(LIBRARY_KEY)),
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -166,7 +172,9 @@ def test_log_level_and_progress_bars_follow_scarfs_level_only(tmp_path):
 @pytest.mark.parametrize(
     ("loguru_filter", "shown"), [("__main__", True), ("elsewhere", False)]
 )
-def test_the_default_handler_keeps_honoring_loguru_filter(tmp_path, loguru_filter, shown):
+def test_the_default_handler_keeps_honoring_loguru_filter(
+    tmp_path, loguru_filter, shown
+):
     _, stderr = run(
         tmp_path,
         """
@@ -234,21 +242,31 @@ def test_no_scarf_log_call_overwrites_the_mark_of_its_records():
     """Loguru stores the keywords of a call in the record's extra, where a keyword
     named like the mark replaces it, and Scarf's handler would leave the record out."""
     package = Path(scarf.__file__).parent
-    levels = {"trace", "debug", "info", "success", "warning", "error", "critical", "exception", "log"}
+    levels = {
+        "trace",
+        "debug",
+        "info",
+        "success",
+        "warning",
+        "error",
+        "critical",
+        "exception",
+        "log",
+    }
     offending = []
     for path in sorted(package.rglob("*.py")):
         if "tests" in path.relative_to(package).parts:
             continue
         for node in ast.walk(ast.parse(path.read_text())):
+            # A ** argument could hold the key; only literal keywords can be checked.
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
                 and node.func.attr in levels
                 and isinstance(node.func.value, ast.Name)
                 and node.func.value.id == "logger"
+                and any(kw.arg in (LIBRARY_KEY, None) for kw in node.keywords)
             ):
-                # A ** argument could hold the key; only literal keywords can be checked.
-                if any(kw.arg in (LIBRARY_KEY, None) for kw in node.keywords):
-                    offending.append(f"{path.relative_to(package)}:{node.lineno}")
+                offending.append(f"{path.relative_to(package)}:{node.lineno}")
 
     assert offending == []

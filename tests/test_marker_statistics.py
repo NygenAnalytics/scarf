@@ -10,7 +10,6 @@ import zarr
 from scipy.sparse import csc_matrix
 from scipy.stats import mannwhitneyu, rankdata
 
-from tests.recording_store import RecordingStore
 from scarf import marker_statistics as kernels_module
 from scarf import markers
 from scarf.assay import norm_dummy, norm_lib_size
@@ -20,6 +19,7 @@ from scarf.marker_statistics import (
     STATISTICS,
     marker_statistics,
 )
+from tests.recording_store import RecordingStore
 
 KERNEL_NAMES = (
     "nonzeros_by_feature",
@@ -256,7 +256,9 @@ def test_each_stored_chunk_is_read_once_and_only_when_selected():
     actual, expected = statistics_of(x, groups, cell_idx, feat_idx, counts=counts)
 
     assert_statistics_equal(actual, expected)
-    chunk_reads = {k: n for k, n in Counter(store.reads).items() if not k.startswith(".")}
+    chunk_reads = {
+        k: n for k, n in Counter(store.reads).items() if not k.startswith(".")
+    }
     # The second row chunk and the third column chunk hold nothing selected.
     assert set(chunk_reads) == {
         f"{row}.{col}" for row in (0, 2, 3, 4) for col in (0, 1, 3)

@@ -15,10 +15,9 @@ import pytest
 import scipy.sparse as sp
 import zarr
 
-from scarf.utils import load_zarr
-
 import scarf
 from scarf.metadata import MetaData
+from scarf.utils import load_zarr
 from scarf.writers import create_cell_data, create_zarr_obj_array
 
 N_CELLS = 12
@@ -178,9 +177,7 @@ def test_repaired_store_opens_without_a_second_repair(
     assert {p: p.read_bytes() for p in Path(path).rglob("*") if p.is_file()} == repaired
 
 
-def test_read_only_store_with_a_zero_width_column_is_not_written(
-    tmp_path, write_store
-):
+def test_read_only_store_with_a_zero_width_column_is_not_written(tmp_path, write_store):
     path = write_store(
         "full.zarr",
         [f"cell{i}" for i in range(N_CELLS)],
@@ -222,9 +219,7 @@ def test_other_broken_metadata_is_not_repaired(tmp_path, write_store, broken):
     assert type(from_scarf.value) is type(from_zarr.value)
     assert str(from_scarf.value) == str(from_zarr.value)
     assert json.loads((zero_width / ".zarray").read_text())["dtype"] == "<U1"
-    changed = {
-        p for p in files if not p.exists() or p.read_bytes() != files[p]
-    }
+    changed = {p for p in files if not p.exists() or p.read_bytes() != files[p]}
     assert changed == {zero_width / ".zarray", zero_width / "0"}
 
 

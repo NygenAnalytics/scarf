@@ -14,9 +14,8 @@ import pytest
 import scipy.sparse as sp
 import zarr
 
-from scarf.utils import load_zarr
-
 import scarf
+from scarf.utils import load_zarr
 from scarf.writers import create_zarr_count_assay
 
 N_CELLS = 12

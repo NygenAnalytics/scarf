@@ -10,7 +10,7 @@
 
 import os
 import sys
-from typing import Any, List, Optional, TypeAlias, Union
+from typing import Any, List, Literal, Optional, TypeAlias, cast
 
 import numpy as np
 import zarr
@@ -50,12 +50,12 @@ _handler_id: int | None = None
 _log_level = "INFO"
 
 
-def _scarf_record(record: dict) -> bool:
+def _scarf_record(record: Any) -> bool:
     """Returns whether Scarf logged `record`, the only records its handler shows."""
     return record["extra"].get(_LIBRARY_KEY) == "scarf"
 
 
-def _unclaimed_record(record: dict) -> bool:
+def _unclaimed_record(record: Any) -> bool:
     """Returns whether loguru's default handler shows `record`.
 
     That handler shows every record that no library marked as its own, as
@@ -112,7 +112,7 @@ tqdm_params = {
     "colour": "#34abeb",
 }
 
-ZARRLOC: TypeAlias = Union[str, Store]
+ZARRLOC: TypeAlias = str | Store
 
 
 def get_log_level() -> int:
@@ -211,6 +211,7 @@ def clean_array(x, fill_val: int = 0):
     return x
 
 
+ZarrMode: TypeAlias = Literal["r", "r+", "a", "w", "w-"]
 ZARR_MODES = ("r", "r+", "a", "w", "w-")
 
 
@@ -244,7 +245,7 @@ def load_zarr(zarr_loc: ZARRLOC, mode: str, synchronizer: None = None) -> zarr.G
     if mode not in ZARR_MODES:
         raise ValueError(f"mode must be one of {', '.join(ZARR_MODES)}, not {mode!r}")
     if mode in ("w", "w-"):
-        return zarr.open_group(zarr_loc, mode=mode, zarr_format=2)
+        return zarr.open_group(zarr_loc, mode=cast(ZarrMode, mode), zarr_format=2)
     try:
         # Opened without a format, so that a group of another format is found
         # rather than shadowed by a new format 2 group at the same location.
@@ -284,7 +285,9 @@ def _json_value(value: Any, key: str) -> Any:
         return _json_value(value.item(), key)
     if isinstance(value, dict):
         if not all(isinstance(k, str) for k in value):
-            raise TypeError(f"Attribute {key!r} holds a dict whose keys are not all text")
+            raise TypeError(
+                f"Attribute {key!r} holds a dict whose keys are not all text"
+            )
         return {k: _json_value(v, key) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_json_value(v, key) for v in value]

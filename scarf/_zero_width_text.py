@@ -72,7 +72,9 @@ def repair_zero_width_text(group: zarr.Group) -> list[str]:
         metadata["dtype"] = metadata["dtype"][:-1] + "1"
         metadata["fill_value"] = ""
         text = json.dumps(metadata, indent=4, sort_keys=True).encode()
-        await store.set(f"{array}.zarray", default_buffer_prototype().buffer.from_bytes(text))
+        await store.set(
+            f"{array}.zarray", default_buffer_prototype().buffer.from_bytes(text)
+        )
         chunks = [
             key
             async for key in store.list_prefix(array)

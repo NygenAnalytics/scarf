@@ -110,7 +110,6 @@ def stored_bytes(store):
             arrays[name] = (str(node.dtype), node.shape, node.chunks, values.tobytes())
 
     for name, node in root.members(max_depth=None):
-
         visit(name, node)
     return arrays
 

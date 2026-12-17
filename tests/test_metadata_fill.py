@@ -10,11 +10,9 @@ import warnings
 
 import numpy as np
 import pytest
-import zarr
-
-from scarf.utils import load_zarr
 
 from scarf.metadata import MetaData
+from scarf.utils import load_zarr
 from scarf.writers import create_cell_data
 
 N_ROWS = 9

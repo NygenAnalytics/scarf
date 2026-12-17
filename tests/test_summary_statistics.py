@@ -14,12 +14,11 @@ import pytest
 import zarr
 
 import scarf
-from scarf.utils import load_zarr
-from tests.recording_store import RecordingStore
 from scarf.assay import Assay, RNAassay
 from scarf.metadata import MetaData
-from scarf.utils import controlled_compute, show_dask_progress
+from scarf.utils import controlled_compute, load_zarr, show_dask_progress
 from scarf.writers import create_cell_data, create_zarr_count_assay
+from tests.recording_store import RecordingStore
 
 GENES = [
     "MT-CO1",  # 0: mitochondrial

@@ -116,7 +116,7 @@ class MetaData:
                 col_map[j] = (loc, i)
         return col_map
 
-    def _find(self, column: str) -> Optional[Tuple[str, str]]:
+    def _find(self, column: str) -> tuple[str, str] | None:
         """Returns the location of `column` and its name there, or None when it does not exist.
 
         A column of a location mounted later takes the place of a column of
@@ -164,7 +164,7 @@ class MetaData:
         loc, col = self._get_loc(column)
         return self.locations[loc][col]  # type: ignore
 
-    def get_dtype(self, column: str) -> type:
+    def get_dtype(self, column: str) -> np.dtype:
         """Returns the dtype for the given column.
 
         Args:

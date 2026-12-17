@@ -49,18 +49,24 @@ def test_markers_of_a_group_are_found_by_any_kind_of_id(store, load_datastore):
 
     stored = load_zarr(str(store), "r")["RNA/markers/I__group"]
     assert member_names(stored) == ["0", "1", "2"]
-    by_int = ds.get_markers(group_key="group", group_id=1, min_score=-1, min_frac_exp=-1)
+    by_int = ds.get_markers(
+        group_key="group", group_id=1, min_score=-1, min_frac_exp=-1
+    )
     by_numpy = ds.get_markers(
         group_key="group", group_id=np.int64(1), min_score=-1, min_frac_exp=-1
     )
-    by_text = ds.get_markers(group_key="group", group_id="1", min_score=-1, min_frac_exp=-1)
+    by_text = ds.get_markers(
+        group_key="group", group_id="1", min_score=-1, min_frac_exp=-1
+    )
     assert len(by_int) == len(GENES)
     # The genes that group 1 holds more of rank first
     assert set(by_int["feature_name"][:4]) == {"G4", "G5", "G6", "G7"}
     for other in (by_numpy, by_text):
         np.testing.assert_array_equal(other["feature_name"], by_int["feature_name"])
         np.testing.assert_array_equal(other["score"], by_int["score"])
-    assert set(ds.get_markers(group_key="group", min_score=-1, min_frac_exp=-1)["group_id"]) == {0, 1, 2}
+    assert set(
+        ds.get_markers(group_key="group", min_score=-1, min_frac_exp=-1)["group_id"]
+    ) == {0, 1, 2}
 
 
 def test_zarr_tree_lists_groups_and_arrays_by_name(store, load_datastore, capsys):
@@ -113,7 +119,9 @@ def test_assays_reach_the_root_group_of_their_store(store, load_datastore):
     assert ds.RNA.z.path == "RNA"
 
 
-def test_ann_index_is_saved_in_the_store_and_used_again(store, load_datastore, messages):
+def test_ann_index_is_saved_in_the_store_and_used_again(
+    store, load_datastore, messages
+):
     ds = load_datastore(store)
     ds.make_graph(feat_key="I", k=5, dims=4, n_centroids=6)
     ann_loc = ds.z["RNA/normed__I__I/reduction__pca__4__I"].attrs["latest_ann"]

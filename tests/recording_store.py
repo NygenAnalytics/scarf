@@ -46,4 +46,3 @@ class RecordingStore(WrapperStore):
     def stored_bytes(self, key: str) -> bytes:
         """Returns the bytes stored at `key`, without recording a read."""
         return sync(self._store.get(key, default_buffer_prototype())).to_bytes()
-

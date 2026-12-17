@@ -99,18 +99,23 @@ def create_zarr_dataset(
             f"Scarf writes Zarr format 2, and the group {g.name} is Zarr format "
             f"{g.metadata.zarr_format}. Open stores with scarf.load_zarr."
         )
-    shape = (int(shape),) if np.ndim(shape) == 0 else tuple(int(n) for n in shape)
+    if isinstance(shape, (tuple, list)):
+        dims = tuple(int(n) for n in shape)
+    else:
+        dims = (int(shape),)
     if chunks is None:
-        chunks = ()
-    elif np.ndim(chunks) == 0:
-        chunks = (chunks,)
-    if len(chunks) > len(shape):
-        raise ValueError(f"chunks {chunks} has more axes than shape {shape}")
-    chunks = tuple(chunks) + (None,) * (len(shape) - len(chunks))
-    chunk_shape = tuple(max(1, n if c is None else int(c)) for c, n in zip(chunks, shape))
+        given: tuple = ()
+    elif isinstance(chunks, (tuple, list)):
+        given = tuple(chunks)
+    else:
+        given = (chunks,)
+    if len(given) > len(dims):
+        raise ValueError(f"chunks {given} has more axes than shape {dims}")
+    given += (None,) * (len(dims) - len(given))
+    chunk_shape = tuple(max(1, n if c is None else int(c)) for c, n in zip(given, dims))
     return g.create_array(
         name,
-        shape=shape,
+        shape=dims,
         chunks=chunk_shape,
         dtype=dtype,
         compressors=COMPRESSOR,
@@ -159,6 +164,8 @@ def create_zarr_obj_array(
     """
     chunks = None if chunk_size is None or chunk_size is False else (chunk_size,)
     if data is None:
+        if shape is None:
+            raise ValueError("create_zarr_obj_array needs `shape` when `data` is None")
         return create_zarr_dataset(g, name, chunks, dtype, shape, overwrite)
     # asarray, not array: a copy of a text column of millions of cells
     # would double the memory that writing it takes.

@@ -12,7 +12,7 @@ import pytest
 import zarr
 
 import scarf
-from scarf.utils import logger, load_zarr
+from scarf.utils import load_zarr, logger
 from scarf.writers import create_cell_data, create_zarr_count_assay
 
 
