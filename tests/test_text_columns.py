@@ -360,3 +360,26 @@ def test_a_long_text_column_is_written_without_a_copy():
     # values takes a quarter of it.
     assert peak < values.nbytes / 2
     assert group["label"][:].tolist() == values.tolist()
+
+
+def test_broken_metadata_of_a_store_without_zero_width_columns_is_raised_unchanged(
+    write_store,
+):
+    path = write_store(
+        "full.zarr",
+        [f"cell{i}" for i in range(N_CELLS)],
+        {"RNA": (make_counts(10), GENE_IDS, GENE_NAMES)},
+    )
+    column = Path(path, "cellData", "broken")
+    column.mkdir()
+    (column / ".zarray").write_text(json.dumps({**ZERO_WIDTH_ZARRAY, "dtype": "<X9"}))
+    files = {p: p.read_bytes() for p in Path(path).rglob("*") if p.is_file()}
+    with pytest.raises(ValueError) as from_zarr:
+        zarr.open(str(path), mode="r")["cellData"].members()
+
+    with pytest.raises(ValueError) as from_scarf:
+        scarf.DataStore(str(path), nthreads=1)
+
+    assert type(from_scarf.value) is type(from_zarr.value)
+    assert str(from_scarf.value) == str(from_zarr.value)
+    assert {p: p.read_bytes() for p in Path(path).rglob("*") if p.is_file()} == files

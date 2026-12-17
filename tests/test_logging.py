@@ -270,3 +270,64 @@ def test_no_scarf_log_call_overwrites_the_mark_of_its_records():
                 offending.append(f"{path.relative_to(package)}:{node.lineno}")
 
     assert offending == []
+
+
+# The handlers in this process, without a new interpreter
+
+
+def test_scarf_handler_shows_records_of_scarf_only():
+    from scarf.utils import _scarf_record
+
+    assert _scarf_record({"extra": {LIBRARY_KEY: "scarf"}})
+    assert not _scarf_record({"extra": {LIBRARY_KEY: "other"}})
+    assert not _scarf_record({"extra": {}})
+
+
+@pytest.mark.parametrize(
+    ("loguru_filter", "name", "shown"),
+    [
+        (None, "anything", True),
+        ("pkg", "pkg", True),
+        ("pkg", "pkg.module", True),
+        ("pkg", "pkgother", False),
+        ("pkg", None, False),
+    ],
+)
+def test_the_default_handler_leaves_out_marked_records(
+    monkeypatch, loguru_filter, name, shown
+):
+    from scarf import utils
+
+    monkeypatch.setattr(utils, "_LOGURU_FILTER", loguru_filter)
+
+    assert utils._unclaimed_record({"extra": {}, "name": name}) is shown
+    assert not utils._unclaimed_record({"extra": {LIBRARY_KEY: "x"}, "name": name})
+
+
+def test_set_verbosity_installs_a_handler_when_its_old_one_is_gone(monkeypatch):
+    from scarf import utils
+
+    original, level = utils._handler_id, utils._log_level
+    monkeypatch.setattr(utils, "_handler_id", 10**9)  # an id loguru does not know
+    try:
+        utils.set_verbosity(level)
+        assert utils._handler_id != 10**9
+    finally:
+        utils.logger.remove(utils._handler_id)
+        monkeypatch.setattr(utils, "_handler_id", original)
+        utils.set_verbosity(level)
+
+
+def test_the_default_handler_is_replaced_only_while_installed():
+    from loguru import logger
+
+    from scarf import utils
+
+    before = set(logger._core.handlers)
+
+    utils._leave_library_records_out_of_loguru_default()
+
+    # Handler 0 was replaced when Scarf was imported, so nothing changes now.
+    assert 0 not in before
+    assert set(logger._core.handlers) == before
+

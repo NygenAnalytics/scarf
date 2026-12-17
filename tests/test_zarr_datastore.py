@@ -196,3 +196,100 @@ def test_a_column_written_through_another_table_is_seen_at_once(store):
     other.drop("label")
     with pytest.raises(KeyError):
         cells.fetch_all("label")
+
+
+# Paths that write or read the store in other ways
+
+
+def test_markers_from_prenormed_values_equal_those_from_the_counts(store, load_datastore):
+    ds = load_datastore(store)
+    ds.cells.insert("group", np.arange(N_CELLS) % 3)
+    ds.run_marker_search(group_key="group", cell_key="I", gene_batch_size=4)
+    from_counts = ds.get_markers(group_key="group", min_score=-1, min_frac_exp=-1)
+
+    ds.RNA.save_normed_for_query(feat_key=None, batch_size=5)
+    ds.run_marker_search(
+        group_key="group", cell_key="I", gene_batch_size=4, use_prenormed=True
+    )
+    from_prenormed = ds.get_markers(group_key="group", min_score=-1, min_frac_exp=-1)
+
+    # One array of values per feature, named by its index
+    assert member_names(ds.RNA.z["prenormed"]) == sorted(str(i) for i in range(12))
+    for column in ("group_id", "feature_name"):
+        np.testing.assert_array_equal(from_prenormed[column], from_counts[column])
+    np.testing.assert_allclose(
+        from_prenormed["score"].astype(float), from_counts["score"].astype(float)
+    )
+
+
+def test_the_default_assay_is_kept_for_the_next_opening(write_store, load_datastore):
+    x = make_counts()
+    path = write_store(
+        "two.zarr",
+        [f"cell{i}" for i in range(N_CELLS)],
+        {"RNA": (x, GENES, GENES), "ADT": (x[:, :4], GENES[:4], GENES[:4])},
+    )
+    ds = load_datastore(path, default_assay="RNA", assay_types={"ADT": "ADT"})
+
+    ds.set_default_assay("ADT")
+
+    assert load_zarr(str(path), "r").attrs["defaultAssay"] == "ADT"
+    assert load_datastore(path)._defaultAssay == "ADT"
+
+
+def test_umap_with_a_density_map_reads_the_stored_neighbours(store, load_datastore):
+    ds = load_datastore(store)
+    ds.make_graph(feat_key="I", k=5, dims=4, n_centroids=6)
+
+    ds.run_umap(n_epochs=20, use_density_map=True, label="dens")
+
+    layout = np.stack([ds.cells.fetch_all(f"RNA_dens{i}") for i in (1, 2)], axis=1)
+    assert layout.shape == (N_CELLS, 2) and np.isfinite(layout).all()
+
+
+def test_an_integrated_graph_records_its_cells_and_neighbours(write_store, load_datastore):
+    x = make_counts()
+    path = write_store(
+        "two.zarr",
+        [f"cell{i}" for i in range(N_CELLS)],
+        {"RNA": (x, GENES, GENES), "ADT": (x[:, :6], GENES[:6], GENES[:6])},
+    )
+    ds = load_datastore(path, default_assay="RNA", assay_types={"ADT": "ADT"})
+    for assay in ("RNA", "ADT"):
+        ds.make_graph(from_assay=assay, feat_key="I", k=5, dims=3, n_centroids=6)
+
+    ds.integrate_assays(["RNA", "ADT"], label="both")
+
+    stored = load_zarr(str(path), "r")[f"{ds._integratedGraphsLoc}/both"]
+    assert dict(stored.attrs) == {"n_cells": N_CELLS, "n_neighbors": 5}
+    assert type(stored.attrs["n_cells"]) is int
+
+
+def test_a_subset_of_a_workspace_takes_the_cell_data_of_that_workspace(tmp_path):
+    x = make_counts()
+    root = load_zarr(str(tmp_path / "ws.zarr"), "w")
+    ids = np.array([f"cell{i}" for i in range(N_CELLS)])
+    scarf.writers.create_cell_data(root, "first", ids, ids)
+    counts = scarf.writers.create_zarr_count_assay(
+        root, "RNA", "first", (5, 4), N_CELLS, GENES, GENES
+    )
+    counts[:] = x
+    ds = scarf.DataStore(
+        str(tmp_path / "ws.zarr"),
+        workspace="first",
+        nthreads=1,
+        min_features_per_cell=0,
+        min_cells_per_feature=0,
+    )
+
+    scarf.SubsetZarr(
+        zarr_loc=str(tmp_path / "subset.zarr"),
+        assays=[ds.RNA],
+        cell_idx=np.array([0, 3, 7]),
+        in_workspace="first",
+        out_workspace="second",
+    ).dump()
+
+    subset = load_zarr(str(tmp_path / "subset.zarr"), "r")
+    assert subset["second/cellData/ids"][:].tolist() == ["cell0", "cell3", "cell7"]
+    np.testing.assert_array_equal(subset["matrices/RNA/counts"][:], x[[0, 3, 7]])
