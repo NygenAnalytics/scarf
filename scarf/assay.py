@@ -27,7 +27,8 @@ __all__ = ["Assay", "RNAassay", "ATACassay", "ADTassay"]
 
 # Bytes of stored count values that one task reads in a pass that computes
 # summary statistics. A task reads the stored column chunks of one row chunk
-# that fit in this size with one request to the store. Each value counts as at
+# that fit in this size with one read from zarr, which fetches the chunks
+# together. Each value counts as at
 # least four bytes: the pass works on 64-bit float copies of the values, so a
 # store of 8-bit or 16-bit counts reads as many values per task as one of
 # 32-bit counts. Each thread holds a few arrays of this many values, so memory
@@ -44,7 +45,7 @@ def wide_column_blocks(
     """Groups the stored column chunks of a matrix into wider blocks.
 
     A block holds up to `chunks_per_block` neighboring stored chunks, so that
-    one task reads them with one request.
+    one task reads them with one read from zarr.
 
     With `feat_idx`, the blocks suit a matrix that is reduced along its rows
     after these columns and then rows are selected, as `Assay.normed` selects
@@ -287,9 +288,9 @@ class Assay:
         """Returns the raw counts in blocks that span several stored column chunks.
 
         `rawData` has one block for each stored chunk, which makes one task
-        and one request to the store per chunk. A block of this array spans
-        the stored column chunks that fit in `STATISTICS_BLOCK_BYTES`, and
-        zarr fetches them with one request. The rows of a block are those of
+        and one read from zarr per chunk. A block of this array spans the
+        stored column chunks that fit in `STATISTICS_BLOCK_BYTES`, and zarr
+        fetches them together in one read. The rows of a block are those of
         a stored chunk, as in `rawData`. The array is meant for passes that
         read the whole matrix: selecting a few columns from it reads every
         stored chunk of their blocks.
