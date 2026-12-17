@@ -125,7 +125,7 @@ def test_counts_imported_from_h5ad_keep_their_dtype_and_are_normalized(
     root = import_h5ad(h5ad_path, batch_size=2, chunk_size=(2, 4))
 
     assert root["RNA/counts"].dtype == np.dtype(dtype)
-    normed = load_datastore(root.store.path).RNA.normed()
+    normed = load_datastore(str(root.store.root)).RNA.normed()
     assert normed.dtype == np.float64
     np.testing.assert_array_equal(normed.compute(), x.astype(np.float64))
 

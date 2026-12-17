@@ -116,6 +116,28 @@ class MetaData:
                 col_map[j] = (loc, i)
         return col_map
 
+    def _find(self, column: str) -> Optional[Tuple[str, str]]:
+        """Returns the location of `column` and its name there, or None when it does not exist.
+
+        A column of a location mounted later takes the place of a column of
+        the same name before it, as in `_column_map`. Only the groups that can
+        hold the column are looked into, which takes one read of metadata in
+        each, where listing a group reads the metadata of each of its columns.
+
+        Args:
+            column: Name of the column, with the prefix of its location.
+        """
+        for loc in reversed(self.locations):
+            if loc == "primary":
+                name = column
+            elif column.startswith(f"{loc}_"):
+                name = column[len(loc) + 1 :]
+            else:
+                continue
+            if name in self.locations[loc]:
+                return loc, name
+        return None
+
     def _get_loc(self, column: str) -> Tuple[str, str]:
         """
 
@@ -125,11 +147,10 @@ class MetaData:
         Returns:
 
         """
-        col_map = self._column_map()
-        if column not in col_map:
+        found = self._find(column)
+        if found is None:
             raise KeyError(f"{column} does not exist in the metadata columns.")
-        loc, col = col_map[column]
-        return loc, col
+        return found
 
     def _get_array(self, column: str) -> zarr.Array:
         """
@@ -420,7 +441,7 @@ class MetaData:
             raise ValueError(
                 f"ERROR: {col} is a protected column name in MetaData class."
             )
-        if col in self.columns and overwrite is False:
+        if overwrite is False and self._find(col) is not None:
             raise ValueError(
                 f"ERROR: {col} already exists. Please set `overwrite` to True to overwrite."
             )

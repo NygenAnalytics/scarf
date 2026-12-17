@@ -43,8 +43,8 @@ def store_with_graph(path, n_cells, edges, weights):
     group = ds.zw.create_group(f"integratedGraphs/{GRAPH_LABEL}")
     group.attrs["n_cells"] = n_cells
     group.attrs["n_neighbors"] = 1
-    group.create_dataset("edges", data=np.asarray(edges, dtype=np.uint64))
-    group.create_dataset("weights", data=np.asarray(weights, dtype=np.float64))
+    group.create_array("edges", data=np.asarray(edges, dtype=np.uint64))
+    group.create_array("weights", data=np.asarray(weights, dtype=np.float64))
     return ds
 
 

@@ -14,6 +14,8 @@ import pytest
 import zarr
 
 import scarf
+from scarf.utils import load_zarr
+from tests.recording_store import RecordingStore
 from scarf.assay import Assay, RNAassay
 from scarf.metadata import MetaData
 from scarf.utils import controlled_compute, show_dask_progress
@@ -41,18 +43,6 @@ ALL_CHUNKS = sorted(f"{i}.{j}" for i in range(4) for j in range(4))
 # numpy counts in its default integer, which numpy 1.26 makes 32 bits wide on
 # Windows
 COUNT_DTYPE = np.zeros(1, dtype=bool).sum().dtype
-
-
-class RecordingStore(zarr.storage.KVStore):
-    """An in-memory store that records every key that is read."""
-
-    def __init__(self):
-        super().__init__({})
-        self.reads = []
-
-    def __getitem__(self, key):
-        self.reads.append(key)
-        return super().__getitem__(key)
 
 
 def chunk_reads(store, array_path="RNA/counts"):
@@ -92,7 +82,7 @@ def write_counts(root, assay_name, x, names, workspace=None, chunks=CHUNKS):
 def write_store(x, workspace=None, adt=None, chunks=CHUNKS):
     """Writes a store with an RNA assay, and an ADT assay when `adt` holds its counts."""
     store = RecordingStore()
-    root = zarr.group(store)
+    root = load_zarr(store, "w")
     ids = np.array([f"cell{i}" for i in range(x.shape[0])])
     create_cell_data(root, workspace, ids, ids)
     write_counts(root, "RNA", x, GENES[: x.shape[1]], workspace, chunks)
@@ -239,7 +229,7 @@ def test_each_assay_of_a_new_store_is_read_once():
     assert_column(store, "cellData/ADT_nCounts", adt.sum(axis=1), "float64")
     assert_column(store, "cellData/ADT_nFeatures", (adt > 0).sum(axis=1), "float64")
     # Percentages are computed for RNA assays only
-    assert "ADT_percentMito" not in zarr.group(store)["cellData"]
+    assert "ADT_percentMito" not in load_zarr(store, "r")["cellData"]
 
 
 def test_a_store_in_a_workspace_is_read_once():
@@ -300,7 +290,7 @@ def test_a_new_pattern_reads_only_the_chunks_of_its_features():
     assert chunk_reads(store) == dict.fromkeys(expected, 1)
     percent = 100 * x[:, [4, 8]].sum(axis=1) / x.sum(axis=1)
     assert_column(store, "cellData/RNA_percentMito", percent, "float64")
-    assert zarr.group(store)["RNA"].attrs["percentFeatures"] == {
+    assert load_zarr(store, "r")["RNA"].attrs["percentFeatures"] == {
         "RNA_percentMito": "^MTOR|^LYZ",
         "RNA_percentRibo": "^RPS|^RPL",
     }
@@ -393,7 +383,7 @@ def test_interrupted_pass_saves_no_pattern_and_the_next_opening_computes_all(
         with pytest.raises(KeyboardInterrupt):
             open_store(store)
 
-    root = zarr.group(store)
+    root = load_zarr(store, "r+")
     assert dict(root["RNA"].attrs["percentFeatures"]) == {}
     assert "RNA_nCounts" not in root["cellData"]
     assert "nCells" not in root["RNA/featureData"]
@@ -434,7 +424,7 @@ def test_cells_with_too_few_features_are_filtered_on_opening():
 def test_assay_built_on_its_own_has_feature_statistics(assay_class):
     x = make_counts()
     store = write_store(x)
-    root = zarr.group(store)
+    root = load_zarr(store, "r+")
 
     assay = assay_class(
         z=root,
@@ -494,7 +484,7 @@ def test_feature_stats_read_each_chunk_once(dtype):
     stats = expected_feature_stats(x, np.arange(N_CELLS), features)
     for name, values in stats.items():
         assert_column(store, f"RNA/summary_stats_I/{name}", values, "float64")
-    assert sorted(zarr.group(store)["RNA/summary_stats_I"].keys()) == sorted(stats)
+    assert sorted(load_zarr(store, "r")["RNA/summary_stats_I"].keys()) == sorted(stats)
 
 
 def test_feature_stats_of_a_cell_selection_use_those_cells_only():

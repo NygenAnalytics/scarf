@@ -12,6 +12,8 @@ import numpy as np
 import pytest
 import zarr
 
+from scarf.utils import load_zarr
+
 from scarf.metadata import MetaData
 from scarf.writers import create_cell_data
 
@@ -21,7 +23,7 @@ ACTIVE = np.array([1, 1, 1, 1, 0, 0, 1, 1, 1], dtype=bool)
 
 @pytest.fixture
 def table(tmp_path):
-    root = zarr.open(str(tmp_path / "table.zarr"), mode="w")
+    root = load_zarr(str(tmp_path / "table.zarr"), "w")
     ids = np.array([f"cell{i}" for i in range(N_ROWS)])
     metadata = MetaData(create_cell_data(root, None, ids, ids))
     metadata.insert("subset", ACTIVE, fill_value=False)

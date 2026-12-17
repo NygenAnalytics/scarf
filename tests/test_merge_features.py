@@ -352,7 +352,7 @@ def open_older_store(write_store, load_datastore):
         name, cell_ids, tables = dataset
         path = write_store(f"{name}.zarr", cell_ids, tables)
         features = zarr.open(str(path), mode="r+")[f"{assay}/featureData"]
-        features.create_dataset("ids", data=np.array(ids_in_store), overwrite=True)
+        features.create_array("ids", data=np.array(ids_in_store), overwrite=True)
         assert stored_ids(path, assay) == ids_in_store
         return load_datastore(path, **kwargs)
 

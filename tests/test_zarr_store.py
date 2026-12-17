@@ -1,0 +1,323 @@
+"""How Scarf opens Zarr stores and writes arrays, attributes and members in them.
+
+Scarf writes Zarr format 2 with Zarr 3. The expected metadata is what Scarf
+wrote with Zarr 2, field by field, so that a store written now is the store
+that releases on Zarr 2 wrote and read.
+"""
+
+import json
+import re
+from pathlib import Path
+
+import numpy as np
+import pytest
+import zarr
+from zarr.storage import LocalStore, MemoryStore
+
+import scarf
+from scarf.utils import group_members, load_zarr, member_names, set_attrs
+from scarf.writers import create_zarr_dataset, create_zarr_obj_array
+from tests.recording_store import RecordingStore
+
+# The compressor of every array that Scarf wrote with Zarr 2, as `.zarray` holds it.
+BLOSC = {"blocksize": 0, "clevel": 5, "cname": "lz4", "id": "blosc", "shuffle": 2}
+
+
+def zarray(path: Path) -> dict:
+    return json.loads((path / ".zarray").read_text())
+
+
+def expected_zarray(shape, chunks, dtype, fill_value) -> dict:
+    """The `.zarray` that Scarf wrote with Zarr 2, and the separator that Zarr 3 adds."""
+    return {
+        "chunks": list(chunks),
+        "compressor": BLOSC,
+        "dimension_separator": ".",
+        "dtype": dtype,
+        "fill_value": fill_value,
+        "filters": None,
+        "order": "C",
+        "shape": list(shape),
+        "zarr_format": 2,
+    }
+
+
+@pytest.mark.parametrize(
+    ("chunks", "dtype", "shape", "stored_chunks", "stored_dtype", "fill_value"),
+    [
+        ((2000, 1000), "uint32", (4500, 2500), (2000, 1000), "<u4", 0),
+        # Zarr 2 completed a chunk shape that names only the first axes.
+        ((1000,), "float64", (2500, 2), (1000, 2), "<f8", 0.0),
+        ((1000,), "int64", (2500,), (1000,), "<i8", 0),
+        ((1000,), bool, (2500,), (1000,), "|b1", False),
+        (1000, "float32", (2500, 3), (1000, 3), "<f4", 0.0),
+        # None makes one chunk of the axis, and an axis of length 0 a chunk of 1.
+        (None, "uint16", (7, 3), (7, 3), "<u2", 0),
+        ((None, 2), "float64", (5, 4), (5, 2), "<f8", 0.0),
+        (None, "float64", (0, 3), (1, 3), "<f8", 0.0),
+    ],
+)
+def test_arrays_are_written_as_scarf_wrote_them_with_zarr_2(
+    tmp_path, chunks, dtype, shape, stored_chunks, stored_dtype, fill_value
+):
+    root = load_zarr(str(tmp_path / "s.zarr"), "w")
+
+    array = create_zarr_dataset(root, "RNA/data", chunks, dtype, shape)
+
+    assert zarray(tmp_path / "s.zarr" / "RNA" / "data") == expected_zarray(
+        shape, stored_chunks, stored_dtype, fill_value
+    )
+    assert json.loads((tmp_path / "s.zarr" / ".zgroup").read_text()) == {"zarr_format": 2}
+    assert json.loads((tmp_path / "s.zarr" / "RNA" / ".zgroup").read_text()) == {
+        "zarr_format": 2
+    }
+    assert array.shape == shape
+
+
+@pytest.mark.parametrize(
+    ("values", "dtype", "chunk_size", "stored_chunks", "stored_dtype", "fill_value"),
+    [
+        (np.array(["a", "bcd", ""]), None, 100000, (100000,), "<U3", ""),
+        (np.array(["a", "bcd", ""]), None, None, (3,), "<U3", ""),
+        (np.array([1.5, 2.5]), np.float64, 100000, (100000,), "<f8", 0.0),
+        (np.array([True, False]), bool, 100000, (100000,), "|b1", False),
+    ],
+)
+def test_columns_are_written_as_scarf_wrote_them_with_zarr_2(
+    tmp_path, values, dtype, chunk_size, stored_chunks, stored_dtype, fill_value
+):
+    root = load_zarr(str(tmp_path / "s.zarr"), "w")
+
+    create_zarr_obj_array(root, "column", values, dtype, chunk_size=chunk_size)
+
+    found = zarray(tmp_path / "s.zarr" / "column")
+    assert found == expected_zarray(values.shape, stored_chunks, stored_dtype, fill_value)
+    assert zarr.open(str(tmp_path / "s.zarr"), mode="r")["column"][:].tolist() == (
+        values.tolist()
+    )
+
+
+def test_a_column_is_written_one_chunk_at_a_time(tmp_path):
+    store = RecordingStore()
+    root = load_zarr(store, "w")
+    values = np.arange(25) * 1.5
+
+    create_zarr_obj_array(root, "column", values, np.float64, chunk_size=10)
+
+    chunk_writes = [k for k in store.writes if k.startswith("column/") and "/." not in k]
+    assert sorted(chunk_writes) == ["column/0", "column/1", "column/2"]
+    assert root["column"][:].tolist() == values.tolist()
+
+
+def test_an_array_is_named_with_text_only(tmp_path):
+    root = load_zarr(str(tmp_path / "s.zarr"), "w")
+
+    with pytest.raises(TypeError, match="name must be text, not int64"):
+        create_zarr_dataset(root, np.int64(3), (10,), "float64", (10,))
+    with pytest.raises(TypeError, match="name must be text, not int"):
+        create_zarr_obj_array(root, 3, np.arange(3))
+    assert member_names(root) == []
+
+
+def test_an_array_is_written_only_in_a_zarr_format_2_group(tmp_path):
+    root = zarr.open_group(str(tmp_path / "v3.zarr"), mode="w", zarr_format=3)
+
+    with pytest.raises(ValueError, match="Zarr format 2, and the group / is Zarr format 3"):
+        create_zarr_dataset(root, "data", (10,), "float64", (10,))
+    assert list(root.keys()) == []
+
+
+def test_more_chunk_axes_than_shape_axes_are_refused(tmp_path):
+    root = load_zarr(str(tmp_path / "s.zarr"), "w")
+
+    with pytest.raises(ValueError, match=r"chunks \(5, 5\) has more axes than shape \(10,\)"):
+        create_zarr_dataset(root, "data", (5, 5), "float64", 10)
+
+
+# Opening stores
+
+
+def test_each_mode_opens_or_creates_as_zarr_does(tmp_path):
+    path = str(tmp_path / "s.zarr")
+    with pytest.raises(FileNotFoundError, match="no Zarr group"):
+        load_zarr(path, "r")
+    with pytest.raises(FileNotFoundError, match="no Zarr group"):
+        load_zarr(path, "r+")
+    assert not Path(path).exists()
+
+    created = load_zarr(path, "a")
+    created.create_group("kept")
+    assert member_names(load_zarr(path, "a")) == ["kept"]
+    assert member_names(load_zarr(path, "r+")) == ["kept"]
+    read_only = load_zarr(path, "r")
+    assert read_only.read_only
+    with pytest.raises(Exception):
+        read_only.create_group("refused")
+    with pytest.raises(FileExistsError):
+        load_zarr(path, "w-")
+    assert member_names(load_zarr(path, "w")) == []
+    assert json.loads(Path(path, ".zgroup").read_text()) == {"zarr_format": 2}
+
+
+@pytest.mark.parametrize("mode", ["w-", "a"])
+def test_a_new_group_is_zarr_format_2(tmp_path, mode):
+    load_zarr(str(tmp_path / "s.zarr"), mode)
+
+    assert json.loads((tmp_path / "s.zarr" / ".zgroup").read_text()) == {"zarr_format": 2}
+    assert not (tmp_path / "s.zarr" / "zarr.json").exists()
+
+
+@pytest.mark.parametrize("mode", ["r", "r+", "a"])
+def test_a_group_of_another_format_is_refused_untouched(tmp_path, mode):
+    path = tmp_path / "v3.zarr"
+    zarr.open_group(str(path), mode="w", zarr_format=3)
+    files = sorted(p.name for p in path.iterdir())
+
+    with pytest.raises(ValueError, match="holds a Zarr format 3 group"):
+        load_zarr(str(path), mode)
+    assert sorted(p.name for p in path.iterdir()) == files
+
+
+@pytest.mark.parametrize("mode", ["x", "rw", "W", ""])
+def test_an_unknown_mode_is_refused(tmp_path, mode):
+    with pytest.raises(ValueError, match=re.escape(f"not {mode!r}")):
+        load_zarr(str(tmp_path / "s.zarr"), mode)
+    assert not (tmp_path / "s.zarr").exists()
+
+
+def test_modes_mean_the_same_for_a_store(tmp_path):
+    store = MemoryStore()
+    with pytest.raises(FileNotFoundError):
+        load_zarr(store, "r")
+    load_zarr(store, "a").create_group("kept")
+    assert member_names(load_zarr(store, "r")) == ["kept"]
+    # "w" replaces what a store holds, as it does at a path.
+    assert member_names(load_zarr(store, "w")) == []
+
+    local = LocalStore(str(tmp_path / "local.zarr"))
+    load_zarr(local, "w").create_group("kept")
+    assert member_names(load_zarr(str(tmp_path / "local.zarr"), "r")) == ["kept"]
+
+
+def test_a_synchronizer_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="synchronizer must be None"):
+        load_zarr(str(tmp_path / "s.zarr"), "w", synchronizer=object())
+    with pytest.raises(ValueError, match="synchronizer must be None"):
+        scarf.DataStore(str(tmp_path / "s.zarr"), synchronizer=object())
+    assert not (tmp_path / "s.zarr").exists()
+
+
+# Attributes
+
+
+def test_numpy_values_are_stored_as_json_values(tmp_path):
+    root = load_zarr(str(tmp_path / "s.zarr"), "w")
+
+    set_attrs(
+        root,
+        {
+            "count": np.int64(7),
+            "small": np.int32(-2),
+            "ratio": np.float32(0.5),
+            "flag": np.bool_(True),
+            "name": np.str_("RNA"),
+            "vector": np.array([1, 2, 3], dtype=np.uint8),
+            "matrix": np.array([[1.5, 2.0], [3.0, 4.5]]),
+            "params": {"dims": np.int64(15), "keys": (np.str_("a"), "b"), "none": None},
+        },
+    )
+
+    assert json.loads((tmp_path / "s.zarr" / ".zattrs").read_text()) == {
+        "count": 7,
+        "small": -2,
+        "ratio": 0.5,
+        "flag": True,
+        "name": "RNA",
+        "vector": [1, 2, 3],
+        "matrix": [[1.5, 2.0], [3.0, 4.5]],
+        "params": {"dims": 15, "keys": ["a", "b"], "none": None},
+    }
+    stored = json.loads((tmp_path / "s.zarr" / ".zattrs").read_text())
+    assert type(stored["count"]) is int and type(stored["flag"]) is bool
+
+
+@pytest.mark.parametrize(
+    ("value", "named"),
+    [
+        (object(), "value of type object"),
+        ({1, 2}, "value of type set"),
+        ({"inner": object()}, "value of type object"),
+        ([np.datetime64("2026-01-01")], "value of type date"),
+        ({3: "key that is not text"}, "dict whose keys are not all text"),
+    ],
+)
+def test_a_value_json_cannot_hold_is_refused_and_the_node_stays_writable(
+    tmp_path, value, named
+):
+    root = load_zarr(str(tmp_path / "s.zarr"), "w")
+    set_attrs(root, {"kept": 1})
+
+    with pytest.raises(TypeError, match=f"'bad' holds a {named}"):
+        set_attrs(root, {"bad": value, "other": 2})
+
+    set_attrs(root, {"later": 3})
+    assert dict(load_zarr(str(tmp_path / "s.zarr"), "r").attrs) == {"kept": 1, "later": 3}
+
+
+# Members
+
+
+class ReversedListingStore(RecordingStore):
+    """A store that lists the members of a group in reverse order of name."""
+
+    async def list_dir(self, prefix):
+        names = [name async for name in super().list_dir(prefix)]
+        for name in sorted(names, reverse=True):
+            yield name
+
+    def with_read_only(self, read_only=False):
+        return ReversedListingStore(self._store.with_read_only(read_only))
+
+
+def test_members_are_listed_sorted_whatever_order_the_store_lists(tmp_path):
+    store = ReversedListingStore()
+    root = load_zarr(store, "w")
+    for name in ["b", "c", "a"]:
+        root.create_group(name)
+    create_zarr_obj_array(root, "d", np.arange(3))
+    assert [name for name, _ in root.members()] == ["d", "c", "b", "a"]
+
+    assert member_names(root) == ["a", "b", "c", "d"]
+    assert [(name, type(node).__name__) for name, node in group_members(root)] == [
+        ("a", "Group"),
+        ("b", "Group"),
+        ("c", "Group"),
+        ("d", "Array"),
+    ]
+
+
+def test_a_store_listed_in_reverse_gives_sorted_assays_columns_and_markers():
+    store = ReversedListingStore()
+    root = load_zarr(store, "w")
+    ids = np.array([f"cell{i}" for i in range(30)])
+    scarf.writers.create_cell_data(root, None, ids, ids)
+    rng = np.random.default_rng(0)
+    for name in ["RNA", "ADT"]:
+        counts = scarf.writers.create_zarr_count_assay(
+            root, name, None, (10, 4), 30, [f"{name}{i}" for i in range(8)],
+            [f"{name}{i}" for i in range(8)],
+        )
+        counts[:] = rng.integers(0, 5, size=(30, 8))
+    for column in ["zeta", "alpha", "mid"]:
+        create_zarr_obj_array(root["cellData"], column, np.arange(30))
+
+    ds = scarf.DataStore(
+        store, default_assay="RNA", nthreads=1, min_features_per_cell=0,
+        min_cells_per_feature=0, assay_types={"ADT": "ADT"},
+    )
+
+    assert ds.assay_names == ["ADT", "RNA"]
+    columns = ds.cells.columns
+    assert columns[:3] == ["I", "ids", "names"]
+    stored = [c for c in columns if c in ("zeta", "alpha", "mid")]
+    assert stored == ["alpha", "mid", "zeta"]

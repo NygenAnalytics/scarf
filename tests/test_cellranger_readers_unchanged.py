@@ -1005,9 +1005,7 @@ def test_assays_changed_on_the_reader_are_the_assays_of_the_store(
             genome = reader.grp.get("/matrix/features/genome")
             assert [value.decode() for value in genome[:]] == ["GRCh38"] * 8
 
-        store = zarr.LRUStoreCache(
-            zarr.DirectoryStore(str(tmp_path / "upload.zarr")), max_size=None
-        )
+        store = zarr.storage.LocalStore(str(tmp_path / "upload.zarr"))
         scarf.CrToZarr(
             reader, zarr_loc=store, workspace="dataset", chunk_size=(2, 3)
         ).dump(batch_size=1000)

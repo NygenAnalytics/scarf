@@ -72,7 +72,8 @@ def store_arrays(group):
         if isinstance(node, zarr.Array):
             found[name] = node
 
-    group.visititems(collect)
+    for name, node in group.members(max_depth=None):
+        collect(name, node)
     return found
 
 

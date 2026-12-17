@@ -6,12 +6,16 @@ could not read the array back. New columns are at least one character wide,
 and a zero-width column of an older store reads as empty strings.
 """
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
 import zarr
-from numcodecs import Blosc
+
+from scarf.utils import load_zarr
 
 import scarf
 from scarf.metadata import MetaData
@@ -28,26 +32,42 @@ def make_counts(seed):
 
 
 def make_cell_table(tmp_path):
-    root = zarr.open(str(tmp_path / "table.zarr"), mode="w")
+    root = load_zarr(str(tmp_path / "table.zarr"), "w")
     ids = np.array([f"cell{i}" for i in range(N_CELLS)])
     return MetaData(create_cell_data(root, None, ids, ids))
 
 
+# The metadata that Zarr 2 wrote for a column of N_CELLS empty strings that
+# 0.32.5 stored, as `create_zarr_obj_array` called it then.
+ZERO_WIDTH_ZARRAY = {
+    "chunks": [100000],
+    "compressor": {
+        "blocksize": 0,
+        "clevel": 5,
+        "cname": "lz4",
+        "id": "blosc",
+        "shuffle": 2,
+    },
+    "dtype": "<U0",
+    "fill_value": "",
+    "filters": None,
+    "order": "C",
+    "shape": [N_CELLS],
+    "zarr_format": 2,
+}
+
+
 def add_zero_width_column(group, name):
-    """Adds a column of empty strings the way 0.32.5 stored it, as `<U0`."""
-    group.create_dataset(
-        name,
-        data=np.array([""] * N_CELLS, dtype=object),
-        chunks=(100000,),
-        shape=N_CELLS,
-        dtype="U0",
-        overwrite=True,
-        compressor=Blosc(cname="lz4", clevel=5, shuffle=Blosc.BITSHUFFLE),
-    )
-    assert group[name].dtype == np.dtype("<U0")
-    # zarr itself cannot read the array, which is the defect of these stores.
-    with pytest.raises(ValueError, match="smaller dtype"):
-        group[name][:]
+    """Adds a column of empty strings the way 0.32.5 stored it, as `<U0`.
+
+    Zarr 3 cannot create such an array, so its files are written directly: the
+    metadata that Zarr 2 wrote, and a chunk, which the repair removes unread.
+    """
+    directory = Path(group.store.root, group.path, name)
+    directory.mkdir()
+    (directory / ".zarray").write_text(json.dumps(ZERO_WIDTH_ZARRAY, indent=4))
+    (directory / "0").write_bytes(b"\x02\x01$\x04 a Blosc frame")
+    return directory
 
 
 @pytest.mark.parametrize(
@@ -82,7 +102,7 @@ def test_text_is_stored_at_least_one_character_wide(
 ):
     path = str(tmp_path / "columns.zarr")
 
-    create_zarr_obj_array(zarr.open(path, mode="w"), "note", values, dtype)
+    create_zarr_obj_array(load_zarr(path, "w"), "note", values, dtype)
 
     stored = zarr.open(path, mode="r")["note"]
     assert stored.dtype == np.dtype(stored_dtype)
@@ -101,9 +121,12 @@ def test_inserted_column_of_empty_strings_reads_back(tmp_path):
     assert reopened[:].tolist() == [""] * N_CELLS
 
 
-def test_zero_width_column_of_an_older_store_reads_as_empty_strings(tmp_path):
+def test_zero_width_column_of_an_older_store_is_repaired_on_reading(
+    tmp_path, scarf_warnings
+):
     cells = make_cell_table(tmp_path)
-    add_zero_width_column(cells.locations["primary"], "note")
+    column = add_zero_width_column(cells.locations["primary"], "note")
+    zattrs_before = (column.parent / "ids" / ".zarray").read_bytes()
     kept = np.arange(N_CELLS) % 3 == 0
     cells.update_key(kept, "I")
     ids = [f"cell{i}" for i in range(N_CELLS)]
@@ -119,8 +142,87 @@ def test_zero_width_column_of_an_older_store_reads_as_empty_strings(tmp_path):
     assert table["note"].to_list() == [""] * N_CELLS
     assert table["ids"].to_list() == ids
     assert cells.head(2)["note"].tolist() == ["", ""]
-    # Reading does not rewrite the column.
-    assert cells.get_dtype("note") == np.dtype("<U0")
+    # The first read repaired the column, once, and said so.
+    assert cells.get_dtype("note") == np.dtype("<U1")
+    assert len(scarf_warnings) == 1
+    assert "note" in scarf_warnings[0] and "cellData" in scarf_warnings[0]
+    # Only the metadata changed, to `<U1` and "", and the chunk is gone.
+    assert json.loads((column / ".zarray").read_text()) == {
+        **ZERO_WIDTH_ZARRAY,
+        "dtype": "<U1",
+    }
+    assert sorted(p.name for p in column.iterdir()) == [".zarray"]
+    assert (column.parent / "ids" / ".zarray").read_bytes() == zattrs_before
+
+
+def test_repaired_store_opens_without_a_second_repair(
+    tmp_path, write_store, load_datastore, scarf_warnings
+):
+    path = write_store(
+        "full.zarr",
+        [f"cell{i}" for i in range(N_CELLS)],
+        {"RNA": (make_counts(7), GENE_IDS, GENE_NAMES)},
+    )
+    add_zero_width_column(zarr.open(str(path), mode="r+")["cellData"], "note")
+
+    first = load_datastore(path)
+    repaired = {p: p.read_bytes() for p in Path(path).rglob("*") if p.is_file()}
+    second = load_datastore(path)
+
+    assert first.cells.fetch_all("note").tolist() == [""] * N_CELLS
+    assert second.cells.fetch_all("note").tolist() == [""] * N_CELLS
+    assert sum(w.startswith("Repaired") for w in scarf_warnings) == 1
+    assert {p: p.read_bytes() for p in Path(path).rglob("*") if p.is_file()} == repaired
+
+
+def test_read_only_store_with_a_zero_width_column_is_not_written(
+    tmp_path, write_store
+):
+    path = write_store(
+        "full.zarr",
+        [f"cell{i}" for i in range(N_CELLS)],
+        {"RNA": (make_counts(8), GENE_IDS, GENE_NAMES)},
+    )
+    column = add_zero_width_column(zarr.open(str(path), mode="r+")["cellData"], "note")
+    files = {p: p.read_bytes() for p in Path(path).rglob("*") if p.is_file()}
+
+    with pytest.raises(ValueError, match=r"note .*mode 'r\+'"):
+        scarf.DataStore(str(path), zarr_mode="r", nthreads=1)
+
+    assert {p: p.read_bytes() for p in Path(path).rglob("*") if p.is_file()} == files
+    assert json.loads((column / ".zarray").read_text())["dtype"] == "<U0"
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [json.dumps({**ZERO_WIDTH_ZARRAY, "dtype": "<X9"}), "{not json"],
+    ids=["unknown dtype", "invalid JSON"],
+)
+def test_other_broken_metadata_is_not_repaired(tmp_path, write_store, broken):
+    path = write_store(
+        "full.zarr",
+        [f"cell{i}" for i in range(N_CELLS)],
+        {"RNA": (make_counts(9), GENE_IDS, GENE_NAMES)},
+    )
+    cell_data = zarr.open(str(path), mode="r+")["cellData"]
+    zero_width = add_zero_width_column(cell_data, "note")
+    (add_zero_width_column(cell_data, "other") / ".zarray").write_text(broken)
+    files = {p: p.read_bytes() for p in Path(path).rglob("*") if p.is_file()}
+
+    with pytest.raises(ValueError) as from_scarf:
+        scarf.DataStore(str(path), nthreads=1)
+
+    # The zero-width column was repaired, the listing was tried once more, and
+    # Zarr's own error for the other column was raised unchanged.
+    with pytest.raises(ValueError) as from_zarr:
+        zarr.open(str(path), mode="r")["cellData"].members()
+    assert type(from_scarf.value) is type(from_zarr.value)
+    assert str(from_scarf.value) == str(from_zarr.value)
+    assert json.loads((zero_width / ".zarray").read_text())["dtype"] == "<U1"
+    changed = {
+        p for p in files if not p.exists() or p.read_bytes() != files[p]
+    }
+    assert changed == {zero_width / ".zarray", zero_width / "0"}
 
 
 def test_other_columns_read_as_they_are_stored(tmp_path):
@@ -223,7 +325,7 @@ def test_h5ad_byte_strings_that_are_all_empty_import_as_before(
 
     assert store["cellData/note"].dtype == np.dtype("<U3")
     assert store["cellData/note"][:].tolist() == [""] * N_CELLS
-    ds = load_datastore(store.store.path)
+    ds = load_datastore(str(store.store.root))
     assert ds.cells.fetch_all("note").tolist() == [""] * N_CELLS
 
 
@@ -248,7 +350,7 @@ def test_a_long_text_column_is_written_without_a_copy():
     from scarf.writers import create_zarr_obj_array
 
     values = np.full(400_000, "x" * 50)
-    group = zarr.group(zarr.MemoryStore())
+    group = load_zarr(zarr.storage.MemoryStore(), "w")
     tracemalloc.start()
     try:
         create_zarr_obj_array(group, "label", values, values.dtype)

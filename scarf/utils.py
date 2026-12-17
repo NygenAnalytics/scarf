@@ -291,7 +291,8 @@ def _json_value(value: Any, key: str) -> Any:
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     raise TypeError(
-        f"Attribute {key!r} holds a {type(value).__name__}, which a Zarr attribute cannot store"
+        f"Attribute {key!r} holds a value of type {type(value).__name__}, "
+        "which a Zarr attribute cannot store"
     )
 
 

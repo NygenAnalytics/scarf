@@ -8,13 +8,16 @@ chunks, so that every value reads as an empty string.
 """
 
 import json
+import re
 
-import numpy as np
 import zarr
 from zarr.core.buffer import default_buffer_prototype
 from zarr.core.sync import sync
 
 from .utils import logger
+
+# The dtype of text of zero width, in any byte order.
+ZERO_WIDTH_TEXT = re.compile(r"[<>|=]?U0")
 
 
 def repair_zero_width_text(group: zarr.Group) -> list[str]:
@@ -43,9 +46,14 @@ def repair_zero_width_text(group: zarr.Group) -> list[str]:
             raw = await store.get(f"{prefix}{name}/.zarray", default_buffer_prototype())
             if raw is None:
                 continue
-            metadata = json.loads(raw.to_bytes())
-            dtype = np.dtype(metadata["dtype"])
-            if dtype.kind == "U" and dtype.itemsize == 0:
+            try:
+                metadata = json.loads(raw.to_bytes())
+            except ValueError:
+                # Not the metadata to repair; the caller raises Zarr's own error.
+                continue
+            if isinstance(metadata, dict) and ZERO_WIDTH_TEXT.fullmatch(
+                str(metadata.get("dtype"))
+            ):
                 found.append((name, metadata))
         return found
 

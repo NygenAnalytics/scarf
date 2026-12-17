@@ -94,6 +94,11 @@ def create_zarr_dataset(
     """
     if not isinstance(name, str):
         raise TypeError(f"An array's name must be text, not {type(name).__name__}")
+    if g.metadata.zarr_format != 2:
+        raise ValueError(
+            f"Scarf writes Zarr format 2, and the group {g.name} is Zarr format "
+            f"{g.metadata.zarr_format}. Open stores with scarf.load_zarr."
+        )
     shape = (int(shape),) if np.ndim(shape) == 0 else tuple(int(n) for n in shape)
     if chunks is None:
         chunks = ()
@@ -160,8 +165,10 @@ def create_zarr_obj_array(
     data = np.asarray(data)
     dtype = dtype_fix(dtype, data)
     array = create_zarr_dataset(g, name, chunks, dtype, data.shape, overwrite)
-    if data.size:
-        array[...] = data
+    # One chunk at a time: Zarr 3 copies all of a value that it writes.
+    step = array.chunks[0]
+    for start in range(0, len(data), step):
+        array[start : start + step] = data[start : start + step]
     return array
 
 
@@ -281,9 +288,9 @@ def write_cell_batch(
     A batch that covers whole row chunks is written one stored chunk at a
     time: the entries of a chunk are placed in an array of zeros that has the
     shape of the chunk, and that array replaces the chunk. Zarr then writes
-    the chunk without reading it first. Only a chunk at the last row or column
-    of an array whose size is not a multiple of the chunk size is still read
-    before the write. Chunks without an entry are not written. Memory holds
+    the chunk without reading it first, also a chunk that reaches past the
+    last row or column. Chunks without an entry are not written, and Zarr
+    leaves out a chunk whose values are all zero. Memory holds
     the coordinates and values of the batch, a sorted copy of them, and one
     chunk of dense values.
 

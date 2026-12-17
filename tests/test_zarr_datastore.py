@@ -1,0 +1,190 @@
+"""A DataStore on Zarr 3: members named by ids, the hierarchy it prints, the
+root group of its assays, the file of its ANN index and its metadata columns."""
+
+import numpy as np
+import pytest
+import zarr
+
+import scarf
+from scarf.metadata import MetaData
+from scarf.utils import load_zarr, logger, member_names
+from scarf.writers import create_zarr_obj_array
+
+N_CELLS = 40
+GENES = [f"G{i}" for i in range(12)]
+
+
+def make_counts(seed=0):
+    rng = np.random.default_rng(seed)
+    x = rng.poisson(3.0, size=(N_CELLS, len(GENES))).astype(np.uint32)
+    # Three groups of cells, each with genes of its own
+    for group in range(3):
+        x[group::3, group * 4 : group * 4 + 4] += 20
+    return x
+
+
+@pytest.fixture
+def store(write_store):
+    return write_store(
+        "s.zarr",
+        [f"cell{i}" for i in range(N_CELLS)],
+        {"RNA": (make_counts(), GENES, GENES)},
+    )
+
+
+@pytest.fixture
+def messages():
+    """Collects the text of every record that Scarf logs at INFO or above."""
+    found = []
+    sink = logger.add(lambda m: found.append(m.record["message"]), level="INFO")
+    yield found
+    logger.remove(sink)
+
+
+def test_markers_of_a_group_are_found_by_any_kind_of_id(store, load_datastore):
+    ds = load_datastore(store)
+    ds.cells.insert("group", np.arange(N_CELLS) % 3)
+
+    ds.run_marker_search(group_key="group", cell_key="I", gene_batch_size=4)
+
+    stored = load_zarr(str(store), "r")["RNA/markers/I__group"]
+    assert member_names(stored) == ["0", "1", "2"]
+    by_int = ds.get_markers(group_key="group", group_id=1, min_score=-1, min_frac_exp=-1)
+    by_numpy = ds.get_markers(
+        group_key="group", group_id=np.int64(1), min_score=-1, min_frac_exp=-1
+    )
+    by_text = ds.get_markers(group_key="group", group_id="1", min_score=-1, min_frac_exp=-1)
+    assert len(by_int) == len(GENES)
+    # The genes that group 1 holds more of rank first
+    assert set(by_int["feature_name"][:4]) == {"G4", "G5", "G6", "G7"}
+    for other in (by_numpy, by_text):
+        np.testing.assert_array_equal(other["feature_name"], by_int["feature_name"])
+        np.testing.assert_array_equal(other["score"], by_int["score"])
+    assert set(ds.get_markers(group_key="group", min_score=-1, min_frac_exp=-1)["group_id"]) == {0, 1, 2}
+
+
+def test_zarr_tree_lists_groups_and_arrays_by_name(store, load_datastore, capsys):
+    ds = load_datastore(store)
+    capsys.readouterr()
+
+    ds.show_zarr_tree(depth=2)
+
+    assert capsys.readouterr().out.splitlines() == [
+        "/",
+        "  RNA",
+        "    counts (40, 12) uint32",
+        "    featureData",
+        "  cellData",
+        "    I (40,) bool",
+        # Counts per cell are stored as floats.
+        "    RNA_nCounts (40,) float64",
+        "    RNA_nFeatures (40,) float64",
+        # The longest id, cell39, has 6 characters.
+        "    ids (40,) <U6",
+        "    names (40,) <U6",
+    ]
+
+
+def test_zarr_tree_starts_where_asked_and_prints_nothing_below_depth_zero(
+    store, load_datastore, capsys
+):
+    ds = load_datastore(store)
+    capsys.readouterr()
+
+    ds.show_zarr_tree(start="RNA/featureData", depth=1)
+    ds.show_zarr_tree(depth=0)
+
+    assert capsys.readouterr().out.splitlines() == [
+        "RNA/featureData",
+        "  I (12,) bool",
+        "  dropOuts (12,) int64",
+        "  ids (12,) <U3",
+        "  nCells (12,) int64",
+        "  names (12,) <U3",
+        "/",
+    ]
+
+
+def test_assays_reach_the_root_group_of_their_store(store, load_datastore):
+    ds = load_datastore(store)
+
+    assert ds.RNA.root.path == ""
+    assert member_names(ds.RNA.root) == member_names(ds.z)
+    assert ds.RNA.z.path == "RNA"
+
+
+def test_ann_index_is_saved_in_the_store_and_used_again(store, load_datastore, messages):
+    ds = load_datastore(store)
+    ds.make_graph(feat_key="I", k=5, dims=4, n_centroids=6)
+    ann_loc = ds.z["RNA/normed__I__I/reduction__pca__4__I"].attrs["latest_ann"]
+    index_file = store / ann_loc / "ann_idx"
+    assert index_file.is_file()
+    messages.clear()
+
+    load_datastore(store).make_graph(feat_key="I", k=5, dims=4, n_centroids=6)
+
+    assert "Using existing ANN index" in messages
+    assert not any("could not be found" in m for m in messages)
+
+
+def test_ann_index_of_a_store_in_memory_is_not_saved(load_datastore, messages):
+    root = load_zarr(zarr.storage.MemoryStore(), "w")
+    ids = np.array([f"cell{i}" for i in range(N_CELLS)])
+    scarf.writers.create_cell_data(root, None, ids, ids)
+    counts = scarf.writers.create_zarr_count_assay(
+        root, "RNA", None, (5, 4), N_CELLS, GENES, GENES
+    )
+    counts[:] = make_counts()
+    ds = scarf.DataStore(
+        root.store, nthreads=1, min_features_per_cell=0, min_cells_per_feature=0
+    )
+
+    ds.make_graph(feat_key="I", k=5, dims=4, n_centroids=6)
+
+    assert any("No custom `ann_index_saver` provided" in m for m in messages)
+
+
+# Metadata columns
+
+
+def test_a_column_of_a_later_location_takes_the_place_of_one_before(store):
+    root = load_zarr(str(store), "r+")
+    cells = MetaData(root["cellData"])
+    first = root.create_group("first")
+    second = root.create_group("second")
+    create_zarr_obj_array(first, "score", np.ones(N_CELLS), np.float64)
+    create_zarr_obj_array(first, "kept", np.full(N_CELLS, 2.0), np.float64)
+    create_zarr_obj_array(second, "score", np.full(N_CELLS, 3.0), np.float64)
+    cells.mount_location(first, "first")
+    # A primary column of the name that the mounted column has
+    cells.insert("first_score", np.zeros(N_CELLS), overwrite=True)
+
+    # The mounted column hides it.
+    assert cells.fetch_all("first_score").tolist() == [1.0] * N_CELLS
+    cells.mount_location(second, "second")
+    assert cells.fetch_all("second_score").tolist() == [3.0] * N_CELLS
+    assert cells.fetch_all("first_kept").tolist() == [2.0] * N_CELLS
+    assert set(cells.columns) >= {"first_score", "first_kept", "second_score"}
+    for column in cells.columns:
+        assert cells._get_loc(column) == cells._column_map()[column], column
+    cells.unmount_location("first")
+    assert cells.fetch_all("first_score").tolist() == [0.0] * N_CELLS
+    with pytest.raises(KeyError, match="first_kept does not exist"):
+        cells.fetch_all("first_kept")
+
+
+def test_a_column_written_through_another_table_is_seen_at_once(store):
+    root = load_zarr(str(store), "r+")
+    cells = MetaData(root["cellData"])
+    other = MetaData(load_zarr(str(store), "r+")["cellData"])
+    assert "label" not in cells.columns
+
+    other.insert("label", np.array(["a"] * N_CELLS))
+
+    assert "label" in cells.columns
+    assert cells.fetch_all("label").tolist() == ["a"] * N_CELLS
+    with pytest.raises(ValueError, match="label already exists"):
+        cells.insert("label", np.array(["b"] * N_CELLS))
+    other.drop("label")
+    with pytest.raises(KeyError):
+        cells.fetch_all("label")
