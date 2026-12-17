@@ -19,23 +19,25 @@ from pathlib import Path
 import pytest
 
 import scarf
+from scarf.utils import _LIBRARY_KEY as LIBRARY_KEY
 
-# Another library that follows the convention, as CyteArc does.
+# Another library that follows the convention, as CyteArc does. __KEY__ is
+# replaced with the name of the extra that marks a library's records.
 OTHER_LIBRARY = """
 import sys
 
 from loguru import logger as _loguru_logger
 
-logger = _loguru_logger.bind(library="other")
+logger = _loguru_logger.bind(**{__KEY__: "other"})
 _handler = None
 
 
 def _own(record):
-    return record["extra"].get("library") == "other"
+    return record["extra"].get(__KEY__) == "other"
 
 
 def _unclaimed(record):
-    return "library" not in record["extra"]
+    return __KEY__ not in record["extra"]
 
 
 try:
@@ -64,12 +66,18 @@ COLOR = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def run(tmp_path, code, env=None):
-    """Runs `code` in a new interpreter and returns the lines of its stdout and stderr."""
-    (tmp_path / "other_library.py").write_text(OTHER_LIBRARY)
+    """Runs `code` in a new interpreter and returns the lines of its stdout and stderr.
+
+    __KEY__ in `code` is replaced with the name of the extra that marks a
+    library's records.
+    """
+    (tmp_path / "other_library.py").write_text(
+        OTHER_LIBRARY.replace("__KEY__", repr(LIBRARY_KEY))
+    )
     environment = {k: v for k, v in os.environ.items() if not k.startswith("LOGURU_")}
     environment["PYTHONPATH"] = f"{tmp_path}{os.pathsep}{Path(scarf.__file__).parents[1]}"
     done = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(code)],
+        [sys.executable, "-c", textwrap.dedent(code).replace("__KEY__", repr(LIBRARY_KEY))],
         capture_output=True,
         text=True,
         check=False,
@@ -182,7 +190,7 @@ def test_an_application_that_removed_the_default_handler_keeps_its_handlers(tmp_
         from loguru import logger
 
         logger.remove()
-        logger.add(sys.stdout, format="app {message}", filter=lambda r: "library" not in r["extra"])
+        logger.add(sys.stdout, format="app {message}", filter=lambda r: __KEY__ not in r["extra"])
         import scarf
         from scarf.utils import logger as scarf_logger, set_verbosity
 
@@ -220,3 +228,27 @@ def test_no_scarf_module_logs_through_loguru_directly():
 
     # utils.py binds the logger that every other module imports from it.
     assert importers == ["utils.py"]
+
+
+def test_no_scarf_log_call_overwrites_the_mark_of_its_records():
+    """Loguru stores the keywords of a call in the record's extra, where a keyword
+    named like the mark replaces it, and Scarf's handler would leave the record out."""
+    package = Path(scarf.__file__).parent
+    levels = {"trace", "debug", "info", "success", "warning", "error", "critical", "exception", "log"}
+    offending = []
+    for path in sorted(package.rglob("*.py")):
+        if "tests" in path.relative_to(package).parts:
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in levels
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "logger"
+            ):
+                # A ** argument could hold the key; only literal keywords can be checked.
+                if any(kw.arg in (LIBRARY_KEY, None) for kw in node.keywords):
+                    offending.append(f"{path.relative_to(package)}:{node.lineno}")
+
+    assert offending == []
