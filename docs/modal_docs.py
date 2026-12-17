@@ -25,7 +25,7 @@ TIMEOUT_SECONDS = 3_600
 
 app = modal.App("scarf-docs")
 image = (
-    modal.Image.debian_slim(python_version="3.12")
+    modal.Image.debian_slim(python_version="3.13")
     # hnswlib has no wheels and compiles when the environment is built.
     .apt_install("build-essential")
     .uv_sync(groups=["docs"], extras=["extra", "leiden", "harmony", "tsne"])

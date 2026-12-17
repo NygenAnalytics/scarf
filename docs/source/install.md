@@ -1,7 +1,7 @@
 (installation)=
 # Installation
 
-Scarf needs Python 3.12 or newer. Install Scarf from PyPI with `pip`:
+Scarf needs Python 3.13 or newer. Install Scarf from PyPI with `pip`:
 
 ```bash
 pip install "scarf[extra,leiden,harmony,tsne]"
@@ -26,7 +26,7 @@ Scarf is licensed under the BSD 3-Clause License. The packages of the `leiden`, 
 
 ## Platforms
 
-Scarf is tested on Linux (Ubuntu 24.04) with Python 3.12, 3.13 and 3.14. macOS and Windows are not tested.
+Scarf is tested on Linux (Ubuntu 24.04) with Python 3.13 and 3.14. macOS and Windows are not tested.
 
 Scarf itself is pure Python. `pip` compiles hnswlib on every platform, and compiles sgtsnepi, which the `tsne` extra installs, where sgtsnepi has no wheel. sgtsnepi has wheels for Linux on x86_64 and for macOS 26 or newer on Apple silicon. On other systems the build of sgtsnepi needs FFTW beside the C++ compiler. sgtsnepi does not support Windows, so leave `tsne` out of the command there: `pip install "scarf[extra,leiden,harmony]"`.
 

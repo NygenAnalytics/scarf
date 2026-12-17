@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13", "3.14"]
+        python-version: ["3.13", "3.14"]
         # Each job runs a third of the test files, balanced by
         # tests/shard_durations.json. The pytest step names the shard count.
         shard: [1, 2, 3]
@@ -41,13 +41,13 @@ jobs:
     - name: Test with pytest
       run: |
         pytest_args=(--shard "${{ matrix.shard }}/3")
-        if [ "${{ matrix.python-version }}" = "3.12" ]; then
+        if [ "${{ matrix.python-version }}" = "3.13" ]; then
           # Codecov merges the three shard reports; codecov.yml waits for all of them.
           pytest_args+=(--cov=scarf --cov-report=xml)
         fi
         uv run --no-sync pytest "${pytest_args[@]}"
     - name: Upload coverage to Codecov
-      if: matrix.python-version == '3.12' && github.event_name != 'release'
+      if: matrix.python-version == '3.13' && github.event_name != 'release'
       uses: codecov/codecov-action@v5
       with:
         fail_ci_if_error: false

@@ -7,7 +7,7 @@ name = "scarf"
 dynamic = ["version"]
 description = "Scarf: A scalable tool for single-cell omics data analysis"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 license = "BSD-3-Clause AND MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{name = "Parashar Dhapola", email = "parashar.dhapola@gmail.com"}]
@@ -16,7 +16,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Natural Language :: English",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
 ]
@@ -28,9 +27,7 @@ dependencies = [
     "loguru",
     "networkx>=3.4.2",
     "numba>=0.61.2",
-    # Zarr 2 reads and writes its chunks with numcodecs, which dropped what Zarr 2
-    # uses in 0.16.
-    "numcodecs<0.16",
+    "numcodecs>=0.16",
     "numpy>=1.26.4",
     "packaging",
     "pandas<3",
@@ -47,8 +44,8 @@ dependencies = [
     "tqdm",
     # umap-learn 0.6 changed the layout functions that run_umap calls.
     "umap-learn<0.6",
-    # Scarf stores are Zarr version 2 stores.
-    "zarr>=2.16.0,<3",
+    # Scarf writes its stores in Zarr format 2, which Zarr 3 reads and writes.
+    "zarr>=3.4.2",
     "zstandard>=0.22.0",
 ]
 

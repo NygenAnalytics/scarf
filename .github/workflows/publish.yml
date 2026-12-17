@@ -30,10 +30,10 @@ jobs:
     - name: Install uv
       uses: astral-sh/setup-uv@v9.0.0
       with:
-        python-version: "3.12"
+        python-version: "3.13"
         version: "0.13.5"
     - name: Build a binary wheel and a source tarball
-      run: uv build --python 3.12
+      run: uv build --python 3.13
     - name: Require the built files to carry the release tag as their version
       env:
         RELEASE_TAG: ${{ github.event.release.tag_name }}

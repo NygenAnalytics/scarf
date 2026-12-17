@@ -13,7 +13,7 @@ COPY scarf ./scarf
 # version. To record it, pass a PEP 440 version, for example
 # --build-arg SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SCARF=0.34.0
 ARG SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SCARF=0+unknown
-RUN uv sync --locked --no-editable --extra extra --extra harmony --extra leiden --extra tsne --python 3.12 \
+RUN uv sync --locked --no-editable --extra extra --extra harmony --extra leiden --extra tsne --python 3.13 \
     && uv cache clean
 
 ENV PATH="/workspace/.venv/bin:$PATH"
