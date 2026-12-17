@@ -1,6 +1,6 @@
 """Scarf's log records and those of another library that follows the same convention.
 
-A library marks its records with the `library` extra, shows them with its own
+A library marks its records with the `emitting_library` extra, shows them with its own
 handler, and replaces loguru's default handler, while it is installed, with
 one that leaves out marked records. Each record then prints once, whichever
 library is imported first, and each library's `set_verbosity` changes its own
@@ -111,11 +111,14 @@ def test_each_record_prints_once_whichever_library_is_imported_first(tmp_path, f
         scarf_logger.info("scarf record")
         other_library.logger.info("other record")
         logger.info("plain record")
+        # A keyword named library, as in sequencing work, is not the mark.
+        logger.warning("plain record for {{library}}", library="RNA")
         """,
     )
 
     assert stdout == ["INFO: scarf record", "other INFO: other record"]
-    assert sum("plain record" in line for line in stderr) == 1
+    assert sum("plain record" in line for line in stderr) == 2
+    assert sum("plain record for RNA" in line for line in stderr) == 1
     assert not any("scarf record" in line or "other record" in line for line in stderr)
 
 
@@ -219,7 +222,7 @@ def test_an_application_that_removed_the_default_handler_keeps_its_handlers(tmp_
 
 
 def test_no_scarf_module_logs_through_loguru_directly():
-    """Records of loguru's unbound logger carry no `library` mark, so Scarf's handler leaves them out."""
+    """Records of loguru's unbound logger carry no mark of a library, so Scarf's handler leaves them out."""
     package = Path(scarf.__file__).parent
     importers = []
     for path in sorted(package.rglob("*.py")):
@@ -330,4 +333,3 @@ def test_the_default_handler_is_replaced_only_while_installed():
     # Handler 0 was replaced when Scarf was imported, so nothing changes now.
     assert 0 not in before
     assert set(logger._core.handlers) == before
-

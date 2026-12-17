@@ -39,7 +39,7 @@ __all__ = [
 # The record extra that names the library that logged a record. CyteArc marks
 # its records the same way, so each library's handler shows only its own
 # records, and loguru's default handler shows neither.
-_LIBRARY_KEY = "library"
+_LIBRARY_KEY = "emitting_library"
 
 logger = _loguru_logger.bind(**{_LIBRARY_KEY: "scarf"})
 """Loguru's logger, marking each record that Scarf logs through it."""
