@@ -4,11 +4,10 @@ from typing import Callable, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 from dask.array import from_zarr  # type: ignore
-from loguru import logger
 from scipy.sparse import coo_matrix, csr_matrix
 
 from ..assay import Assay
-from ..utils import clean_array, show_dask_progress, tqdmbar
+from ..utils import clean_array, logger, set_attrs, show_dask_progress, tqdmbar
 from ..writers import create_zarr_dataset
 from .base_datastore import BaseDataStore
 
@@ -37,6 +36,16 @@ class GraphDataStore(BaseDataStore):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+
+    def _ann_index_path(self, ann_loc: str) -> Optional[str]:
+        """Returns the path of the file that holds the ANN index of `ann_loc`.
+
+        The file is kept below the directory of a local store, at `ann_loc`
+        from the store's root. A store that is not a local directory has no
+        such path, and None is returned.
+        """
+        root = getattr(self.zw.store, "root", None)
+        return None if root is None else os.path.join(root, ann_loc, "ann_idx")
 
     @staticmethod
     def _choose_reduction_method(assay: Assay, reduction_method: str) -> str:
@@ -928,12 +937,8 @@ class GraphDataStore(BaseDataStore):
                 del self.zw[ann_loc]
             else:
                 if ann_index_fetcher is None:
-                    if hasattr(self.zw.chunk_store, "path"):
-                        ann_index_fn = os.path.join(
-                            self.zw.chunk_store.path, ann_loc, "ann_idx"
-                        )
-                    else:
-                        ann_index_fn = None
+                    ann_index_fn = self._ann_index_path(ann_loc)
+                    if ann_index_fn is None:
                         logger.warning(
                             f"No custom `ann_index_fetcher` provided and zarr path is not local"
                         )
@@ -991,7 +996,7 @@ class GraphDataStore(BaseDataStore):
         if reduction_loc not in self.zw:
             logger.debug(f"Saving loadings to {reduction_loc}")
             self.zw.create_group(reduction_loc, overwrite=True)
-            self.zw[reduction_loc].attrs["reduction_params"] = reduction_params
+            set_attrs(self.zw[reduction_loc], {"reduction_params": reduction_params})
             if ann_obj.loadings is not None:
                 # can be None when no dimred is performed
                 g = create_zarr_dataset(
@@ -1011,16 +1016,15 @@ class GraphDataStore(BaseDataStore):
                 ann_obj.harmonizedData.shape,
             )
             g[:] = ann_obj.harmonizedData
-            g.attrs["batches"] = batch_columns
+            set_attrs(g, {"batches": batch_columns})
         if ann_loc not in self.zw:
             logger.debug(f"Saving ANN index to {ann_loc}")
             self.zw.create_group(ann_loc, overwrite=True)
         if ann_idx is None:
             if ann_index_saver is None:
-                if hasattr(self.zw.chunk_store, "path"):
-                    ann_obj.annIdx.save_index(
-                        os.path.join(self.zw.chunk_store.path, ann_loc, "ann_idx")
-                    )
+                ann_index_fn = self._ann_index_path(ann_loc)
+                if ann_index_fn is not None:
+                    ann_obj.annIdx.save_index(ann_index_fn)
                 else:
                     logger.warning(
                         "No custom `ann_index_saver` provided and local path is unknown"
@@ -1076,12 +1080,12 @@ class GraphDataStore(BaseDataStore):
             if recall is not None:
                 logger.info(f"ANN recall: {recall}%")
 
-        self.zw[normed_loc].attrs["latest_reduction"] = reduction_loc
-        self.zw[reduction_loc].attrs["latest_ann"] = ann_loc
-        self.zw[reduction_loc].attrs["latest_kmeans"] = kmeans_loc
-        self.zw[ann_loc].attrs["isHarmonized"] = harmonize
-        self.zw[ann_loc].attrs["latest_knn"] = knn_loc
-        self.zw[knn_loc].attrs["latest_graph"] = graph_loc
+        set_attrs(self.zw[normed_loc], {"latest_reduction": reduction_loc})
+        set_attrs(
+            self.zw[reduction_loc], {"latest_ann": ann_loc, "latest_kmeans": kmeans_loc}
+        )
+        set_attrs(self.zw[ann_loc], {"isHarmonized": harmonize, "latest_knn": knn_loc})
+        set_attrs(self.zw[knn_loc], {"latest_graph": graph_loc})
         if return_ann_object:
             return ann_obj
         if show_elbow_plot:
@@ -1353,8 +1357,8 @@ class GraphDataStore(BaseDataStore):
             graph_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
             knn_loc = graph_loc.rsplit("/", 1)[0]
             logger.trace(f"Loading KNN dists and indices from {knn_loc}")
-            dists = self.zw[knn_loc].distances[:]
-            indices = self.zw[knn_loc].indices[:]
+            dists = self.zw[knn_loc]["distances"][:]
+            indices = self.zw[knn_loc]["indices"][:]
             dmat = csr_matrix(
                 (
                     dists.flatten(),
@@ -1599,7 +1603,7 @@ class GraphDataStore(BaseDataStore):
                 (graph.shape[0] - 1, 4),
             )
             g[:] = dendrogram
-        self.zw[graph_loc].attrs["latest_dendrogram"] = dendrogram_loc
+        set_attrs(self.zw[graph_loc], {"latest_dendrogram": dendrogram_loc})
 
         if balanced_cut:
             from ..dendrogram import BalancedCut
@@ -1847,7 +1851,7 @@ class GraphDataStore(BaseDataStore):
             for i, j in zip(["row", "col", "data"], ["uint32", "uint32", "float32"]):
                 zg = create_zarr_dataset(store, i, (1000000,), j, shape)
                 zg[:] = diff_op.__getattribute__(i)
-            self.zw[graph_loc].attrs["latest_magic"] = magic_loc
+            set_attrs(self.zw[graph_loc], {"latest_magic": magic_loc})
             if cache_operator:
                 self._cachedMagicOperator = diff_op
                 self._cachedMagicOperatorLoc = magic_loc
@@ -2240,8 +2244,7 @@ class GraphDataStore(BaseDataStore):
         if label in self.zw[ig_loc]:
             del self.zw[f"{ig_loc}/{label}"]
         store = self.zw.create_group(f"{ig_loc}/{label}")
-        store.attrs["n_cells"] = n_cells
-        store.attrs["n_neighbors"] = n_neighbors
+        set_attrs(store, {"n_cells": n_cells, "n_neighbors": n_neighbors})
 
         zge = create_zarr_dataset(
             store,

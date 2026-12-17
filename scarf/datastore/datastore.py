@@ -2,12 +2,20 @@ from typing import Iterable, List, Literal, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
+import zarr
 from dask import array as daskarr
-from loguru import logger
 
 from ..assay import Assay, ATACassay, RNAassay
 from ..feat_utils import hto_demux
-from ..utils import ZARRLOC, controlled_compute, tqdmbar
+from ..utils import (
+    ZARRLOC,
+    controlled_compute,
+    group_members,
+    logger,
+    member_names,
+    set_attrs,
+    tqdmbar,
+)
 from ..writers import create_zarr_dataset, create_zarr_obj_array
 from .mapping_datastore import MappingDatastore
 
@@ -43,9 +51,8 @@ class DataStore(MappingDatastore):
         nthreads: Number of maximum threads to use in all multi-threaded functions
         zarr_mode: For read-write mode use r+' or for read-only use 'r'. (Default value: 'r+')
         workspace: Workspace for the data
-        synchronizer: Used as `synchronizer` parameter when opening the Zarr file. Please refer to this page for
-                      more details: https://zarr.readthedocs.io/en/stable/api/sync.html. By default
-                      ThreadSynchronizer will be used.
+        synchronizer: Must be None. Zarr 3 has no synchronizers, and every write that Scarf makes to a chunk
+                      comes from one thread.
     """
 
     def __init__(
@@ -430,7 +437,7 @@ class DataStore(MappingDatastore):
             return markers
         else:
             for i in markers:
-                g = group.create_group(i)
+                g = group.create_group(str(i))
                 vals = markers[i]
                 if len(vals) != 0:
                     for j in vals.columns:
@@ -672,8 +679,8 @@ class DataStore(MappingDatastore):
 
         dfs = []
         for gid in gids:
-            if gid in g:
-                cols = [g[gid][x][:] for x in out_cols]  # type: ignore
+            if str(gid) in g:
+                cols = [g[str(gid)][x][:] for x in out_cols]  # type: ignore
                 df = pd.DataFrame(
                     cols,
                     index=out_cols,
@@ -879,7 +886,7 @@ class DataStore(MappingDatastore):
 
         module_ids = [f"group_{x}" for x in group_set]
         g = create_zarr_count_assay(
-            z=assay.z["/"],  # type: ignore
+            z=self.z,
             assay_name=assay_label,
             workspace=self.workspace,
             chunk_size=assay.rawData.chunksize,  # type: ignore
@@ -1171,6 +1178,8 @@ class DataStore(MappingDatastore):
     def show_zarr_tree(self, start: str = "/", depth: int = 2) -> None:
         """Prints the Zarr hierarchy of the DataStore.
 
+        Groups and arrays are listed by name, each array with its shape and dtype.
+
         Args:
             start: Location in Zarr hierarchy to be used as the root for display
             depth: Depth of Zarr hierarchy to be displayed.
@@ -1178,7 +1187,20 @@ class DataStore(MappingDatastore):
         Returns:
             None
         """
-        print(self.zw[start].tree(expand=True, level=depth))
+        lines = [start]
+
+        def add(group: zarr.Group, indent: str, level: int) -> None:
+            for name, node in group_members(group):
+                if isinstance(node, zarr.Array):
+                    lines.append(f"{indent}{name} {node.shape} {node.dtype}")
+                else:
+                    lines.append(f"{indent}{name}")
+                    if level + 1 < depth:
+                        add(node, indent + "  ", level + 1)
+
+        if depth > 0:
+            add(self.zw[start.strip("/")] if start.strip("/") else self.zw, "  ", 0)
+        print("\n".join(lines))
 
     def calc_membership_strength(
         self, from_assay: str, cell_key: str, feat_key: str, clust_key: str
@@ -1906,7 +1928,7 @@ class DataStore(MappingDatastore):
             )
         g = self.zw[assay.name]["markers"][slot_name]
         feat_idx = []
-        for i in g.keys():
+        for i in member_names(g):
             if "feature_index" in g[i]:
                 feat_idx.extend(g[i]["feature_index"][:][:topn])
         if len(feat_idx) == 0:
@@ -2265,7 +2287,7 @@ class DataStore(MappingDatastore):
             batch_columns=batches,
         )
         for loc, name, value in latest:
-            self.zw[loc].attrs[name] = value
+            set_attrs(self.zw[loc], {name: value})
 
         hvg_data = self.z[normed_loc + "/data"]
         return silhouette_scoring(

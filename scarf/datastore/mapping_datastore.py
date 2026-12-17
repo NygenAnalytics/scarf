@@ -3,7 +3,6 @@ from typing import Generator, Tuple, List, Dict, Union, Callable, Optional
 import numpy as np
 import pandas as pd
 from dask import array as daskarr
-from loguru import logger
 from scipy.sparse import csr_matrix
 
 from .graph_datastore import GraphDataStore
@@ -13,6 +12,8 @@ from ..utils import (
     clean_array,
     tqdmbar,
     controlled_compute,
+    logger,
+    set_attrs,
 )
 from ..writers import create_zarr_dataset
 
@@ -421,12 +422,12 @@ class MappingDatastore(GraphDataStore):
         if feat_key is None:
             feat_key = self._get_latest_feat_key(from_assay)
         graph_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
-        edges = self.zw[graph_loc].edges[:]
-        weights = self.zw[graph_loc].weights[:]
+        edges = self.zw[graph_loc]["edges"][:]
+        weights = self.zw[graph_loc]["weights"][:]
         ref_n_cells = self.cells.fetch_all(cell_key).sum()
-        store = self.zw[from_assay].projections
-        pidx = np.vstack([store[x].indices[:, :use_k] for x in target_names])
-        n_cells = [ref_n_cells] + [store[x].indices.shape[0] for x in target_names]
+        store = self.zw[from_assay]["projections"]
+        pidx = np.vstack([store[x]["indices"][:, :use_k] for x in target_names])
+        n_cells = [ref_n_cells] + [store[x]["indices"].shape[0] for x in target_names]
         ne = []
         nw = []
         for n, i in enumerate(pidx):
@@ -470,17 +471,14 @@ class MappingDatastore(GraphDataStore):
         target_names: List[str],
     ) -> None:
         g = create_zarr_dataset(
-            self.zw[from_assay].projections,
+            self.zw[from_assay]["projections"],
             label,
             (1000, 2),
             "float64",
             embedding.shape,
         )
         g[:] = embedding
-        g.attrs["n_cells"] = [
-            int(x) for x in n_cells
-        ]  # forcing int type here otherwise json raises TypeError
-        g.attrs["target_names"] = target_names
+        set_attrs(g, {"n_cells": n_cells, "target_names": target_names})
         for i in range(2):
             self.cells.insert(
                 self._col_renamer(from_assay, cell_key, f"{label}{i + 1}"),
@@ -797,8 +795,8 @@ class MappingDatastore(GraphDataStore):
                 "that for either `run_unified_umap` or `run_unified_tsne`. Please see the default values "
                 "for `label` parameter in those functions if unsure."
             )
-        t = self.zw[from_assay].projections[layout_key][:]
-        attrs = dict(self.zw[from_assay].projections[layout_key].attrs)
+        t = self.zw[from_assay]["projections"][layout_key][:]
+        attrs = dict(self.zw[from_assay]["projections"][layout_key].attrs)
         t_names = attrs["target_names"]
         ref_n_cells = attrs["n_cells"][0]
         t_n_cells = attrs["n_cells"][1:]

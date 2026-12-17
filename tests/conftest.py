@@ -1,3 +1,8 @@
+import matplotlib
+
+# Tests never open windows, whatever display the machine has.
+matplotlib.use("Agg")
+
 from contextlib import contextmanager
 
 import anndata as ad

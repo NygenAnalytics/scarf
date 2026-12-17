@@ -2,11 +2,18 @@ from typing import List, Union, Optional
 
 import numpy as np
 import zarr
-from loguru import logger
 
 from ..assay import RNAassay, ATACassay, ADTassay, Assay, cells_per_feature
 from ..metadata import MetaData
-from ..utils import show_dask_progress, controlled_compute, load_zarr, ZARRLOC
+from ..utils import (
+    ZARRLOC,
+    controlled_compute,
+    group_members,
+    load_zarr,
+    logger,
+    set_attrs,
+    show_dask_progress,
+)
 
 
 def sanitize_hierarchy(
@@ -69,9 +76,8 @@ class BaseDataStore:
                       percentRibo. A file without saved values uses 'RPS|RPL|MRPS|MRPL'.
         nthreads: Number of maximum threads to use in all multi-threaded functions
         zarr_mode: For read-write mode use r+' or for read-only use 'r' (Default value: 'r+')
-        synchronizer: Used as `synchronizer` parameter when opening the Zarr file. Please refer to this page for
-                      more details: https://zarr.readthedocs.io/en/stable/api/sync.html. By default
-                      ThreadSynchronizer will be used.
+        synchronizer: Must be None. Zarr 3 has no synchronizers, and every write that Scarf makes to a chunk
+                      comes from one thread.
 
     Attributes:
         cells: MetaData object with cells and info about each cell (e. g. RNA_nCounts ids).
@@ -139,8 +145,8 @@ class BaseDataStore:
             Names of assays present in a Zarr file
         """
         assays = []
-        for i in self.zw.group_keys():
-            if "is_assay" in self.zw[i].attrs.keys():
+        for i, node in group_members(self.zw):
+            if isinstance(node, zarr.Group) and "is_assay" in node.attrs:
                 sanitize_hierarchy(self.z, i, self.workspace)
                 assays.append(i)
         return assays
@@ -163,7 +169,7 @@ class BaseDataStore:
             else:
                 if len(self.assay_names) == 1:
                     assay_name = self.assay_names[0]
-                    self.zw.attrs["defaultAssay"] = assay_name
+                    set_attrs(self.zw, {"defaultAssay": assay_name})
                 else:
                     raise ValueError(
                         "ERROR: You have more than one assay data. "
@@ -177,7 +183,7 @@ class BaseDataStore:
                         logger.info(
                             f"Default assay changed from {self.zw.attrs['defaultAssay']} to {assay_name}"
                         )
-                self.zw.attrs["defaultAssay"] = assay_name
+                set_attrs(self.zw, {"defaultAssay": assay_name})
             else:
                 raise ValueError(
                     f"ERROR: The provided default assay name: {assay_name} was not found. "
@@ -230,7 +236,7 @@ class BaseDataStore:
             "Just replace with actual assay names instead of assay1 and assay2"
         )
         if "assayTypes" not in self.zw.attrs:
-            self.zw.attrs["assayTypes"] = {}
+            set_attrs(self.zw, {"assayTypes": {}})
         z_attrs = dict(self.zw.attrs["assayTypes"])
         if custom_assay_types is None:
             custom_assay_types = {}
@@ -283,7 +289,7 @@ class BaseDataStore:
                 ),
             )
         if self.zw.attrs["assayTypes"] != z_attrs:
-            self.zw.attrs["assayTypes"] = z_attrs
+            set_attrs(self.zw, {"assayTypes": z_attrs})
         return None
 
     def _get_assay(
@@ -495,7 +501,7 @@ class BaseDataStore:
             available = ", ".join(self.assay_names)
             raise ValueError(f"Assay '{assay_name}' not found. Available assays: {available}")
         self._defaultAssay = assay_name
-        self.zw.attrs["defaultAssay"] = assay_name
+        set_attrs(self.zw, {"defaultAssay": assay_name})
 
     def get_cell_vals(
         self,
@@ -609,8 +615,8 @@ class BaseDataStore:
             if "projections" in self.zw[i]:
                 targets = []
                 layouts = []
-                for j in self.zw[i]["projections"]:
-                    if isinstance(self.zw[i]["projections"][j], zarr.Group):  # type: ignore
+                for j, node in group_members(self.zw[i]["projections"]):
+                    if isinstance(node, zarr.Group):
                         targets.append(j)
                     else:
                         layouts.append(j)

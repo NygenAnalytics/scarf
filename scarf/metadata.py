@@ -7,13 +7,13 @@ from typing import List, Iterable, Any, Dict, Tuple, Optional, Union
 import numpy as np
 import pandas as pd
 import polars as pl
-from zarr import hierarchy as z_hierarchy
+import zarr
 
 from .feat_utils import fit_lowess
-from .utils import logger
-from .writers import create_zarr_obj_array, read_zarr_obj_array
+from .utils import group_members, logger, member_names
+from .writers import create_zarr_obj_array
 
-zarrGroup = z_hierarchy.Group
+zarrGroup = zarr.Group
 
 __all__ = ["MetaData"]
 
@@ -63,12 +63,11 @@ class MetaData:
         Returns:
 
         """
-        sizes = []
-        for i in zgrp.keys():
-            try:
-                sizes.append(zgrp[i].shape[0])
-            except Exception:
-                pass
+        sizes = [
+            node.shape[0]
+            for _, node in group_members(zgrp)
+            if isinstance(node, zarr.Array)
+        ]
         if len(sizes) > 0:
             if len(set(sizes)) != 1:
                 raise ValueError(
@@ -107,7 +106,7 @@ class MetaData:
             x: "primary" for x in reserved_cols
         }
         for loc, zgrp in self.locations.items():
-            for i in zgrp.keys():
+            for i in member_names(zgrp):
                 j = self._col_renamer(loc, i)
                 if j in col_map and j not in reserved_cols:
                     logger.warning(
@@ -132,7 +131,7 @@ class MetaData:
         loc, col = col_map[column]
         return loc, col
 
-    def _get_array(self, column: str) -> z_hierarchy.Array:
+    def _get_array(self, column: str) -> zarr.Array:
         """
 
         Args:
@@ -186,7 +185,7 @@ class MetaData:
             raise ValueError(
                 f"ERROR: The index size of the mount location ({size}) is not same as primary ({self.N})"
             )
-        new_cols = [self._col_renamer(identifier, x) for x in zgrp.keys()]
+        new_cols = [self._col_renamer(identifier, x) for x in member_names(zgrp)]
         cols = self.columns
         conflict_names = [x for x in new_cols if x in cols]
         if len(conflict_names) > 0:
@@ -231,7 +230,7 @@ class MetaData:
         Returns:
 
         """
-        return read_zarr_obj_array(self._get_array(column))
+        return self._get_array(column)[:]
 
     def active_index(self, key: str) -> np.ndarray:
         """

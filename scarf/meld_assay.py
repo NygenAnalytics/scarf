@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 from numba import jit
 from scipy.sparse import coo_matrix
-from zarr import hierarchy
+import zarr
 
 from .utils import controlled_compute, logger, tqdmbar
 from .writers import create_zarr_count_assay
@@ -383,7 +383,7 @@ def get_feature_mappings(
 
 def create_counts_mat(
     assay,
-    store: hierarchy,
+    store: zarr.Array,
     cross_map: np.ndarray,
     scalar_coeff: float,
     renormalization: bool,
@@ -473,7 +473,7 @@ def coordinate_melding(
     feat_ids, feat_names, mappings = get_feature_mappings(peaks_bed, feature_bed)
 
     g = create_zarr_count_assay(
-        z=assay.z["/"],
+        z=assay.root,
         assay_name=new_assay_name,
         workspace=workspace,
         chunk_size=assay.rawData.chunksize,

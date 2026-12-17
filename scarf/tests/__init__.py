@@ -1,11 +1,9 @@
 import os
 import shutil
-import sys
 
-from ..utils import logger
+from ..utils import set_verbosity
 
-logger.remove()
-logger.add(sys.stderr, level="ERROR")
+set_verbosity("ERROR")
 
 __all__ = ["full_path", "remove"]
 

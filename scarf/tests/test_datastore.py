@@ -176,7 +176,7 @@ class TestDataStore:
         remove(out_file)
 
     def test_run_unified_umap(self, run_unified_umap, datastore):
-        coords = datastore.z["RNA"].projections["unified_UMAP"][:]
+        coords = datastore.z["RNA"]["projections"]["unified_UMAP"][:]
         precalc_coords = np.load(full_path("unified_UMAP_coords.npy"))
         assert coords.shape == precalc_coords.shape
 
@@ -213,7 +213,7 @@ class TestDataStore:
             target_cell_key="I_mapped",
             save_k=3,
         )
-        store = datastore.z["RNA"].projections["target_subset"]
+        store = datastore.z["RNA"]["projections"]["target_subset"]
         assert store["indices"].shape == (mapped.sum(), 3)
         assert store["distances"].shape == (mapped.sum(), 3)
 
@@ -243,11 +243,11 @@ class TestDataStore:
 
     def test_run_pseudotime_aggregation(self, pseudotime_aggregation, datastore):
         precalc_values = np.load(full_path("aggregated_feat_idx.npy"))
-        test_values = datastore.z.RNA.aggregated_I_I_RNA_pseudotime.feature_indices[:]
+        test_values = datastore.z["RNA"]["aggregated_I_I_RNA_pseudotime"]["feature_indices"][:]
         assert np.array_equal(precalc_values.astype(np.int64), test_values.astype(np.int64))
 
         precalc_values = np.load(full_path("aggregated_df_top_10.npy"))
-        test_values = datastore.z.RNA.aggregated_I_I_RNA_pseudotime.data[:10]
+        test_values = datastore.z["RNA"]["aggregated_I_I_RNA_pseudotime"]["data"][:10]
         assert np.all(precalc_values == test_values)
 
         precalc_values = np.load(full_path("pseudotime_clusters.npy"))

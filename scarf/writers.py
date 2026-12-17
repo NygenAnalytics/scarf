@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 import polars as pl
 import zarr
+from numcodecs import Blosc
 from scipy.sparse import csr_matrix, coo_matrix
 
 from ._readers._text import unique_feature_identifiers
@@ -37,6 +38,8 @@ from .utils import (
     tqdmbar,
     show_dask_progress,
     load_zarr,
+    member_names,
+    set_attrs,
     ZARRLOC,
 )
 
@@ -59,36 +62,53 @@ __all__ = [
 ]
 
 
+# The compressor of every array that Scarf writes.
+COMPRESSOR = Blosc(cname="lz4", clevel=5, shuffle=Blosc.BITSHUFFLE)
+
+
 def create_zarr_dataset(
     g: zarr.Group,
     name: str,
-    chunks: tuple,
+    chunks: tuple | int | None,
     dtype: Any,
-    shape: Tuple,
+    shape: tuple | int,
     overwrite: bool = True,
 ) -> zarr.Array:
-    """Creates and returns a Zarr array.
+    """Creates and returns a Zarr array, in Zarr format 2 like its group.
+
+    `chunks` gives the chunk size along the first axes, as Zarr 2 took it: an
+    axis that it leaves out, or gives as None, is one chunk. A chunk is at
+    least one element long, since Zarr 3 refuses chunks of zero.
 
     Args:
-        g (zarr.hierarchy):
-        name (str):
-        chunks (tuple):
-        dtype (Any):
-        shape (Tuple):
-        overwrite (bool):
+        g: The group that gets the array.
+        name: The array's name, which may be a path below `g`.
+        chunks: The chunk sizes along the first axes, one size for the first
+                axis, or None for one chunk.
+        dtype: The array's dtype.
+        shape: The array's shape, or its length for a one-dimensional array.
+        overwrite: Whether an array of the same name is replaced.
 
     Returns:
         A Zarr Array.
     """
-    from numcodecs import Blosc
-
-    compressor = Blosc(cname="lz4", clevel=5, shuffle=Blosc.BITSHUFFLE)
-    return g.create_dataset(
+    if not isinstance(name, str):
+        raise TypeError(f"An array's name must be text, not {type(name).__name__}")
+    shape = (int(shape),) if np.ndim(shape) == 0 else tuple(int(n) for n in shape)
+    if chunks is None:
+        chunks = ()
+    elif np.ndim(chunks) == 0:
+        chunks = (chunks,)
+    if len(chunks) > len(shape):
+        raise ValueError(f"chunks {chunks} has more axes than shape {shape}")
+    chunks = tuple(chunks) + (None,) * (len(shape) - len(chunks))
+    chunk_shape = tuple(max(1, n if c is None else int(c)) for c, n in zip(chunks, shape))
+    return g.create_array(
         name,
-        chunks=chunks,
-        dtype=dtype,
         shape=shape,
-        compressor=compressor,
+        chunks=chunk_shape,
+        dtype=dtype,
+        compressors=COMPRESSOR,
         overwrite=overwrite,
     )
 
@@ -116,69 +136,33 @@ def create_zarr_obj_array(
     chunk_size: int = 100000,
     shape: Optional[int] = None,
 ) -> zarr.Array:
-    """Creates and returns a Zarr object array.
+    """Creates and returns a Zarr array of the values in `data`, or an empty one of `shape`.
 
-    A Zarr object array can contain any type of object.
-    https://zarr.readthedocs.io/en/stable/tutorial.html#object-arrays
+    Python objects and bytes are stored as text, at least one character wide.
 
     Args:
-        g (zarr.hierarchy):
-        name (str):
-        data ():
-        dtype (Union[str, Any]):
-        overwrite (bool):
-        chunk_size (int):
-        shape:
+        g: The group that gets the array.
+        name: The array's name, which may be a path below `g`.
+        data: The values, or None for an array of `shape` that is not written.
+        dtype: The dtype, or None or object for text as wide as the longest value.
+        overwrite: Whether an array of the same name is replaced.
+        chunk_size: The chunk size along the first axis, or None for one chunk.
+        shape: The shape of the array, used when `data` is None.
 
     Returns:
-        A Zarr object Array.
+        A Zarr Array.
     """
-
-    from numcodecs import Blosc
-
-    compressor = Blosc(cname="lz4", clevel=5, shuffle=Blosc.BITSHUFFLE)
-
-    if chunk_size is None or chunk_size is False:
-        chunks = False
-    else:
-        chunks = (chunk_size,)
-
-    if data is not None:
-        # asarray, not array: a copy of a text column of millions of cells
-        # would double the memory that writing it takes.
-        data = np.asarray(data)
-        dtype = dtype_fix(dtype, data)
-
-        return g.create_dataset(
-            name,
-            data=data,
-            chunks=chunks,
-            shape=len(data),
-            dtype=dtype,
-            overwrite=overwrite,
-            compressor=compressor,
-        )
-    else:
-        return g.create_dataset(
-            name,
-            chunks=chunks,
-            shape=shape,
-            dtype=dtype,
-            overwrite=overwrite,
-            compressor=compressor,
-        )
-
-
-def read_zarr_obj_array(array: zarr.Array) -> np.ndarray:
-    """Returns all values of an array created by `create_zarr_obj_array`.
-
-    Releases up to 0.32.5 stored text values that were all empty strings in
-    an array of zero width (`<U0`), which zarr cannot read back. Such an array
-    is returned as empty strings.
-    """
-    if array.dtype.kind == "U" and array.dtype.itemsize == 0:
-        return np.full(array.shape, "", dtype="U1")
-    return array[:]
+    chunks = None if chunk_size is None or chunk_size is False else (chunk_size,)
+    if data is None:
+        return create_zarr_dataset(g, name, chunks, dtype, shape, overwrite)
+    # asarray, not array: a copy of a text column of millions of cells
+    # would double the memory that writing it takes.
+    data = np.asarray(data)
+    dtype = dtype_fix(dtype, data)
+    array = create_zarr_dataset(g, name, chunks, dtype, data.shape, overwrite)
+    if data.size:
+        array[...] = data
+    return array
 
 
 def unique_feature_ids(
@@ -247,8 +231,7 @@ def create_zarr_count_assay(
         g = z.create_group(assay_name, overwrite=True)
     else:
         g = z.create_group(f"{workspace}/{assay_name}", overwrite=True)
-    g.attrs["is_assay"] = True
-    g.attrs["misc"] = {}
+    set_attrs(g, {"is_assay": True, "misc": {}})
     # Ids that repeat break merges, which match features by id.
     feat_ids = unique_feature_ids(feat_ids, f"Feature ids of the {assay_name} assay")
     create_zarr_obj_array(g, "featureData/ids", feat_ids)
@@ -1543,18 +1526,18 @@ class SubsetZarr:
             g: zarr.Group = self.z.create_group(cell_slot)
 
         if self.outWorkspace is None:
-            cell_data = self.assays[0].z["/cellData"]
+            cell_data = self.assays[0].root["cellData"]
         else:
-            cell_data = self.assays[0].z[f"/{self.inWorkspace}/cellData"]
+            cell_data = self.assays[0].root[f"{self.inWorkspace}/cellData"]
 
         n_cells = len(self.cellIdx)
-        for i in cell_data.keys():
+        for i in member_names(cell_data):
             if i in g and self.overCells is False:
                 continue
             if i in ["I"] and self.resetCells:
                 create_zarr_obj_array(g, "I", [True for _ in range(n_cells)], "bool")
                 continue
-            v = read_zarr_obj_array(cell_data[i])[self.cellIdx]
+            v = cell_data[i][:][self.cellIdx]
             create_zarr_obj_array(g, i, v, dtype=v.dtype)
 
     def _prep_counts(self):
