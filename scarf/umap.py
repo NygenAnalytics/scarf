@@ -4,6 +4,7 @@
 # License: BSD 3 clause
 
 import locale
+from contextlib import contextmanager
 
 from .utils import logger
 
@@ -38,6 +39,25 @@ def calc_dens_map_params(graph, dists):
     return mu_sum, R
 
 
+@contextmanager
+def numba_threads(nthreads):
+    """Limits numba to `nthreads` threads, and gives it back the number that it had before.
+
+    threadpool_limits does not work well with numba, and numba keeps its number after the call.
+    """
+    import numba
+
+    if numba.config.NUMBA_NUM_THREADS <= nthreads:
+        yield
+        return
+    before = numba.get_num_threads()
+    numba.set_num_threads(nthreads)
+    try:
+        yield
+    finally:
+        numba.set_num_threads(before)
+
+
 def simplicial_set_embedding(
     g,
     embedding,
@@ -53,7 +73,6 @@ def simplicial_set_embedding(
     nthreads,
     verbose,
 ):
-    import numba
     from threadpoolctl import threadpool_limits
     from umap.umap_ import make_epochs_per_sample
     from umap.layouts import optimize_layout_euclidean
@@ -70,10 +89,6 @@ def simplicial_set_embedding(
         .randint(np.iinfo(np.int32).min + 1, np.iinfo(np.int32).max - 1, 3)
         .astype(np.int64)
     )
-    # Since threadpool_limits doesnt work well with numba. We will use numba's set_num_threads to limit threads
-    if numba.config.NUMBA_NUM_THREADS > nthreads:
-        numba.set_num_threads(nthreads)
-
     if densmap_kwds != {}:
         with threadpool_limits(limits=nthreads):
             mu_sum, R = calc_dens_map_params(g, densmap_kwds["knn_dists"])
@@ -146,19 +161,20 @@ def fit_transform(
         a, b = find_ab_params(spread=spread, min_dist=min_dist)
     logger.trace("Found ab params")
 
-    embedding = simplicial_set_embedding(
-        fuzzy_simplicial_set(graph, 1.0),
-        ini_embed,
-        n_epochs,
-        a,
-        b,
-        random_seed,
-        repulsion_strength,
-        initial_alpha,
-        negative_sample_rate,
-        densmap_kwds,
-        parallel,
-        nthreads,
-        verbose,
-    )
+    with numba_threads(nthreads):
+        embedding = simplicial_set_embedding(
+            fuzzy_simplicial_set(graph, 1.0),
+            ini_embed,
+            n_epochs,
+            a,
+            b,
+            random_seed,
+            repulsion_strength,
+            initial_alpha,
+            negative_sample_rate,
+            densmap_kwds,
+            parallel,
+            nthreads,
+            verbose,
+        )
     return embedding, a, b
