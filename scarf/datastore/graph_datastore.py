@@ -682,7 +682,9 @@ class GraphDataStore(BaseDataStore):
             n_cells = self.zw["/".join(levels[:5])]["indices"].shape[0]
         if n_cells != len(cell_idx):
             now = len(cell_idx)
-        elif made_from.get("cells_hash", hash(tuple(cell_idx))) != hash(tuple(cell_idx)):
+        elif "cells_hash" in made_from and made_from["cells_hash"] != hash(
+            tuple(cell_idx)
+        ):
             now = "other cells"
         else:
             if "cells_hash" not in made_from and "subset_hash" in made_from:
