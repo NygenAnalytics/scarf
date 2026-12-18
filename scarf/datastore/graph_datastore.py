@@ -1874,7 +1874,7 @@ class GraphDataStore(BaseDataStore):
         min_max_norm_ptime: bool = True,
         random_seed: int | None = None,
         label: str = "pseudotime",
-        method: Literal["truncated", "untruncated"] = "truncated",
+        method: Literal["untruncated", "truncated"] = "untruncated",
     ) -> None:
         """
         Calculate differentiation potential of cells with the population balance analysis (PBA) approach published
@@ -1882,9 +1882,9 @@ class GraphDataStore(BaseDataStore):
         Laplacian matrix of the reference graph, L_rw = I-A/D, applied to a vector that marks source and sink cells.
         Pseudotime rises from the sources to the sinks. The calculation is done by `compute_pseudotime` of CyteArc.
 
-        `method` sets how much of the pseudoinverse is used. The default, 'truncated', uses only the smallest
-        singular values of the Laplacian, as many as `n_singular_vals` asks for, so its scores approximate the
-        potential. 'untruncated' solves for the potential itself, over all the singular values.
+        `method` sets how much of the pseudoinverse is used. The default, 'untruncated', solves for the potential
+        over all the singular values of the Laplacian. 'truncated' uses only the smallest ones, as many as
+        `n_singular_vals` asks for. It is slower on large graphs, and gives the scores of Scarf 0.36.0 and earlier.
 
         Pseudotime is defined within one connected component of the graph. When the selected cells form several
         components, only the largest one is scored and a warning reports the sizes. With equal sizes, the
@@ -1902,9 +1902,10 @@ class GraphDataStore(BaseDataStore):
             subset_cell_key: Cell key for the subset of cells for which pseudotime scoring is to be performed.
             feat_key: Feature key. Should be same as the one that was used in the desired graph. By default, the latest
                         used feature for the given assay will be used.
-            n_singular_vals: Number of the smallest singular values to use, at least 2. One of them is always zero
-                             and is left out. The value is reduced, with a warning, when fewer cells are scored
-                             than it needs. Only for the 'truncated' method, which uses 30 if no value is provided.
+            n_singular_vals: Number of the smallest singular values to use, at least 2. Setting it needs
+                             method='truncated', which uses 30 if no value is provided. One of the values is always
+                             zero and is left out. The number is reduced, with a warning, when fewer cells are scored
+                             than it needs.
             source_sink_key: Name of a column from cell attributes table that shall be used for fetching source and
                              sink groups. Usually this will a column containing cell cluster/group identities.
             sources: A list of group/clusters ids from `source_sink_key` column to be treated as sources. Sources are
@@ -1918,10 +1919,10 @@ class GraphDataStore(BaseDataStore):
                     scored with a warning.
             min_max_norm_ptime: Whether to perform min-max normalization on the final pseudotime values so that values
                                 are in 0 to 1 range. (Default: True)
-            random_seed: A random seed for the decomposition. Only for the 'truncated' method, which uses 4444 if no
-                         value is provided.
+            random_seed: A random seed for the decomposition. Setting it needs method='truncated', which uses 4444
+                         if no value is provided.
             label: label: Base label for pseudotime in the cell metadata column (Default value: 'pseudotime')
-            method: Either 'truncated' or 'untruncated'. (Default value: 'truncated')
+            method: Either 'untruncated' or 'truncated'. (Default value: 'untruncated')
 
         Returns:
 
@@ -1929,9 +1930,10 @@ class GraphDataStore(BaseDataStore):
             ValueError: If no source, sink or `ss_vec` is provided, or if sources or sinks are provided without
                         `source_sink_key`. If a label is both a source and a sink, or if no scored cell has it. If
                         all scored cells are sources or sinks, in unequal numbers. If `ss_vec` does not add up to 0,
-                        or has the same value for all scored cells. If the graph has negative weights, or connects
-                        fewer than 4 of the selected cells. If `n_singular_vals` is less than 2. If `n_singular_vals`
-                        or `random_seed` is provided for the 'untruncated' method.
+                        or has the same value for all scored cells. If the graph has negative weights, connects
+                        fewer than 4 of the selected cells, or joins parts of them only by links too weak for an
+                        accurate solution. If `n_singular_vals` is less than 2. If `n_singular_vals` or `random_seed`
+                        is provided without method='truncated'.
 
         """
 

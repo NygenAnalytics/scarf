@@ -110,22 +110,16 @@ def adjacency(n_cells, edges, weights=None):
     return matrix
 
 
-def dense_potential(graph, source_sink, n_singular_vals):
+def dense_potential(graph, source_sink):
     """Unscaled pseudotime of connected cells, from a dense decomposition.
 
     The method documents the calculation: the pseudo-inverse of the Laplacian
-    I - A/D applied to the source and sink vector. Here the pseudo-inverse is
-    built from the `n_singular_vals` smallest singular values without the
-    zero one.
+    I - A/D applied to the source and sink vector.
     """
-    n_cells = graph.shape[0]
-    laplacian = np.eye(n_cells) - graph / graph.sum(axis=1, keepdims=True)
+    laplacian = np.eye(len(graph)) - graph / graph.sum(axis=1, keepdims=True)
     u, s, vt = np.linalg.svd(laplacian)
     # Singular values come largest first, and the last one is zero
-    kept = slice(n_cells - n_singular_vals, n_cells - 1)
-    return vt[kept].T @ (
-        (u[:, kept].T @ np.asarray(source_sink, dtype=float)) / s[kept]
-    )
+    return vt[:-1].T @ ((u[:, :-1].T @ source_sink) / s[:-1])
 
 
 def scaled(potential):
@@ -147,10 +141,6 @@ def opposite_pairs_pseudotime(size):
     The Laplacian equation asks each cell without a source or sink value to
     sit halfway between its two neighbours, so pseudotime rises in equal
     steps along both arcs from the source pair to the sink pair.
-
-    `n_singular_vals = size - 1` gives these scores exactly. It leaves out
-    the largest singular value only, which belongs to the vector that
-    alternates in sign from cell to cell, and each pair cancels along it.
     """
     half = size // 2
     position = np.arange(size)
@@ -182,7 +172,7 @@ def test_two_rings_score_the_larger_ring_only(tmp_path):
     vector = opposite_pairs_vector(42, large)
 
     with logged() as messages:
-        ptime = score(ds, ss_vec=vector, n_singular_vals=29)
+        ptime = score(ds, ss_vec=vector)
 
     assert np.isnan(ptime[small]).all()
     np.testing.assert_allclose(
@@ -198,9 +188,7 @@ def test_ring_scores_rise_in_equal_steps_from_sources_to_sinks(tmp_path):
     ds = store_with_graph(tmp_path / "ring.zarr", 12, ring_edges(np.arange(12)))
 
     with logged() as messages:
-        ptime = score(
-            ds, ss_vec=opposite_pairs_vector(12, np.arange(12)), n_singular_vals=11
-        )
+        ptime = score(ds, ss_vec=opposite_pairs_vector(12, np.arange(12)))
 
     # Written out, to check the helper that the other tests rely on
     np.testing.assert_allclose(
@@ -212,7 +200,7 @@ def test_ring_scores_rise_in_equal_steps_from_sources_to_sinks(tmp_path):
 
 @pytest.mark.parametrize("min_max_norm_ptime", [True, False])
 @pytest.mark.parametrize("given", ["labels", "custom_vector"])
-def test_untruncated_scores_of_a_split_selection(tmp_path, given, min_max_norm_ptime):
+def test_default_scores_of_a_split_selection(tmp_path, given, min_max_norm_ptime):
     # 36 of the 50 selected cells are connected, 12 others are connected, and 2
     # have no edge to a selected cell. The 10 cells that are not selected join
     # them all. The groups are spread over the rows of the store.
@@ -251,14 +239,13 @@ def test_untruncated_scores_of_a_split_selection(tmp_path, given, min_max_norm_p
 
     ptime = score(
         ds,
-        method="untruncated",
         subset_cell_key="trajectory",
         min_max_norm_ptime=min_max_norm_ptime,
         **inputs,
     )
 
     graph = adjacency(n_cells, edges, weights)[np.ix_(large, large)]
-    expected = dense_potential(graph, vector[large], len(large))
+    expected = dense_potential(graph, vector[large])
     np.testing.assert_allclose(
         ptime[large],
         scaled(expected) if min_max_norm_ptime else expected,
@@ -305,7 +292,14 @@ NO_LABELS = dict(source_sink_key=None, sources=None, sinks=None)
             id="sinks_without_their_column_beside_a_vector",
         ),
         pytest.param(
-            dict(n_singular_vals=1), "n_singular_vals", id="one_singular_value"
+            dict(method="truncated", n_singular_vals=1),
+            "n_singular_vals",
+            id="one_singular_value",
+        ),
+        pytest.param(
+            dict(n_singular_vals=30),
+            "n_singular_vals.*method='truncated'",
+            id="singular_values_without_their_method",
         ),
         pytest.param(
             dict(sinks=["end", "start"]), "start", id="source_that_is_also_a_sink"
@@ -329,9 +323,7 @@ def test_input_that_cannot_be_scored_is_refused(tmp_path, change, message):
     stage[large[[6, 7]]] = "end"
     stage[small[[1, 2]]] = "beside"
     ds.cells.insert("stage", stage, overwrite=True)
-    accepted = dict(
-        source_sink_key="stage", sources=["start"], sinks=["end"], n_singular_vals=11
-    )
+    accepted = dict(source_sink_key="stage", sources=["start"], sinks=["end"])
     ptime = score(ds, **accepted)
     np.testing.assert_allclose(
         ptime[large], opposite_pairs_pseudotime(12), rtol=0, atol=1e-9
@@ -348,12 +340,7 @@ def test_negative_graph_weight_is_refused(tmp_path):
     )
     ds.cells.insert("RNA_pseudotime", np.linspace(0, 1, 12), overwrite=True)
 
-    assert_refused(
-        ds,
-        "negative",
-        ss_vec=opposite_pairs_vector(12, np.arange(12)),
-        n_singular_vals=11,
-    )
+    assert_refused(ds, "negative", ss_vec=opposite_pairs_vector(12, np.arange(12)))
 
 
 def test_subset_with_a_cell_outside_the_cell_key_is_refused(tmp_path):
@@ -391,13 +378,16 @@ def connected_vector(order):
 
 
 def connected_selection_scores(ds, order):
-    """Scores of the graph of `connected_store` for three kinds of input."""
+    """Truncated scores of the graph of `connected_store` for three kinds of input."""
     subset_vector = np.full(40, 3 / 33)
     subset_vector[:5] = -1
     subset_vector[-2:] = 1
     return {
         "custom_vector": score(
-            ds, ss_vec=connected_vector(order), label="custom_vector"
+            ds,
+            ss_vec=connected_vector(order),
+            label="custom_vector",
+            method="truncated",
         ),
         "labels": score(
             ds,
@@ -405,6 +395,7 @@ def connected_selection_scores(ds, order):
             sources=["early"],
             sinks=["late"],
             label="labels",
+            method="truncated",
         ),
         "connected_subset": score(
             ds,
@@ -412,6 +403,7 @@ def connected_selection_scores(ds, order):
             subset_cell_key="connected_subset",
             n_singular_vals=10,
             random_seed=7,
+            method="truncated",
         ),
     }
 
@@ -439,7 +431,7 @@ def test_truncated_method_uses_30_singular_values_and_seed_4444_by_default(tmp_p
     ds, order = connected_store(tmp_path / "connected.zarr")
     vector = connected_vector(order)
 
-    default = score(ds, ss_vec=vector)
+    default = score(ds, ss_vec=vector, method="truncated")
     documented = score(
         ds,
         ss_vec=vector,
@@ -448,7 +440,9 @@ def test_truncated_method_uses_30_singular_values_and_seed_4444_by_default(tmp_p
         method="truncated",
         label="documented",
     )
-    other_seed = score(ds, ss_vec=vector, random_seed=1, label="other_seed")
+    other_seed = score(
+        ds, ss_vec=vector, random_seed=1, method="truncated", label="other_seed"
+    )
 
     np.testing.assert_array_equal(default, documented)
     # Another start changes the rounding of the scores and nothing else
@@ -706,7 +700,7 @@ def test_scoring_then_aggregation_of_a_split_trajectory(tmp_path):
     graph = adjacency(24, path_edges(np.arange(24)))
     np.testing.assert_allclose(
         ptime[SCORED],
-        scaled(dense_potential(graph, vector[:24], 23)),
+        scaled(dense_potential(graph, vector[:24])),
         rtol=0,
         atol=1e-9,
     )
