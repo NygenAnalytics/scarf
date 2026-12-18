@@ -451,15 +451,21 @@ def test_scarf_handler_shows_records_of_scarf_only():
 def test_set_verbosity_installs_a_handler_when_its_old_one_is_gone(monkeypatch):
     from scarf import utils
 
-    original, level = utils._handler_id, utils._log_level
-    monkeypatch.setattr(utils, "_handler_id", 10**9)  # an id loguru does not know
-    try:
+    level = utils._log_level
+    with monkeypatch.context() as patch:
+        patch.setattr(utils, "_handler_id", 10**9)  # an id loguru does not know
         utils.set_verbosity(level)
-        assert utils._handler_id != 10**9
-    finally:
-        utils.logger.remove(utils._handler_id)
-        monkeypatch.setattr(utils, "_handler_id", original)
-        utils.set_verbosity(level)
+        added = utils._handler_id
+        assert added != 10**9
+        utils.logger.remove(added)
+    # The handler of before is known again, and replaced as usual
+    utils.set_verbosity(level)
+    scarfs = [
+        x
+        for x in utils.logger._core.handlers.values()
+        if x._filter is utils._scarf_record
+    ]
+    assert len(scarfs) == 1
 
 
 def test_a_stdout_that_can_only_write_gets_the_messages(monkeypatch, capsys):
