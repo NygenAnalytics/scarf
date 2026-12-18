@@ -1189,9 +1189,6 @@ class RNAassay(Assay):
         if feat_idx is None:
             feat_idx = self.feats.active_index("I")
         counts = self.rawData[:, feat_idx][cell_idx, :]
-        norm_method_cache = self.normMethod
-        if log_transform:
-            self.normMethod = norm_lib_size_log
         if renormalize_subset:
             a = show_dask_progress(
                 counts.sum(axis=1), "Normalizing with feature subset", self.nthreads
@@ -1200,9 +1197,8 @@ class RNAassay(Assay):
             self.scalar = a
         else:
             self.scalar = self.cells.fetch_all(self.name + "_nCounts")[cell_idx]
-        val = self.normMethod(self, counts)
-        self.normMethod = norm_method_cache
-        return val
+        norm_method = norm_lib_size_log if log_transform else self.normMethod
+        return norm_method(self, counts)
 
     def set_feature_stats(self, cell_key: str) -> None:
         """Calculates summary statistics for the features of the assay using
