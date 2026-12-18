@@ -577,8 +577,8 @@ class BaseDataStore:
             )
         if clip_fraction > 0:
             if vals.dtype in [np.float64, np.uint64]:
-                min_v = np.percentile(vals, 100 * clip_fraction)
-                max_v = np.percentile(vals, 100 - 100 * clip_fraction)
+                min_v = np.nanpercentile(vals, 100 * clip_fraction)
+                max_v = np.nanpercentile(vals, 100 - 100 * clip_fraction)
                 vals[vals < min_v] = min_v
                 vals[vals > max_v] = max_v
         return vals

@@ -1468,8 +1468,9 @@ class DataStore(MappingDatastore):
                          to mask away. These values would be combined under a same label (`mask_name`) and will be given
                          same colour (`mask_color`)
             mask_name: Label to replace the masked value labels. (Default value : None)
-            mask_color: Color to be used for masked values. This should be a valid matplotlib named colour or a hexcode
-                        of a colour. (Default value: 'k')
+            mask_color: Color to be used for masked values, and for cells without a value (NaN) in a continuous column.
+                        With `do_shading`, cells without a value are not drawn. This should be a valid matplotlib
+                        named colour or a hexcode of a colour. (Default value: 'k')
             point_size: Size of each scatter point. This is overridden if `size_vals` is provided. Has no effect if
                         `do_shading` is True. (Default value: 10)
             do_shading: Sets shading mode on/off. If shading mode is off (default) then matplotlib's scatter function is
@@ -1593,7 +1594,7 @@ class DataStore(MappingDatastore):
                 if shuffle_df:
                     df = df.sample(frac=1)
                 if sort_values:
-                    df = df.sort_values(by=c)
+                    df = df.sort_values(by=c, na_position="first")
                 dfs.append(df)
 
         if n_columns > len(dfs):
