@@ -361,7 +361,8 @@ def get_feature_mappings(
         )
     feats_ids = np.array(feats_ids)
     feats_names = np.array(feats_names)
-    cross_indices = np.array(cross_indices, dtype=object)
+    # np.array would make a table of lists that are equally long
+    cross_indices = np.fromiter(cross_indices, dtype=object)
     if n_no_match == len(cross_indices):
         logging.critical(
             "None of the provided features overlap with the peak coordinates. "

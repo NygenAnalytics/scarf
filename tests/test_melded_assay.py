@@ -149,3 +149,30 @@ def test_an_assay_that_another_session_added_is_replaced(reopen, bed):
     np.testing.assert_allclose(
         other.cells.fetch_all("Scores_nCounts"), counts.sum(axis=1)
     )
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [[[2]], [[0], [1], [5]], [[0, 1], [2, 3], [4, 5]], [[1, 2, 3]], [[0, 1], [5]]],
+    ids=["one of one", "three of one", "three of two", "one of three", "unequal"],
+)
+def test_the_counts_of_a_feature_are_those_of_its_peaks(reopen, tmp_path, spans):
+    """Each span lists the peaks that a feature overlaps."""
+    lines = [
+        f"chr1\t{span[0] * 100}\t{span[-1] * 100 + 50}\tf{i}\tf{i}"
+        for i, span in enumerate(spans)
+    ]
+    (tmp_path / "spans.bed").write_text("\n".join(lines) + "\n")
+    ds = reopen()
+
+    ds.add_melded_assay(
+        external_bed_fn=str(tmp_path / "spans.bed"),
+        assay_label="Scores",
+        renormalization=False,
+    )
+
+    # Every cell has counts of all six peaks, so each TF-IDF value is the count
+    # times the same number.
+    expected = np.stack([COUNTS[:, span].sum(axis=1) for span in spans], axis=1)
+    expected = expected / 6 * np.log2(1 + N_CELLS / (N_CELLS + 1))
+    np.testing.assert_allclose(ds.Scores.rawData.compute(), expected)
