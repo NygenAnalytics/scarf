@@ -904,3 +904,106 @@ def test_unsmoothed_bins_of_an_older_release_are_made_again(trajectory, smoothen
     again, _, _ = aggregate(ds, "trajectory", "modules", smoothen=smoothen)
 
     np.testing.assert_allclose(again, made + 1 if smoothen else made)
+
+
+def test_marker_search_of_some_features_keeps_to_them(trajectory):
+    ds, _, _ = trajectory
+    searched = np.isin(GENES, ["down", "noise3", "up"])
+    ds.RNA.feats.insert("I__some", searched)
+    settings = dict(
+        from_assay="RNA",
+        cell_key="trajectory",
+        pseudotime_key=TRAJECTORY_PTIME,
+        min_cells=3,
+    )
+    columns = [f"trajectory__{TRAJECTORY_PTIME}__{x}" for x in "rp"]
+    ds.run_pseudotime_marker_search(**settings)
+    of_all = [ds.RNA.feats.fetch_all(x) for x in columns]
+
+    ds.run_pseudotime_marker_search(feat_key="I__some", **settings)
+
+    for column, expected in zip(columns, of_all):
+        found = ds.RNA.feats.fetch_all(column)
+        np.testing.assert_allclose(found[searched], expected[searched])
+        assert np.isnan(found[~searched]).all()
+
+
+@pytest.mark.parametrize("stored_by_older", [False, True])
+def test_no_feature_above_min_exp_is_refused(trajectory, stored_by_older):
+    ds, _, _ = trajectory
+    location = f"aggregated_trajectory_I_{TRAJECTORY_PTIME}"
+    if stored_by_older:
+        aggregate(ds, "trajectory", "modules", min_exp=1e-3)
+        group = ds.RNA.z[location]
+        group["valid_features"][:] = False
+        set_attrs(group, {"params": group.attrs["params"] | {"min_exp": 1e6}})
+        # What Scarf 0.36.0 did with such a result
+        assert not group["valid_features"][:].any()
+
+    with pytest.raises(
+        ValueError, match="None of the 14 features.*`min_exp`=1000000.0"
+    ) as error:
+        aggregate(ds, "trajectory", "modules", min_exp=1e6)
+
+    assert location not in ds.RNA.z
+    highest = float(str(error.value).split("highest mean is ")[1].split(". Use")[0])
+    with pytest.raises(ValueError, match="`min_exp`"):
+        aggregate(ds, "trajectory", "modules", min_exp=highest * 1.1)
+    values, features = ds.RNA.save_aggregated_ordering(
+        "trajectory",
+        "I",
+        TRAJECTORY_PTIME,
+        min_exp=highest * 0.9,
+        window_size=4,
+        chunk_size=6,
+    )
+    assert values.shape == (1, 6) and len(features) == 1
+
+
+def test_aggregation_without_a_graph_needs_the_cell_key_only(tmp_path):
+    ds, _ = trajectory_store(tmp_path / "trajectory.zarr")
+    ptime = np.arange(N_TRAJECTORY_CELLS) / N_TRAJECTORY_CELLS
+    ds.cells.insert(TRAJECTORY_PTIME, ptime)
+    attrs = dict(ds.RNA.z.attrs)
+    ds.RNA.z.attrs.put({k: v for k, v in attrs.items() if not k.startswith("latest_")})
+    ds = scarf.DataStore(tmp_path / "trajectory.zarr", default_assay="RNA", nthreads=1)
+
+    with pytest.raises(
+        KeyError, match="`cell_key` was not given, and assay 'RNA' has no graph"
+    ):
+        aggregate(ds, None, "modules", feat_key=None)
+
+    ds.run_pseudotime_aggregation(
+        cell_key="I",
+        pseudotime_key=TRAJECTORY_PTIME,
+        cluster_label="modules",
+        window_size=4,
+        chunk_size=6,
+        n_neighbours=3,
+        n_clusters=2,
+    )
+    assert set(ds.RNA.feats.fetch("modules")) == {1, 2}
+
+
+def test_heatmap_takes_the_defaults_of_the_aggregation(trajectory):
+    ds, _, _ = trajectory
+    set_attrs(ds.RNA.z, {"latest_cell_key": "trajectory", "latest_feat_key": "other"})
+    ds.run_pseudotime_aggregation(
+        pseudotime_key=TRAJECTORY_PTIME,
+        cluster_label="modules",
+        window_size=4,
+        chunk_size=6,
+        n_neighbours=3,
+        n_clusters=2,
+    )
+    assert f"aggregated_trajectory_I_{TRAJECTORY_PTIME}" in ds.RNA.z
+
+    ds.plot_pseudotime_heatmap(
+        feature_cluster_key="modules", pseudotime_key=TRAJECTORY_PTIME, show_fig=False
+    )
+
+    for left_out in ("feature_cluster_key", "pseudotime_key"):
+        given = {"feature_cluster_key": "modules", "pseudotime_key": TRAJECTORY_PTIME}
+        del given[left_out]
+        with pytest.raises(ValueError, match=f"parameter `{left_out}`"):
+            ds.plot_pseudotime_heatmap(show_fig=False, **given)

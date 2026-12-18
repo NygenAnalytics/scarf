@@ -464,7 +464,9 @@ class DataStore(MappingDatastore):
             from_assay: Name of the assay to be used. If no value is provided then the default assay will be used.
             cell_key: To run the test on specific subset of cells, provide the name of a boolean column in
                         the cell metadata table. (Default value: 'I')
-            feat_key:
+            feat_key: To test only a subset of features, provide the name of a boolean column in the feature
+                      metadata table, such as 'I__hvgs'. The other features get NaN as r and p value.
+                      (Default value: 'I')
             pseudotime_key: Required parameter. This has to be a column name from cell metadata table. This column
                             contains values for pseudotime ordering of the cells. Cells without a value (NaN)
                             are left out of the test.
@@ -501,11 +503,13 @@ class DataStore(MappingDatastore):
         assay.feats.insert(
             f"{cell_key}__{pseudotime_key}__r",
             np.array(markers["r_value"].values),
+            key=feat_key,
             overwrite=True,
         )
         assay.feats.insert(
             f"{cell_key}__{pseudotime_key}__p",
             np.array(markers["p_value"].values),
+            key=feat_key,
             overwrite=True,
         )
 
@@ -539,14 +543,15 @@ class DataStore(MappingDatastore):
             cell_key: To run the test on specific subset of cells, provide the name of a boolean column in
                       the cell metadata table. (Default value: The cell key that was used to generate the latest graph)
             feat_key: To use only a subset of features, provide the name of a boolean column in the feature
-                      metadata/attribute table. Default value: The cell key that was used to generate the latest graph)
+                      metadata/attribute table, such as 'I__hvgs'. (Default value: 'I')
             pseudotime_key: Required parameter. This has to be a column name from cell attribute table. This
                             column contains values for pseudotime ordering of the cells. Cells without a value
                             (NaN) are left out of the aggregation.
             cluster_label: Required parameter. Name of the column under which the feature cluster identity will be
                            saved in the feature attribute table.
-            min_exp: Features with mean normalized expression than this value are dropped and hence not assigned
-                     a cluster identity (Default value: 10)
+            min_exp: Features whose mean normalized expression is not above this value are dropped and hence not
+                     assigned a cluster identity. If no feature is above it, a ValueError names the highest mean.
+                     (Default value: 0.001)
             window_size: The window for calculating rolling mean of feature values along pseudotime ordering. Larger
                          values will slow down processing but produce more smoothened. The choice of value here depends
                          on the number of cells in the analysis. Larger value will be useful to produce smooth profiles
@@ -570,9 +575,9 @@ class DataStore(MappingDatastore):
         """
         from ..markers import knn_clustering
 
-        from_assay, cell_key, _ = self._get_latest_keys(from_assay, cell_key, feat_key)
-        if feat_key is None:
-            feat_key = "I"
+        from_assay, cell_key, feat_key = self._get_latest_keys(
+            from_assay, cell_key, "I" if feat_key is None else feat_key
+        )
         assay = self._get_assay(from_assay)
 
         if pseudotime_key is None:
@@ -2031,12 +2036,12 @@ class DataStore(MappingDatastore):
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
-            cell_key: Required parameter. One of the columns from cell attribute table that indicates the cells to be
+            cell_key: One of the columns from cell attribute table that indicates the cells to be
                       used. The values in the chosen column should be boolean. This value should be same as used for
                       `run_pseudotime_aggregation`. (Default value: The cell key used for latest graph created)
-            feat_key: Required parameter. One of the columns from feature attribute table that indicates the cells to be
+            feat_key: One of the columns from feature attribute table that indicates the features to be
                       used. The values in the chosen column should be boolean. This value should be same as used for
-                      `run_pseudotime_aggregation`. (Default value: The cell key used for latest graph created)
+                      `run_pseudotime_aggregation`. (Default value: 'I')
             feature_cluster_key: Required parameter. The name of column from feature attribute table that contains
                                  information about feature clusters.
             pseudotime_key: Required parameter. The name of the column from cell attribute table that contains the
@@ -2067,13 +2072,19 @@ class DataStore(MappingDatastore):
 
         from ..plots import plot_annotated_heatmap
 
-        assay = self._get_assay(from_assay)
-        for i in [cell_key, feat_key, feature_cluster_key, feature_cluster_key]:
-            if i is None:
-                var_name = list(dict(i=i).keys())[0]  # Trick to get variables own name
+        for name, value in (
+            ("feature_cluster_key", feature_cluster_key),
+            ("pseudotime_key", pseudotime_key),
+        ):
+            if value is None:
                 raise ValueError(
-                    f"ERROR: Please provide a value for parameter `{var_name}`"
+                    f"ERROR: Please provide a value for parameter `{name}`"
                 )
+        # The defaults of `run_pseudotime_aggregation`
+        from_assay, cell_key, feat_key = self._get_latest_keys(
+            from_assay, cell_key, "I" if feat_key is None else feat_key
+        )
+        assay = self._get_assay(from_assay)
 
         cell_ordering = assay.cells.fetch(pseudotime_key, key=cell_key)
         # noinspection PyProtectedMember

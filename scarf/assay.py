@@ -984,6 +984,11 @@ class Assay:
             and hashes == self.z[location].attrs["hashes"]
             and "params" in self.z[location].attrs
             and params == self.z[location].attrs["params"]
+            # Scarf 0.36.0 and earlier also kept a result without any feature
+            and (
+                location + "/valid_features" not in self.z
+                or self.z[location + "/valid_features"][:].any()
+            )
         ):
             logger.info(f"Using existing aggregated data from {location}")
         else:
@@ -1003,6 +1008,7 @@ class Assay:
                 ordering_idx = ordering_idx[ordered[ordering_idx]]
             feat_idx = []
             valid_feats = []
+            highest_mean = 0.0
             s = 0
             for df in self.iter_normed_feature_wise(
                 cell_key,
@@ -1014,7 +1020,9 @@ class Assay:
             ):
                 if n_unordered > 0:
                     df = df[ordered]
-                valid_feats.extend(list((df.mean() > min_exp).values))
+                means = df.mean()
+                highest_mean = max(highest_mean, means.max())
+                valid_feats.extend(list((means > min_exp).values))
                 feat_idx.extend(list(df.columns))
                 df = df.reindex(ordering_idx)
                 if smoothen:
@@ -1026,6 +1034,13 @@ class Assay:
                 ).T
                 g[s : s + df_mean.shape[0]] = df_mean
                 s += df_mean.shape[0]
+            if not any(valid_feats):
+                del self.z[location]
+                raise ValueError(
+                    f"None of the {len(valid_feats)} features of '{feat_key}' has a mean normalized value above "
+                    f"`min_exp`={min_exp}, so there is nothing to aggregate. The highest mean is "
+                    f"{highest_mean:.2g}. Use a smaller `min_exp`."
+                )
 
             g = create_zarr_dataset(
                 self.z,
