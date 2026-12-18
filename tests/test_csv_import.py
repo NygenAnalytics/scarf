@@ -1,5 +1,8 @@
 """CSV files with cell names, and with cell columns of every type."""
 
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 
@@ -83,7 +86,8 @@ def test_the_reader_yields_cell_columns_in_the_order_asked_for(tmp_path):
 
     ((counts, cells),) = reader.consume()
     assert counts.tolist() == [[5], [6]]
-    assert cells.tolist() == [[9, 1], [8, 2]]
+    assert list(cells) == ["b", "a"]
+    assert cells["b"].tolist() == [9, 8] and cells["a"].tolist() == [1, 2]
 
 
 def test_text_among_the_counts_is_named(import_csv):
@@ -129,3 +133,145 @@ def test_import_into_a_workspace(import_csv):
 def test_a_file_without_counts_is_refused(import_csv, lines):
     with pytest.raises(ValueError, match="holds no counts"):
         import_csv(*lines, cell_data_cols=["batch"] if lines[0] == "batch" else None)
+
+
+NAMES = ["007", "NA", "x9", "", "long name", " padded", "True"]
+
+
+def layouts():
+    """Files of the same seven cells, and the arguments that read them."""
+
+    def lines(header, rows, sep=","):
+        return [sep.join(x) for x in ([header] if header else []) + rows]
+
+    rows = [[n, str(i), str(i * 2)] for i, n in enumerate(NAMES)]
+    numbered = [["1", *row] for row in rows]
+    picked = lines(["row", "cell", "g1", "g2"], numbered)
+    too_long = lines(["cell", "g1", "g2"], rows)
+    too_long.insert(3, "bad,1,2,3")
+    return {
+        "R table": (lines(["g1", "g2"], rows), {}),
+        "R table of tabs": (lines(["g1", "g2"], rows, "\t"), dict(sep="\t")),
+        "R table below a line": (
+            ["# R", *lines(["g1", "g2"], rows)],
+            dict(skip_rows=1),
+        ),
+        "blank header field": (lines(["", "g1", "g2"], rows), {}),
+        "repeated header": (lines(["g1", "g1", "g2"], rows), {}),
+        "selected by name": (
+            picked,
+            dict(pandas_kwargs=dict(usecols=["cell", "g1", "g2"])),
+        ),
+        "selected by number": (picked, dict(pandas_kwargs=dict(usecols=[1, 2, 3]))),
+        "a line that is skipped": (
+            too_long,
+            dict(pandas_kwargs=dict(on_bad_lines="skip")),
+        ),
+        "an empty line at the end": ([*lines(["cell", "g1", "g2"], rows), ""], {}),
+    }
+
+
+@pytest.mark.parametrize("engine", ["c", "python"])
+@pytest.mark.parametrize("batch_size", [1, 3, 7, 100])
+@pytest.mark.parametrize("layout", layouts())
+def test_names_stay_beside_their_counts_in_every_layout(
+    import_csv, layout, batch_size, engine
+):
+    if (layout, batch_size, engine) == ("a line that is skipped", 1, "c"):
+        pytest.skip("pandas' C engine does not check the first line of a batch")
+    lines, arguments = layouts()[layout]
+    pandas_kwargs = arguments.pop("pandas_kwargs", {}) | {"engine": engine}
+    given = dict(pandas_kwargs)
+
+    ds = import_csv(
+        *lines,
+        id_column=0,
+        batch_size=batch_size,
+        pandas_kwargs=pandas_kwargs,
+        **arguments,
+    )
+
+    assert ds.cells.fetch_all("ids").tolist() == NAMES
+    counts = ds.RNA.rawData.compute()
+    np.testing.assert_array_equal(counts, [[i, i * 2] for i in range(len(NAMES))])
+    assert counts.dtype.kind == "i"
+    # The dictionary of the caller stays as it was
+    assert pandas_kwargs == given
+
+
+@pytest.mark.parametrize("batch_size", [2, 3, 100])
+@pytest.mark.parametrize("sep", [",", r"\s+"])
+def test_labels_that_begin_as_numbers_stay_as_they_are_written(
+    import_csv, sep, batch_size
+):
+    labels = ["001", "1", "002", "001", "P7", "010"]
+    between = "\t" if sep == r"\s+" else sep
+    rows = [between.join(["sample", "g1"])]
+    rows += [between.join([x, str(i)]) for i, x in enumerate(labels)]
+
+    ds = import_csv(*rows, sep=sep, cell_data_cols=["sample"], batch_size=batch_size)
+
+    assert ds.cells.fetch_all("sample").tolist() == labels
+    np.testing.assert_array_equal(ds.RNA.rawData.compute()[:, 0], range(6))
+
+
+def test_cell_columns_skip_the_lines_that_the_counts_skip(import_csv):
+    ds = import_csv(
+        "g1,g2,age",
+        "1,2,31",
+        "3,4,32,9",
+        "5,6,33",
+        cell_data_cols=["age"],
+        pandas_kwargs=dict(on_bad_lines="skip"),
+    )
+
+    assert ds.cells.fetch_all("age").tolist() == [31, 33]
+    np.testing.assert_array_equal(ds.RNA.rawData.compute(), [[1, 2], [5, 6]])
+
+
+@pytest.mark.parametrize("id_column", [3, -1])
+def test_an_id_column_that_the_file_lacks_is_refused(import_csv, id_column):
+    with pytest.raises(ValueError, match="`id_column` must be from 0 to 1"):
+        import_csv("g1,g2", "1,2", id_column=id_column)
+
+
+def test_options_of_pandas_must_be_a_dictionary(import_csv):
+    with pytest.raises(TypeError, match="`pandas_kwargs` must be a dictionary"):
+        import_csv("g1,g2", "1,2", pandas_kwargs=["sep"])
+
+
+MEASURE = """
+import resource, sys
+import scarf
+
+scarf.set_verbosity("CRITICAL")
+for path in sys.argv[1:]:
+    reader = scarf.CSVReader(path, id_column=0, cell_data_cols=["label"], batch_size=500)
+    scarf.CSVtoZarr(reader, path + ".zarr", "RNA").dump()
+    print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads the peak memory in kB")
+def test_the_memory_of_an_import_does_not_grow_with_the_file(tmp_path):
+    header = ",".join(["cell", "label", *(f"g{i}" for i in range(1000))])
+    counts = ",".join(["1", "0"] * 500)
+    paths = []
+    for n_cells in (1000, 20_000):
+        paths.append(tmp_path / f"{n_cells}.csv")
+        with open(paths[-1], "w") as file:
+            file.write(header + "\n")
+            file.writelines(f"cell{i},a{i % 9},{counts}\n" for i in range(n_cells))
+
+    run = subprocess.run(
+        [sys.executable, "-c", MEASURE, *map(str, paths)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    small, large = (int(x) / 1000 for x in run.stdout.split())
+    size = paths[1].stat().st_size / 1e6
+    assert size > 40
+    # One copy of the whole file as numbers would take four times its size
+    assert large - small < size

@@ -1706,7 +1706,9 @@ class CSVReader:
     Args:
         csv_fn: Path to the CSV file
         has_header: Does the CSV file has a header. (Default value: True)
-        id_column: The column number which contains row name. (Default value: None)
+        id_column: The column number which contains row name. Names are kept as they are written, also when they look
+                   like numbers. If the header has no field for this column, as R's write.table leaves it out, its
+                   number is 0. (Default value: None)
         rows_are_cells: If True then each row represents a cell and hence each column is a feature. If False then each
                         row is feature and each column in a cell
         sep: The column separator in the CSV file (Default value: ',')
@@ -1742,21 +1744,21 @@ class CSVReader:
             raise NotImplementedError(
                 "Currently Scarf supports only those CSV files where cells are along the rows"
             )
-        if pandas_kwargs is None:
-            pandas_kwargs = {}
-        else:
-            if not isinstance(pandas_kwargs, dict):
-                logger.error("")
+        if pandas_kwargs is not None and not isinstance(pandas_kwargs, dict):
+            raise TypeError(
+                f"`pandas_kwargs` must be a dictionary, not {type(pandas_kwargs).__name__}"
+            )
         if has_header is False:
             has_header = None
         else:
             has_header = 0
-        self.pandas_kwargs = pandas_kwargs
+        self.pandas_kwargs = dict(pandas_kwargs or {})
         self.pandas_kwargs["sep"] = sep
         self.pandas_kwargs["header"] = has_header
         self.pandas_kwargs["skiprows"] = skip_rows
         self.pandas_kwargs["chunksize"] = batch_size
-        self.pandas_kwargs["index_col"] = id_column
+        self.pandas_kwargs["index_col"] = None
+        self.idColumn = None if id_column is None else self._find_id_column(id_column)
 
         if skip_cols is None:
             self.skipCols = []
@@ -1768,113 +1770,121 @@ class CSVReader:
             self.cellDataCols = cell_data_cols
         (
             self.nCells,
-            self.nFeatures,
             self.cellIds,
+            self.nFeatures,
             self.featureIds,
-            self.keepCols,
-            self.cellDataIdx,
             self.countDtype,
+            self.cellDataDtypes,
+            self.notCounts,
         ) = self._consistency_check()
 
-    def _get_streamer(self) -> Generator:
-        return pd.read_csv(self._fn, **self.pandas_kwargs)
+    def _find_id_column(self, id_column: int) -> str | int:
+        """Returns the label of the column of cell names, and has pandas read it as it is written.
 
-    def _read_columns(self, columns: list, **kwargs) -> pd.DataFrame:
-        """Reads all of some columns at once, so that each gets one type that fits all of its values."""
-        kwargs = {**self.pandas_kwargs, "index_col": None, "usecols": columns, **kwargs}
-        del kwargs["chunksize"]
-        if kwargs.get("engine", "c") == "c" and len(kwargs["sep"] or "") == 1:
-            kwargs.setdefault("low_memory", False)
-        return pd.read_csv(self._fn, **kwargs)
+        A mark is put before each name while the file is read, so that pandas takes no name for a number or for a
+        missing value.
+        """
+
+        def first_row() -> pd.DataFrame:
+            kwargs = {**self.pandas_kwargs, "chunksize": None, "nrows": 1}
+            return pd.read_csv(self._fn, **kwargs)
+
+        first = first_row()
+        if not isinstance(first.index, pd.RangeIndex):
+            # The rows have more fields than the header, and pandas made an index of the first ones
+            unnamed = [f"Unnamed: {n}" for n in range(first.index.nlevels)]
+            self.pandas_kwargs["names"] = [*unnamed, *first.columns]
+            first = first_row()
+        if not 0 <= id_column < first.shape[1]:
+            raise ValueError(
+                f"`id_column` must be from 0 to {first.shape[1] - 1}, the columns of {self._fn}, not {id_column}"
+            )
+        label = first.columns[id_column]
+        converters = self.pandas_kwargs.get("converters") or {}
+        self.pandas_kwargs["converters"] = {**converters, label: "_".__add__}
+        return label
 
     def _consistency_check(
         self,
     ) -> Tuple[
         int,
+        Optional[np.ndarray],
         int,
         Optional[np.ndarray],
-        Optional[np.ndarray],
-        Optional[List[int]],
-        Optional[List[int]],
         np.dtype,
+        dict[str, Optional[np.dtype]],
+        list,
     ]:
-        stream = self._get_streamer()
+        """Reads the file once, for the cell names and for types that fit the whole of each column.
+
+        Returns:
+            The number of cells, their names, the number of features and their names, the type of the counts, the type
+            of each cell column, which is None for text, and the labels of the columns that hold no counts. Names are
+            None when the file has none.
+        """
         n_cells = 0
-        n_features = 0
-        feature_ids = None
-        keep_cols = None
-        cell_data_idx = None
-        not_counts: set = set()
+        cell_ids: List[str] = []
+        columns: list = []
+        not_counts: list = []
+        not_numbers: set = set()
         count_dtypes: set = set()
-        for df in tqdmbar(stream, desc="Performing CSV file consistency check"):
-            n_cells += df.shape[0]
-            if n_features == 0:
-                n_features = df.shape[1]
+        cell_dtypes: dict[str, set] = {}
+        for df in tqdmbar(
+            pd.read_csv(self._fn, **self.pandas_kwargs),
+            desc="Performing CSV file consistency check",
+        ):
+            if df.shape[0] == 0:
+                # pandas can end with an empty batch, which says nothing about types
+                continue
+            if n_cells == 0:
+                columns = [x for x in df.columns if x != self.idColumn]
                 if self.pandas_kwargs["header"] is not None:
-                    feature_ids = df.columns.values
-                    if len(feature_ids) != n_features:
-                        raise ValueError(
-                            "Header length not same as number of features. This can happen if you did not"
-                            " skip the right number of rows."
-                        )
-                    missing = [x for x in self.cellDataCols if x not in feature_ids]
+                    missing = [x for x in self.cellDataCols if x not in columns]
                     if missing:
                         raise ValueError(
                             f"`cell_data_cols` names columns that {self._fn} does not have: {missing}"
                         )
-                    if len(self.cellDataCols) > 0:
-                        names = list(feature_ids)
-                        cell_data_idx = [names.index(x) for x in self.cellDataCols]
-                    skip_names = set(self.skipCols).union(self.cellDataCols)
-                    if len(skip_names) > 0:
-                        keep_cols = [
-                            n for n, x in enumerate(feature_ids) if x not in skip_names
-                        ]
-            else:
-                if n_features != df.shape[1]:
-                    raise ValueError(
-                        "Number of columns changed in the CSV during consistency check."
-                        " Maybe a problem with the delimiter."
-                    )
-            counts = df if keep_cols is None else df.iloc[:, keep_cols]
-            not_counts.update(counts.columns[counts.dtypes == object])
-            count_dtypes.update(counts.dtypes)
-        if n_cells == 0 or not count_dtypes:
+                    cell_dtypes = {x: set() for x in self.cellDataCols}
+                    not_counts = [
+                        x for x in columns if x in self.skipCols or x in cell_dtypes
+                    ]
+                if self.idColumn is not None:
+                    not_counts.append(self.idColumn)
+            n_cells += df.shape[0]
+            if self.idColumn is not None:
+                cell_ids.extend(x[1:] for x in df[self.idColumn])
+            for name, dtypes in cell_dtypes.items():
+                dtypes.add(df[name].dtype)
+            counts = df.drop(columns=not_counts).dtypes
+            not_numbers.update(counts.index[counts == object])
+            count_dtypes.update(counts)
+        if not count_dtypes:
             raise ValueError(f"{self._fn} holds no counts")
-        if not_counts:
-            names = [x for x in df.columns if x in not_counts]
+        if not_numbers:
+            names = [x for x in columns if x in not_numbers]
             raise ValueError(
                 f"These columns of {self._fn} hold values that are not numbers: {names[:10]}. Give the column of "
                 f"cell names as `id_column`, and name others in `cell_data_cols` or `skip_cols`."
             )
-        cell_ids = None
-        if self.pandas_kwargs["index_col"] is not None:
-            cell_ids = self._read_columns(
-                [self.pandas_kwargs["index_col"]], dtype=str, keep_default_na=False
-            ).values[:, 0]
-            cell_ids = cell_ids.astype(str)
-        if keep_cols is not None:
-            feature_ids = feature_ids[keep_cols]
-            n_features = len(keep_cols)
+        feature_ids = [x for x in columns if x not in not_counts]
         return (
             n_cells,
-            n_features,
-            cell_ids,
-            feature_ids,
-            keep_cols,
-            cell_data_idx,
+            None if self.idColumn is None else np.array(cell_ids),
+            len(feature_ids),
+            None if self.pandas_kwargs["header"] is None else np.array(feature_ids),
             np.result_type(*count_dtypes),
+            {x: self._common_dtype(dtypes) for x, dtypes in cell_dtypes.items()},
+            not_counts,
         )
 
-    def cell_data(self) -> dict[str, np.ndarray]:
-        """Returns the values of each column of `cell_data_cols`. A missing value is 'nan' in a column of text."""
-        if self.cellDataIdx is None:
-            return {}
-        table = self._read_columns(self.cellDataCols)
-        columns = {x: table[x].to_numpy() for x in self.cellDataCols}
-        return {
-            x: v.astype(str) if v.dtype == object else v for x, v in columns.items()
-        }
+    @staticmethod
+    def _common_dtype(dtypes: set) -> Optional[np.dtype]:
+        """Returns the type of a column whose batches have `dtypes`, or None for text."""
+        if all(x == bool for x in dtypes):
+            return np.dtype(bool)
+        if all(x.kind in "iuf" for x in dtypes):
+            return np.result_type(*dtypes)
+        return None
 
     def _n_features(self):
         return np.array([f"feature_{x}" for x in range(self.nFeatures)])
@@ -1893,13 +1903,23 @@ class CSVReader:
         else:
             return self.featureIds
 
-    def consume(self) -> Generator[Tuple[np.ndarray, Optional[np.ndarray]], None, None]:
-        """Returns a generator that yield chunks of data."""
-        for df in self._get_streamer():
-            # Values are taken from the columns of counts alone, as text in
-            # another column would turn all of them into Python objects.
-            counts = df if self.keepCols is None else df.iloc[:, self.keepCols]
-            if self.cellDataIdx is None:
-                yield counts.values, None
-            else:
-                yield counts.values, df.iloc[:, self.cellDataIdx].values
+    def consume(
+        self,
+    ) -> Generator[Tuple[np.ndarray, dict[str, np.ndarray]], None, None]:
+        """Returns a generator that yields, for each batch of cells, the counts and the values of each column of
+        `cell_data_cols`. A missing value is 'nan' in a column of text."""
+        kwargs = dict(self.pandas_kwargs)
+        text = [x for x, dtype in self.cellDataDtypes.items() if dtype is None]
+        if text:
+            given = kwargs.get("dtype")
+            # Without it, "001" would be 1 in a batch that holds no other text
+            kwargs["dtype"] = {
+                **(given if isinstance(given, dict) else {}),
+                **dict.fromkeys(text, str),
+            }
+        for df in pd.read_csv(self._fn, **kwargs):
+            cells = {
+                x: df[x].to_numpy().astype(str if dtype is None else dtype)
+                for x, dtype in self.cellDataDtypes.items()
+            }
+            yield df.drop(columns=self.notCounts).to_numpy(), cells

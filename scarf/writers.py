@@ -1314,14 +1314,6 @@ class CSVtoZarr:
         store = load_count_store(self.z, self.assayName, self.workspace)
         parent = "" if self.workspace is None else f"{self.workspace}/"
         cell_data_grp: zarr.Group = self.z[f"{parent}cellData"]  # type: ignore
-        # A column that carries the name of one of Scarf's own columns is
-        # stored under another name.
-        for name, values in _rename_reserved_columns(
-            self.csvr.cell_data().items(),
-            _reserved_cell_columns(self.assayName),
-            "cell",
-        ):
-            create_zarr_obj_array(cell_data_grp, name, values, values.dtype)
         batch_size = self.csvr.pandas_kwargs["chunksize"]
         (
             s,
@@ -1334,18 +1326,31 @@ class CSVtoZarr:
             n_chunks = int(self.csvr.nCells / batch_size)
         else:
             n_chunks = (self.csvr.nCells // batch_size) + 1
-        for a, _ in tqdmbar(self.csvr.consume(), total=n_chunks):
+        cell_data: dict[str, List[np.ndarray]] = {
+            x: [] for x in self.csvr.cellDataDtypes
+        }
+        for a, cells in tqdmbar(self.csvr.consume(), total=n_chunks):
             e += a.shape[0]
             if self.dtype is not None:
                 store[s:e] = a.astype(self.dtype)
             else:
                 store[s:e] = a
+            for name, values in cells.items():
+                cell_data[name].append(values)
             s = e
         if e != self.csvr.nCells:
             raise AssertionError(
                 "ERROR: This is a bug in CSVtoZarr. All cells might not have been successfully "
                 "written into the zarr file. Please report this issue"
             )
+        # A column that carries the name of one of Scarf's own columns is
+        # stored under another name.
+        for name, values in _rename_reserved_columns(
+            ((x, np.concatenate(batches)) for x, batches in cell_data.items()),
+            _reserved_cell_columns(self.assayName),
+            "cell",
+        ):
+            create_zarr_obj_array(cell_data_grp, name, values, values.dtype)
 
 
 def subset_assay_zarr(
