@@ -20,7 +20,7 @@ from numba import jit
 from scipy.sparse import coo_matrix
 import zarr
 
-from .utils import controlled_compute, logger, set_attrs, tqdmbar
+from .utils import clean_array, controlled_compute, logger, set_attrs, tqdmbar
 from .writers import create_zarr_count_assay
 
 __all__ = ["GffReader", "coordinate_melding"]
@@ -424,7 +424,9 @@ def create_counts_mat(
         df["fidx"] = feat_idx
         df = df.groupby("fidx").sum().T
         if renormalization:
-            df = (scalar_coeff * df) / df.sum(axis=1).values.reshape(-1, 1)
+            # clean_array makes the total of a cell without values 1
+            total = clean_array(df.sum(axis=1).values, 1)
+            df = (scalar_coeff * df) / total.reshape(-1, 1)
         assert df.shape[1] == idx.shape[0]
 
         coord_renamer = dict(enumerate(df.columns))

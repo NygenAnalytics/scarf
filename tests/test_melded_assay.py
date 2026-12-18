@@ -176,3 +176,27 @@ def test_the_counts_of_a_feature_are_those_of_its_peaks(reopen, tmp_path, spans)
     expected = np.stack([COUNTS[:, span].sum(axis=1) for span in spans], axis=1)
     expected = expected / 6 * np.log2(1 + N_CELLS / (N_CELLS + 1))
     np.testing.assert_allclose(ds.Scores.rawData.compute(), expected)
+
+
+def test_a_cell_without_melded_values_gets_zeros(tmp_path, workspace, load_datastore):
+    counts = COUNTS.copy()
+    # One cell has no counts in the peaks of the genes, and another one none at all
+    counts[3, :4] = 0
+    counts[5] = 0
+    root = load_zarr(tmp_path / "zeros.zarr", "w")
+    cells = np.array([f"c{i}" for i in range(N_CELLS)])
+    create_cell_data(root, workspace, cells, cells)
+    create_zarr_count_assay(root, "ATAC", workspace, (20, 4), N_CELLS, PEAKS, PEAKS)[
+        :
+    ] = counts
+    (tmp_path / "two.bed").write_text("chr1\t0\t60\ta\ta\nchr1\t200\t360\tb\tb\n")
+    ds = load_datastore(
+        tmp_path / "zeros.zarr", default_assay="ATAC", workspace=workspace
+    )
+
+    ds.add_melded_assay(external_bed_fn=str(tmp_path / "two.bed"), assay_label="Scores")
+
+    melded = ds.Scores.rawData.compute()
+    np.testing.assert_array_equal(melded[[3, 5]], 0)
+    others = np.delete(melded, [3, 5], axis=0)
+    np.testing.assert_allclose(others.sum(axis=1), 1e5)
