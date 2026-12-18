@@ -415,6 +415,18 @@ class DataStore(MappingDatastore):
             n_threads = self.nthreads
         assay = self._get_assay(from_assay)
 
+        if not skip_save:
+            # The markers of a group are saved under its label
+            labels = self.cells.fetch(group_key, key=cell_key)
+            unnamed = [x for x in pd.unique(labels) if not str(x).strip("/\\")]
+            if unnamed:
+                n_unnamed = int(np.isin(labels, unnamed).sum())
+                raise ValueError(
+                    f"{n_unnamed} of the {len(labels)} cells of cell key '{cell_key}' have an empty label, or one "
+                    f"of slashes only, in column '{group_key}'. Give these cells a label, or leave them out with "
+                    f"another `cell_key`."
+                )
+
         slot_name = f"{cell_key}__{group_key}"
         z = self.zw[assay.name]
         if "markers" not in z:

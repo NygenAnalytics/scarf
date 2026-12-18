@@ -506,7 +506,7 @@ def test_a_group_without_a_name_is_named_in_the_error(store, load_datastore):
     ds = load_datastore(store)
     ds.cells.insert("type", np.array(["", "a", "b"])[np.arange(N_CELLS) % 3])
 
-    with pytest.raises(ValueError, match="`group id` must be a name, not ''"):
+    with pytest.raises(ValueError, match="14 of the 40 cells.*empty label.*'type'"):
         ds.run_marker_search(group_key="type", gene_batch_size=4)
 
 
