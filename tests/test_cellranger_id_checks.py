@@ -9,6 +9,7 @@ an import of such files writes.
 import h5py
 import numpy as np
 import pytest
+import zarr
 from tests.matrix_market_files import (
     import_store,
     store_content,
@@ -259,3 +260,23 @@ def test_parse_cell_ids_that_repeat_are_named_by_their_column(
             f"'w1'. {SHARED}"
         ),
     ]
+
+
+@pytest.mark.parametrize("layout", ["v3", "v2"])
+@pytest.mark.parametrize("batch_size", [1, 2, 3, 7, 100])
+@pytest.mark.parametrize("empty", [slice(0, 4), slice(2, 6), slice(4, 8), slice(0, 8)])
+def test_batches_of_cells_without_counts_are_imported(
+    tmp_path, layout, batch_size, empty
+):
+    counts = np.arange(1, 8 * 5 + 1).reshape(8, 5)
+    counts[empty] = 0
+    path = write_10x_h5(tmp_path / "empty.h5", counts, layout=layout)
+    reader = scarf.CrH5Reader(str(path))
+
+    scarf.CrToZarr(reader, str(tmp_path / "s.zarr"), chunk_size=(3, 2)).dump(batch_size)
+    reader.close()
+
+    store = zarr.open_group(str(tmp_path / "s.zarr"), mode="r")
+    (assay,) = [x for x in store.group_keys() if x != "cellData"]
+    np.testing.assert_array_equal(store[f"{assay}/counts"][:], counts)
+    assert store["cellData/ids"].shape == (8,)

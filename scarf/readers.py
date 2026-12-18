@@ -412,10 +412,10 @@ class CrH5Reader(CrReader):
             idx = [np.arange(x, y) for x, y in zip(indptr[v_pos], indptr[v_pos + 1])]
             cell_idx = np.repeat(np.arange(len(idx)), [len(x) for x in idx])
             idx = np.hstack(idx)
-            data = self.grp["data"][idx[0] : idx[-1] + 1]
-            data = data[idx - idx[0]]
-            indices = self.grp["indices"][idx[0] : idx[-1] + 1]
-            indices = indices[idx - idx[0]]
+            # A batch can consist of cells without counts
+            span = slice(idx[0], idx[-1] + 1) if len(idx) > 0 else slice(0, 0)
+            data = self.grp["data"][span][idx - span.start]
+            indices = self.grp["indices"][span][idx - span.start]
             yield coo_matrix(
                 (data, (cell_idx, indices)), shape=(len(v_pos), self.nFeatures)
             )
