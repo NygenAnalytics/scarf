@@ -10,6 +10,7 @@ from scarf._colormaps import deep
 matplotlib.use("agg")
 
 N_CELLS = 20
+GREY = to_hex("lightgrey")
 
 
 @pytest.fixture
@@ -37,7 +38,7 @@ def drawn(ds, values, **kwargs):
     return colors.tolist(), order.tolist(), bars[0]
 
 
-def test_cells_without_a_value_have_the_mask_color_and_no_part_in_the_scale(ds):
+def test_cells_without_a_value_are_light_grey_and_have_no_part_in_the_scale(ds):
     # Values far from zero, which stood for a missing value before
     values = np.linspace(5, 10, N_CELLS)
     values[[2, 7]] = np.nan
@@ -45,7 +46,7 @@ def test_cells_without_a_value_have_the_mask_color_and_no_part_in_the_scale(ds):
     colors, _, bar = drawn(ds, values, clip_fraction=0, mask_color="red")
 
     expected = [to_hex(deep((v - 5) / 5)) for v in values]
-    expected[2] = expected[7] = to_hex("red")
+    expected[2] = expected[7] = GREY
     assert colors == expected
     assert bar == (5, 10)
 
@@ -72,12 +73,12 @@ def test_cells_without_a_value_lie_below_the_others_when_sorted(ds):
 
 def test_one_value_is_drawn_apart_from_none(ds):
     values = np.full(N_CELLS, np.nan)
-    assert set(drawn(ds, values)[0]) == {to_hex("k")}
+    assert set(drawn(ds, values)[0]) == {GREY}
     values[:5] = 3.0
 
     colors, _, _ = drawn(ds, values, default_color="blue")
 
-    assert colors == [to_hex("blue")] * 5 + [to_hex("k")] * (N_CELLS - 5)
+    assert colors == [to_hex("blue")] * 5 + [GREY] * (N_CELLS - 5)
 
 
 def test_a_layout_without_missing_values_is_drawn_as_before(ds):

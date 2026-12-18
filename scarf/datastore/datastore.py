@@ -1493,8 +1493,8 @@ class DataStore(MappingDatastore):
                         For example, 'RNA_UMAP' or 'RNA_tSNE'. If a list of prefixes is provided a grid of plots will be
                         made.
             color_by: One (or a list) of the columns of the metadata table or a feature name (for example gene, GATA2).
-                      If a list of names is provided a grid of plots will be made.
-                      (Default: None)
+                      If a list of names is provided a grid of plots will be made. Cells without a value (NaN) in a
+                      continuous column are light grey, or left out with `do_shading`. (Default: None)
             subselection_key: A column from cell metadata table to be used to show only a sub-selection of cells. This
                               key can be used to hide certain cells from a 2D layout. (Default value: None)
             size_vals: An array of values to be used to set sizes of each cell's datapoint in the layout.
@@ -1514,9 +1514,8 @@ class DataStore(MappingDatastore):
                          to mask away. These values would be combined under a same label (`mask_name`) and will be given
                          same colour (`mask_color`)
             mask_name: Label to replace the masked value labels. (Default value : None)
-            mask_color: Color to be used for masked values, and for cells without a value (NaN) in a continuous column.
-                        With `do_shading`, cells without a value are not drawn. This should be a valid matplotlib
-                        named colour or a hexcode of a colour. (Default value: 'k')
+            mask_color: Color to be used for masked values. This should be a valid matplotlib named colour or a hexcode
+                        of a colour. (Default value: 'k')
             point_size: Size of each scatter point. This is overridden if `size_vals` is provided. Has no effect if
                         `do_shading` is True. (Default value: 10)
             do_shading: Sets shading mode on/off. If shading mode is off (default) then matplotlib's scatter function is

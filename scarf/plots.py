@@ -783,7 +783,8 @@ def plot_scatter(
             else:
                 mmv = (v - v.min()) / (v.max() - v.min())
                 df["c"] = [to_hex(col_map(x)) for x in mmv]
-            df.loc[v.isna(), "c"] = to_hex(mask_color)
+            # Cells without a value
+            df.loc[v.isna(), "c"] = to_hex("lightgrey")
         if "s" not in df:
             df["s"] = [point_size for _ in df.index]
         scatter_kwargs = _handle_scatter_kwargs(sk=scatter_kwargs)
