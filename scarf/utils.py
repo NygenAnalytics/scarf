@@ -11,6 +11,7 @@
 import asyncio
 import os
 import sys
+from functools import partial
 from typing import Any, List, Literal, Optional, TypeAlias, cast
 
 import numpy as np
@@ -20,6 +21,7 @@ from dask.array.core import Array
 from fsspec.implementations.local import LocalFileSystem
 from fsspec.mapping import FSMap
 from loguru import logger as _loguru_logger
+from loguru._defaults import LOGURU_AUTOINIT
 from numba import jit
 from tqdm.dask import TqdmCallback
 from zarr.abc.store import Store
@@ -50,7 +52,6 @@ logger = _loguru_logger.bind(**{_LIBRARY_KEY: "scarf"})
 """Loguru's logger, marking each record that Scarf logs through it."""
 
 _LOG_FORMAT = "<level>{level}</level>: {message}"
-_LOGURU_FILTER = os.environ.get("LOGURU_FILTER")
 _handler_id: int | None = None
 _log_level = "INFO"
 
@@ -60,19 +61,18 @@ def _scarf_record(record: Any) -> bool:
     return record["extra"].get(_LIBRARY_KEY) == "scarf"
 
 
-def _unclaimed_record(record: Any) -> bool:
-    """Returns whether loguru's default handler shows `record`.
+def _unmarked_record(record: Any, own_filter: Any) -> bool:
+    """Returns whether no library marked `record` as its own and `own_filter` passes it."""
+    return _LIBRARY_KEY not in record["extra"] and (
+        own_filter is None or own_filter(record)
+    )
 
-    That handler shows every record that no library marked as its own, as
-    filtered by `LOGURU_FILTER`, a module name whose records and whose
-    submodules' records it keeps.
-    """
-    if _LIBRARY_KEY in record["extra"]:
-        return False
-    if not _LOGURU_FILTER:
-        return True
-    name = record["name"]
-    return name is not None and f"{name}.".startswith(f"{_LOGURU_FILTER}.")
+
+def _print_on_stdout(message: str) -> None:
+    """Writes to the `sys.stdout` of the moment, which a notebook cell can redirect."""
+    if sys.stdout is not None:
+        sys.stdout.write(message)
+        sys.stdout.flush()
 
 
 def _install_handler(level: str, sink: Any) -> None:
@@ -90,26 +90,24 @@ def _install_handler(level: str, sink: Any) -> None:
 
 
 def _leave_library_records_out_of_loguru_default() -> None:
-    """Keeps loguru's default handler for other code, without library records.
+    """Filters the records of libraries out of loguru's default handler.
 
-    Loguru prints every record on stderr through its default handler 0 until
-    an application removes it. Scarf prints its own records on stdout, so that
-    handler would print them a second time. When the handler is still
-    installed, it is replaced by one with the same sink and settings that
-    leaves out the records a library marked as its own. A library imported
-    later finds handler 0 gone and leaves the replacement as it is. An
-    application that removed handler 0 manages its own handlers, and they are
-    not touched.
+    Loguru adds handler 0 when it is imported, which prints every record on
+    stderr. Scarf prints its own records on stdout, so they would appear
+    twice. The filter is added to the handler in place, beside the one that it
+    has from `LOGURU_FILTER`, so that `logger.remove(0)` still removes it. An
+    application that removed it manages its own handlers. With
+    `LOGURU_AUTOINIT` off, or without a stderr, loguru adds no handler, and
+    handler 0 is the first one of the application, which is not touched.
     """
-    try:
-        logger.remove(0)
-    except ValueError:
+    default = _loguru_logger._core.handlers.get(0)  # type: ignore
+    if default is None or not LOGURU_AUTOINIT or sys.__stderr__ is None:
         return
-    logger.add(sys.stderr, filter=_unclaimed_record)
+    default._filter = partial(_unmarked_record, own_filter=default._filter)
 
 
 _leave_library_records_out_of_loguru_default()
-_install_handler(_log_level, sys.stdout)
+_install_handler(_log_level, _print_on_stdout)
 
 tqdm_params = {
     "bar_format": "{desc}: {percentage:3.0f}%| {bar} {n_fmt}/{total_fmt} [{elapsed}]",
@@ -177,7 +175,7 @@ def set_verbosity(level: Optional[str] = None, filepath: Optional[str] = None):
         raise ValueError(
             f"Please provide a value for level: {', '.join(available_levels)}"
         )
-    _install_handler(level, sys.stdout if filepath is None else filepath)
+    _install_handler(level, _print_on_stdout if filepath is None else filepath)
 
 
 def rescale_array(a: np.ndarray, frac: float = 0.9) -> np.ndarray:

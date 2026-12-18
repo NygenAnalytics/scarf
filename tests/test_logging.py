@@ -1,11 +1,10 @@
 """Scarf's log records and those of another library that follows the same convention.
 
 A library marks its records with the `emitting_library` extra, shows them with its own
-handler, and replaces loguru's default handler, while it is installed, with
-one that leaves out marked records. Each record then prints once, whichever
-library is imported first, and each library's `set_verbosity` changes its own
-records only. Every test runs in a new interpreter, since loguru's handlers
-are global.
+handler, and filters marked records out of loguru's default handler. Each
+record then prints once, whichever library is imported first, and each
+library's `set_verbosity` changes its own records only. Most tests run in a new
+interpreter, since loguru's handlers are global.
 """
 
 import ast
@@ -36,16 +35,12 @@ def _own(record):
     return record["extra"].get(__KEY__) == "other"
 
 
-def _unclaimed(record):
-    return __KEY__ not in record["extra"]
-
-
-try:
-    _loguru_logger.remove(0)
-except ValueError:
-    pass
-else:
-    _loguru_logger.add(sys.stderr, filter=_unclaimed)
+_default = _loguru_logger._core.handlers.get(0)
+if _default is not None:
+    _earlier = _default._filter
+    _default._filter = lambda record: __KEY__ not in record["extra"] and (
+        _earlier is None or _earlier(record)
+    )
 
 
 def set_verbosity(level):
@@ -65,11 +60,12 @@ set_verbosity("INFO")
 COLOR = re.compile(r"\x1b\[[0-9;]*m")
 
 
-def run(tmp_path, code, env=None):
+def run(tmp_path, code, env=None, closed=""):
     """Runs `code` in a new interpreter and returns the lines of its stdout and stderr.
 
     __KEY__ in `code` is replaced with the name of the extra that marks a
-    library's records.
+    library's records. `closed` holds the shell's redirections that close
+    streams, such as `2>&-` for a program without a stderr.
     """
     (tmp_path / "other_library.py").write_text(
         OTHER_LIBRARY.replace("__KEY__", repr(LIBRARY_KEY))
@@ -80,8 +76,10 @@ def run(tmp_path, code, env=None):
     )
     done = subprocess.run(
         [
-            sys.executable,
+            "sh",
             "-c",
+            f'exec "$0" -c "$1" {closed}',
+            sys.executable,
             textwrap.dedent(code).replace("__KEY__", repr(LIBRARY_KEY)),
         ],
         capture_output=True,
@@ -192,6 +190,170 @@ def test_the_default_handler_keeps_honoring_loguru_filter(
     assert sum("plain record" in line for line in stderr) == int(shown)
 
 
+@pytest.mark.parametrize("first", ["scarf", "other_library"])
+def test_the_default_handler_is_still_removed_by_its_number(tmp_path, first):
+    second = "other_library" if first == "scarf" else "scarf"
+    _, stderr = run(
+        tmp_path,
+        f"""
+        import sys
+        import {first}, {second}
+        from loguru import logger
+
+        # How loguru's documentation replaces the default handler
+        logger.remove(0)
+        logger.add(sys.stderr, format="app {{message}}", filter=lambda r: __KEY__ not in r["extra"])
+        logger.info("plain record")
+        """,
+    )
+
+    assert stderr == ["app plain record"]
+
+
+def test_records_print_once_in_a_notebook(tmp_path):
+    # The stream that Jupyter puts in place of stderr is named "stderr", where
+    # that of a terminal is named "<stderr>".
+    stdout, _ = run(
+        tmp_path,
+        """
+        import io, sys
+
+        class NotebookStream(io.StringIO):
+            name = "stderr"
+
+        sys.stderr = NotebookStream()
+        from loguru import logger
+        from scarf.utils import logger as scarf_logger
+
+        scarf_logger.info("scarf record")
+        logger.info("plain record")
+        shown = sys.stderr.getvalue()
+        print("scarf record" in shown, "plain record" in shown)
+        """,
+    )
+
+    assert stdout == ["INFO: scarf record", "False True"]
+
+
+FIRST_SINK_OF_THE_PROGRAM = """
+import sys
+
+from loguru import logger
+
+sink = logger.add("app.log", format="{message}")
+logger.info("before the import")
+from scarf.utils import logger as scarf_logger
+
+logger.info("after the import")
+scarf_logger.info("scarf record")
+logger.remove(sink)
+logger.info("after the sink was removed")
+"""
+
+
+@pytest.mark.parametrize(
+    ("env", "closed"),
+    [({"LOGURU_AUTOINIT": "False"}, ""), ({}, "2>&-")],
+    ids=["autoinit off", "no stderr"],
+)
+def test_the_first_sink_of_a_program_is_not_taken_for_the_default_handler(
+    tmp_path, env, closed
+):
+    stdout, stderr = run(tmp_path, FIRST_SINK_OF_THE_PROGRAM, env, closed)
+
+    assert (tmp_path / "app.log").read_text().splitlines() == [
+        "before the import",
+        "after the import",
+        "scarf record",
+    ]
+    assert stdout == ["INFO: scarf record"]
+    assert stderr == []
+
+
+def test_messages_appear_after_an_import_whose_output_was_hidden(tmp_path):
+    # As with %%capture on the import cell of a notebook
+    stdout, stderr = run(
+        tmp_path,
+        """
+        import contextlib, io
+
+        from loguru import logger
+
+        with contextlib.redirect_stdout(io.StringIO()) as hidden, contextlib.redirect_stderr(io.StringIO()):
+            from scarf.utils import logger as scarf_logger, set_verbosity
+            scarf_logger.info("hidden")
+        scarf_logger.info("shown")
+        with contextlib.redirect_stdout(io.StringIO()) as later:
+            scarf_logger.info("redirected")
+            set_verbosity("WARNING")
+        scarf_logger.warning("shown at the new level")
+        logger.info("plain record")
+        print("hidden" in hidden.getvalue(), "redirected" in later.getvalue())
+        """,
+    )
+
+    assert stdout == ["INFO: shown", "WARNING: shown at the new level", "True True"]
+    assert len(stderr) == 1 and "plain record" in stderr[0]
+
+
+def test_a_program_without_a_stdout_logs_nothing(tmp_path):
+    _, stderr = run(
+        tmp_path,
+        """
+        import sys
+
+        assert sys.stdout is None
+        from scarf.utils import logger as scarf_logger
+
+        scarf_logger.warning("scarf record")
+        """,
+        closed=">&-",
+    )
+
+    assert stderr == []
+
+
+def test_scarf_records_go_to_the_file_only(tmp_path):
+    stdout, stderr = run(
+        tmp_path,
+        """
+        from loguru import logger
+        from scarf.utils import logger as scarf_logger, set_verbosity
+
+        set_verbosity("WARNING", filepath="scarf.log")
+        scarf_logger.info("scarf info")
+        scarf_logger.warning("scarf warning")
+        logger.warning("plain record")
+        """,
+    )
+
+    written = COLOR.sub("", (tmp_path / "scarf.log").read_text()).splitlines()
+    assert written == ["WARNING: scarf warning"]
+    assert stdout == []
+    assert len(stderr) == 1 and "plain record" in stderr[0]
+
+
+def test_loguru_has_the_private_names_that_scarf_uses(tmp_path):
+    stdout, stderr = run(
+        tmp_path,
+        """
+        from loguru import _defaults, logger
+
+        default = getattr(getattr(logger, "_core", None), "handlers", {}).get(0)
+        print(getattr(_defaults, "LOGURU_AUTOINIT", "gone"), hasattr(default, "_filter"))
+        default._filter = lambda record: "kept" in record["message"]
+        logger.info("kept")
+        logger.info("left out")
+        """,
+    )
+
+    assert stdout == ["True True"] and len(stderr) == 1 and "kept" in stderr[0], (
+        "This loguru release changed `_core.handlers`, `_filter` or `_defaults.LOGURU_AUTOINIT`, "
+        "which scarf.utils._leave_library_records_out_of_loguru_default needs to keep Scarf's "
+        "records out of loguru's default handler"
+    )
+
+
 def test_an_application_that_removed_the_default_handler_keeps_its_handlers(tmp_path):
     stdout, stderr = run(
         tmp_path,
@@ -238,7 +400,7 @@ def test_no_scarf_module_logs_through_loguru_directly():
                 importers.append(str(path.relative_to(package)))
 
     # utils.py binds the logger that every other module imports from it.
-    assert importers == ["utils.py"]
+    assert set(importers) == {"utils.py"}
 
 
 def test_no_scarf_log_call_overwrites_the_mark_of_its_records():
@@ -286,27 +448,6 @@ def test_scarf_handler_shows_records_of_scarf_only():
     assert not _scarf_record({"extra": {}})
 
 
-@pytest.mark.parametrize(
-    ("loguru_filter", "name", "shown"),
-    [
-        (None, "anything", True),
-        ("pkg", "pkg", True),
-        ("pkg", "pkg.module", True),
-        ("pkg", "pkgother", False),
-        ("pkg", None, False),
-    ],
-)
-def test_the_default_handler_leaves_out_marked_records(
-    monkeypatch, loguru_filter, name, shown
-):
-    from scarf import utils
-
-    monkeypatch.setattr(utils, "_LOGURU_FILTER", loguru_filter)
-
-    assert utils._unclaimed_record({"extra": {}, "name": name}) is shown
-    assert not utils._unclaimed_record({"extra": {LIBRARY_KEY: "x"}, "name": name})
-
-
 def test_set_verbosity_installs_a_handler_when_its_old_one_is_gone(monkeypatch):
     from scarf import utils
 
@@ -319,17 +460,3 @@ def test_set_verbosity_installs_a_handler_when_its_old_one_is_gone(monkeypatch):
         utils.logger.remove(utils._handler_id)
         monkeypatch.setattr(utils, "_handler_id", original)
         utils.set_verbosity(level)
-
-
-def test_the_default_handler_is_replaced_only_while_installed():
-    from loguru import logger
-
-    from scarf import utils
-
-    before = set(logger._core.handlers)
-
-    utils._leave_library_records_out_of_loguru_default()
-
-    # Handler 0 was replaced when Scarf was imported, so nothing changes now.
-    assert 0 not in before
-    assert set(logger._core.handlers) == before
