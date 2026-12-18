@@ -314,3 +314,28 @@ def test_a_store_without_cells_is_named_in_the_error(tmp_path):
         open_store(tmp_path / "empty.zarr")
     with pytest.raises(KeyError, match=r"cellData not found .*empty\.zarr/ws"):
         open_store(tmp_path / "empty.zarr", workspace="ws")
+
+
+@pytest.mark.parametrize("writer", ["SubsetZarr", "AssayMerge"])
+def test_files_at_an_address_are_not_replaced_unasked(store, writer):
+    rna = open_store(store).RNA
+    files = fsspec.filesystem("memory")
+    address = f"memory://scarf-locations/{writer}"
+    assert not location_in_use(address)
+    names = [f"/scarf-locations/{writer}/{x}" for x in ("notes.txt", "raw/a.csv")]
+    for name in names:
+        files.pipe(name, b"irreplaceable")
+    assert location_in_use(address)
+
+    with pytest.raises(ValueError, match="exists"):
+        if writer == "SubsetZarr":
+            scarf.SubsetZarr(address, assays=[rna], cell_idx=np.arange(6))
+        else:
+            scarf.AssayMerge(
+                zarr_path=address,
+                assays=[rna, rna],
+                names=["a", "b"],
+                merge_assay_name="RNA",
+            )
+
+    assert [files.cat(x) for x in names] == [b"irreplaceable"] * 2

@@ -369,15 +369,11 @@ def load_zarr(zarr_loc: ZARRLOC, mode: str, synchronizer: None = None) -> zarr.G
 
 
 def location_in_use(zarr_loc: ZARRLOC) -> bool:
-    """Returns whether there is a file, a folder or a Zarr group at `zarr_loc`."""
+    """Returns whether there is anything at `zarr_loc`: a file, a folder or a Zarr group."""
     path = local_path(zarr_loc)
     if path is not None:
         return os.path.exists(path)
-    try:
-        load_zarr(zarr_loc, "r")
-    except FileNotFoundError:
-        return False
-    return True
+    return not sync(_store_at(zarr_loc, "r").is_empty(""))
 
 
 def member_name(name: Any, argument: str) -> str:
