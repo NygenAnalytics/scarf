@@ -1,5 +1,5 @@
 import os
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Callable, List, Literal, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -7,7 +7,7 @@ from dask.array import from_zarr  # type: ignore
 from scipy.sparse import coo_matrix, csr_matrix
 
 from ..assay import Assay
-from ..utils import clean_array, logger, set_attrs, show_dask_progress, tqdmbar
+from ..utils import clean_array, logger, set_attrs, show_dask_progress
 from ..writers import create_zarr_dataset
 from .base_datastore import BaseDataStore
 
@@ -1866,25 +1866,31 @@ class GraphDataStore(BaseDataStore):
         cell_key: Optional[str] = None,
         subset_cell_key: Optional[str] = None,
         feat_key: Optional[str] = None,
-        n_singular_vals: int = 30,
+        n_singular_vals: int | None = None,
         source_sink_key: Optional[str] = None,
         sources: Optional[List] = None,
         sinks: Optional[List] = None,
         ss_vec: Optional[np.ndarray] = None,
         min_max_norm_ptime: bool = True,
-        random_seed: int = 4444,
+        random_seed: int | None = None,
         label: str = "pseudotime",
+        method: Literal["truncated", "untruncated"] = "truncated",
     ) -> None:
         """
-        Calculate differentiation potential of cells. This function is a reimplementation of population balance
-        analysis (PBA) approach published in Weinreb et al. 2017, PNAS. This function computes the random walk
-        normalized Laplacian matrix of the reference graph, L_rw = I-A/D and then calculates a Moore-Penrose
-        pseudoinverse of L_rw.
+        Calculate differentiation potential of cells with the population balance analysis (PBA) approach published
+        in Weinreb et al. 2018, PNAS. The potential is the Moore-Penrose pseudoinverse of the random walk normalized
+        Laplacian matrix of the reference graph, L_rw = I-A/D, applied to a vector that marks source and sink cells.
+        Pseudotime rises from the sources to the sinks. The calculation is done by `compute_pseudotime` of CyteArc.
+
+        `method` sets how much of the pseudoinverse is used. The default, 'truncated', uses only the smallest
+        singular values of the Laplacian, as many as `n_singular_vals` asks for, so its scores approximate the
+        potential. 'untruncated' solves for the potential itself, over all the singular values.
 
         Pseudotime is defined within one connected component of the graph. When the selected cells form several
         components, only the largest one is scored and a warning reports the sizes. With equal sizes, the
         component that holds the lowest cell index is scored. The other selected cells get NaN, like the cells
-        outside the selection, and the source and sink values are taken from the scored cells only.
+        outside the selection, and the source and sink labels are balanced over the scored cells only. To score
+        another component, mark its cells in a cell metadata column and provide that column as `subset_cell_key`.
 
         The scores are saved in the cell metadata column `<assay>_<label>`, or `<assay>_<cell key>_<label>` when
         the scored cells have a cell key other than 'I'. The number of scored cells is the number of values in
@@ -1896,129 +1902,58 @@ class GraphDataStore(BaseDataStore):
             subset_cell_key: Cell key for the subset of cells for which pseudotime scoring is to be performed.
             feat_key: Feature key. Should be same as the one that was used in the desired graph. By default, the latest
                         used feature for the given assay will be used.
-            n_singular_vals: Number of the smallest singular values to save. The value is reduced, with a warning,
-                             when fewer cells are scored than it needs.
+            n_singular_vals: Number of the smallest singular values to use, at least 2. One of them is always zero
+                             and is left out. The value is reduced, with a warning, when fewer cells are scored
+                             than it needs. Only for the 'truncated' method, which uses 30 if no value is provided.
             source_sink_key: Name of a column from cell attributes table that shall be used for fetching source and
                              sink groups. Usually this will a column containing cell cluster/group identities.
             sources: A list of group/clusters ids from `source_sink_key` column to be treated as sources. Sources are
                      usually progenitor/precursor or other actively dividing cell states.
             sinks: A list of group/clusters ids from `source_sink_key` column to be treated as sinks. Sinks are usually
                    more differentiated (or terminally differentiated) cell states.
-            ss_vec: A vector that contains source sink values for each cell. If not provided then, this vector is
-                    internally computed using the `sources` and `sinks` parameter. This vector should add up to 0 and
-                    should have negative values for source cells and positive values for sink cells. A vector
-                    that does not add up to 0 raises a ValueError.
+            ss_vec: A vector that contains source sink values for each selected cell. If not provided then, this vector
+                    is internally computed using the `sources` and `sinks` parameter, and these are not used if it is
+                    provided. This vector should add up to 0 and should have negative values for source cells and
+                    positive values for sink cells. If it does not add up to 0 over the scored cells alone, they are
+                    scored with a warning.
             min_max_norm_ptime: Whether to perform min-max normalization on the final pseudotime values so that values
                                 are in 0 to 1 range. (Default: True)
-            random_seed: A random seed for svds (Default: 4444)
+            random_seed: A random seed for the decomposition. Only for the 'truncated' method, which uses 4444 if no
+                         value is provided.
             label: label: Base label for pseudotime in the cell metadata column (Default value: 'pseudotime')
+            method: Either 'truncated' or 'untruncated'. (Default value: 'truncated')
 
         Returns:
 
+        Raises:
+            ValueError: If no source, sink or `ss_vec` is provided, or if sources or sinks are provided without
+                        `source_sink_key`. If a label is both a source and a sink, or if no scored cell has it. If
+                        all scored cells are sources or sinks, in unequal numbers. If `ss_vec` does not add up to 0,
+                        or has the same value for all scored cells. If the graph has negative weights, or connects
+                        fewer than 4 of the selected cells. If `n_singular_vals` is less than 2. If `n_singular_vals`
+                        or `random_seed` is provided for the 'untruncated' method.
+
         """
 
-        from scipy.sparse.csgraph import connected_components
-        from scipy.sparse.linalg import svds
+        from cytearc.trajectory import compute_pseudotime
 
-        def inverse_degree(g):
-            d = np.ravel(g.sum(axis=1))
-            n = g.shape[0]
-            d[d != 0] = 1 / d[d != 0]
-            return csr_matrix((d, (range(n), range(n))), shape=[n, n])
-
-        def laplacian(g, inv_deg):
-            n = g.shape[0]
-            identity = csr_matrix((np.ones(n), (range(n), range(n))), shape=[n, n])
-            return identity - g.dot(inv_deg)
-
-        def largest_component(g):
-            n_components, component = connected_components(g, directed=False)
-            sizes = np.bincount(component, minlength=n_components)
-            if n_components <= 1:
-                return np.ones(g.shape[0], dtype=bool), sizes
-            # Of the components that share the largest size, keep the one that holds the lowest cell index
-            _, first_cell = np.unique(component, return_index=True)
-            largest = np.flatnonzero(sizes == sizes.max())
-            return component == largest[np.argmin(first_cell[largest])], sizes
-
-        def describe_sizes(sizes, limit=10):
-            counts = pd.Series(sizes).value_counts().sort_index(ascending=False)
-            parts = [
-                str(size) if n == 1 else f"{size} ({n} times)"
-                for size, n in counts.iloc[:limit].items()
-            ]
-            return ", ".join(parts) + (" and smaller" if len(counts) > limit else "")
-
-        def make_source_sink_vector(c, source, sink, cells):
-            ss = list(source) + list(sink)
-
-            r = np.zeros(c.shape[0])
-            r[c.isin(sink)] = 1
-            r[c.isin(source)] = -1
-
-            n = c.isin(ss).sum()
-            if n == 0:
+        if source_sink_key is None:
+            if sources is not None or sinks is not None:
                 raise ValueError(
-                    f"No source cell and no sink cell is among the {cells}. `sources` and `sinks` should name "
-                    f"values that these cells have in the `source_sink_key` column."
+                    "`sources` and `sinks` are values of the `source_sink_key` column. Provide `source_sink_key` "
+                    "with them."
                 )
-            if n == r.shape[0]:
-                if r.sum() != 0:
-                    raise ValueError(
-                        f"Each of the {cells} is a source or a sink ({int((r == -1).sum())} sources and "
-                        f"{int((r == 1).sum())} sinks), so no unlabelled cell is left to balance the source "
-                        f"and sink vector. Leave some cells unlabelled, or use as many source cells as sink cells."
-                    )
-                return r
-            v = (0 - r.sum()) / (r.shape[0] - n)
-            r[~c.isin(ss)] = v
-            return r
-
-        def balance_tolerance(r):
-            return 1e-10 * max(1.0, float(np.abs(r).sum()))
-
-        def pseudo_inverse(lap, k, rseed, r):
-            random_state = np.random.RandomState(rseed)
-            # noinspection PyArgumentList
-            v0 = random_state.rand(lap.shape[0])
-            # TODO: add thread management here
-            logger.info(
-                "Calculating SVD of graph laplacian. This might take a while...",
+            if ss_vec is None:
+                raise ValueError(
+                    "Pseudotime scoring needs source or sink cells. Provide `source_sink_key` with `sources`, "
+                    "`sinks` or both, or provide a custom vector `ss_vec`."
+                )
+        elif ss_vec is not None:
+            logger.warning(
+                "Sources/sinks from `source_sink_key` will not be used because custom vector `ss_vec` is "
+                "provided"
             )
-            u, s, vt = svds(lap, k=k, which="SM", v0=v0)
-            # Because the order of singular values is not guaranteed
-            idx = np.argsort(s)
-            # The Laplacian of connected cells has exactly one zero singular value, and that one is left out
-            # below. The decomposition can return it as large as 1e-8. A second value at the level of
-            # rounding error would be divided by, and a smallest value above zero means that the zero one
-            # was not found. Both would give meaningless scores.
-            rounding_error = (
-                max(lap.shape) * np.finfo(s.dtype).eps * max(1.0, float(s.max()))
-            )
-            if s[idx[0]] > max(1e-8, rounding_error):
-                raise ValueError(
-                    f"The smallest singular value of the graph Laplacian is {s[idx[0]]:.3g}, but a value near "
-                    f"zero was expected. The decomposition did not find the smallest singular values, so "
-                    f"pseudotime cannot be calculated. Try another value of `n_singular_vals`."
-                )
-            if np.any(s[idx[1:]] <= rounding_error):
-                raise ValueError(
-                    f"{int((s <= rounding_error).sum())} singular values of the graph Laplacian are near "
-                    f"zero, but exactly one was expected for connected cells. Pseudotime cannot be calculated "
-                    f"from this graph."
-                )
-            # Extracting the second smallest values
-            s = s[idx][1:].T
-            s = 1 / s
-            u = u[:, idx][:, 1:]
-            vt = vt[idx, :][1:, :].T
-            # Computing matmul in an iterative way to save memory
-            n = u.shape[0]
-            # TODO: Use numba for this part
-            ilap = np.zeros(n)
-            for i in tqdmbar(range(n), desc="Calculating pseudotime"):
-                ilap[i] = (vt * u[i, :] * s * r).sum()
-            return ilap
+            source_sink_key = sources = sinks = None
 
         from_assay, cell_key, feat_key = self._get_latest_keys(
             from_assay, cell_key, feat_key
@@ -2041,115 +1976,21 @@ class GraphDataStore(BaseDataStore):
         if cell_idx.shape[0] != cell_idx.sum():
             graph = graph[cell_idx][:, cell_idx]
 
-        # Pseudotime is scored within one connected component: `scored` marks its cells among the selected ones
-        n_selected = graph.shape[0]
-        scored, component_sizes = largest_component(graph)
-        n_scored = int(scored.sum())
-        if n_scored == n_selected:
-            scored_cells = f"{n_scored} selected cells"
-        else:
-            scored_cells = f"{n_scored} cells in the largest connected component of the selected cells"
-            logger.warning(
-                f"The {n_selected} selected cells form {len(component_sizes)} connected components in the "
-                f"graph, with sizes: {describe_sizes(component_sizes)}. Pseudotime is scored on the largest "
-                f"component only. The other {n_selected - n_scored} selected cells get no pseudotime (NaN)."
-            )
-            graph = graph[scored][:, scored]
-        if n_scored < 4:
-            raise ValueError(
-                f"Pseudotime scoring needs at least 4 connected cells, but there are only {scored_cells}."
-            )
-        if n_singular_vals > n_scored - 1:
-            logger.warning(
-                f"Reducing `n_singular_vals` from {n_singular_vals} to {n_scored - 1}, because it has to be "
-                f"smaller than the number of scored cells ({n_scored})."
-            )
-            n_singular_vals = n_scored - 1
-
-        if source_sink_key is None:
-            if sources is not None or sinks is not None:
-                logger.warning(
-                    "Provide `sources` and `sinks` will not be used because `source_sink_key` has not been "
-                    "provided"
-                )
-        if ss_vec is None:
-            if source_sink_key is None:
-                logger.warning(
-                    "No source/sink info or custom source sink vector provided. The results might not be "
-                    "reflect true pseudotime."
-                )
-                ss_vec = np.ones(graph.shape[0])
-            else:
-                clusts = pd.Series(
-                    self.cells.fetch(source_sink_key, key=cell_key)[cell_idx][scored]
-                )
-                if sources is None:
-                    sources = []
-                else:
-                    if isinstance(sources, list) is False:
-                        raise ValueError(
-                            "ERROR: Parameter `sources` should be of 'list' type"
-                        )
-                if sinks is None:
-                    sinks = []
-                else:
-                    if isinstance(sinks, list) is False:
-                        raise ValueError(
-                            "ERROR: Parameter `sinks` should be of 'list' type"
-                        )
-                ss_vec = make_source_sink_vector(clusts, sources, sinks, scored_cells)
-        else:
-            if source_sink_key is not None:
-                logger.warning(
-                    "Sources/sinks from `source_sink_key` will not be because custom vector `ss_vec` is "
-                    "provided"
-                )
-            ss_vec = np.array(ss_vec, dtype=float).ravel()
-            if ss_vec.shape[0] != n_selected:
-                raise ValueError(
-                    f"ERROR: Size mismatch between `ss_vec` ({ss_vec.shape[0]}) and "
-                    f"graph ({n_selected})"
-                )
-            if not np.isfinite(ss_vec).all():
-                raise ValueError(
-                    "`ss_vec` holds NaN or infinite values. Each selected cell needs a finite value: negative "
-                    "for a source, positive for a sink."
-                )
-            if abs(ss_vec.sum()) > balance_tolerance(ss_vec):
-                raise ValueError(
-                    f"The values in `ss_vec` should sum to zero, but they sum to {ss_vec.sum():.6g}. A "
-                    f"deviation of up to {balance_tolerance(ss_vec):.3g} is accepted for these values."
-                )
-            if n_scored != n_selected:
-                ss_vec = ss_vec[scored]
-                if abs(ss_vec.sum()) > balance_tolerance(ss_vec):
-                    logger.warning(
-                        f"The values of `ss_vec` for the {scored_cells} sum to {ss_vec.sum():.6g}, not to "
-                        f"zero. Scoring continues, because the pseudo-inverse centers the vector."
-                    )
-            if ss_vec.min() == ss_vec.max():
-                raise ValueError(
-                    f"`ss_vec` has the same value ({ss_vec[0]:.6g}) for each of the {scored_cells}, so it "
-                    f"marks no source and no sink among them."
-                )
-
-        ss_vec = ss_vec.reshape(-1, 1)
-
-        ptime = pseudo_inverse(
-            laplacian(graph, inverse_degree(graph)),
-            n_singular_vals,
-            random_seed,
-            ss_vec,
+        ptime = compute_pseudotime(
+            graph,
+            method=method,
+            n_singular_vals=n_singular_vals,
+            source_sink=(
+                None
+                if source_sink_key is None
+                else self.cells.fetch(source_sink_key, key=subset_cell_key)
+            ),
+            sources=sources,
+            sinks=sinks,
+            ss_vec=ss_vec,
+            min_max_norm_ptime=min_max_norm_ptime,
+            random_seed=random_seed,
         )
-        if min_max_norm_ptime:
-            # noinspection PyArgumentList
-            ptime = ptime - ptime.min()
-            ptime = ptime / ptime.max()
-        if n_scored != n_selected:
-            scored_ptime = ptime
-            ptime = np.full(n_selected, np.nan)
-            ptime[scored] = scored_ptime
-
         self.cells.insert(
             self._col_renamer(from_assay, subset_cell_key, label),
             ptime,
