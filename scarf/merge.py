@@ -478,15 +478,9 @@ class AssayMerge:
             logger.warning("The number overlapping features is very low.")
 
     def _ref_order_feat_idx(self) -> List[np.ndarray]:
-        ret_val = []
-        for ids in self.featCollection:
-            ordered_ids = pl.DataFrame({"ids": list(ids.keys())})
-            # vals = self.mergedFeats.filter(pl.col("ids").is_in(list(ids.keys())))["idx"]
-            vals = ordered_ids.join(self.mergedFeats, on="ids", how="left")[
-                "idx"
-            ].to_numpy()
-            ret_val.append(np.array(vals))
-        return ret_val
+        """Returns, for each assay, the merged feature that each of its features goes to."""
+        id_to_idx = dict(zip(self.mergedFeats["ids"], self.mergedFeats["idx"]))
+        return [np.array([id_to_idx[x] for x in ids]) for ids in self.featCollection]
 
     def _ref_order_feat_idx_map(self) -> List[np.ndarray]:
         """Returns, for each assay, the merged feature that each of its features goes to.

@@ -769,3 +769,26 @@ def test_an_existing_assay_is_replaced_only_when_asked(
 
     merge(overwrite=True)
     np.testing.assert_array_equal(counts(), first * 10)
+
+
+def test_the_order_of_a_join_of_polars_does_not_matter(
+    tmp_path, open_datasets, monkeypatch
+):
+    """Polars does not promise the order of the rows that a join returns."""
+    import polars as pl
+
+    join = pl.DataFrame.join
+    monkeypatch.setattr(
+        pl.DataFrame, "join", lambda *args, **kwargs: join(*args, **kwargs).reverse()
+    )
+    datasets = [
+        make_dataset("a", 12, seed=1, RNA=["g3", "g1", "g2"]),
+        make_dataset("b", 7, seed=2, RNA=["g2", "g4", "g3"]),
+    ]
+    stores = open_datasets(datasets, assay_types={"RNA": "RNA"})
+    path = tmp_path / "merged.zarr"
+
+    merge_assays(path, stores, datasets, "RNA")
+
+    ids = ["g3", "g1", "g2", "g4"]
+    assert_merged_assay(path, datasets, "RNA", ids, [f"{x} name" for x in ids])
