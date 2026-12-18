@@ -756,6 +756,72 @@ def test_heatmap_is_drawn_when_cells_have_no_pseudotime(trajectory):
     np.testing.assert_allclose(bar, expected, rtol=0, atol=1e-9)
 
 
+def draw_heatmap(ds, modules):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    try:
+        ds.plot_pseudotime_heatmap(
+            from_assay="RNA",
+            cell_key="trajectory",
+            feat_key="I",
+            feature_cluster_key=modules,
+            pseudotime_key=TRAJECTORY_PTIME,
+            show_fig=False,
+        )
+    finally:
+        plt.close("all")
+
+
+@pytest.mark.parametrize("change", ["pseudotime", "settings"])
+def test_modules_of_an_earlier_aggregation_are_not_drawn(trajectory, change):
+    ds, _, ptime = trajectory
+    aggregate(ds, "trajectory", "modules")
+    own = np.arange(len(GENES)) % 2 + 1
+    ds.RNA.feats.insert("own_modules", own)
+    # Another set of modules from the same aggregated values
+    aggregate(ds, "trajectory", "second_modules", n_clusters=3)
+    for modules in ("modules", "second_modules", "own_modules"):
+        draw_heatmap(ds, modules)
+
+    if change == "pseudotime":
+        ds.cells.insert(
+            TRAJECTORY_PTIME, 1 - ptime[SELECTED], key="trajectory", overwrite=True
+        )
+        aggregate(ds, "trajectory", "new_modules")
+    else:
+        aggregate(ds, "trajectory", "new_modules", window_size=3)
+
+    for modules in ("modules", "second_modules"):
+        with pytest.raises(
+            ValueError, match=f"modules in `{modules}` were made before"
+        ):
+            draw_heatmap(ds, modules)
+    draw_heatmap(ds, "new_modules")
+    # A column of the user has no record of an aggregation.
+    draw_heatmap(ds, "own_modules")
+    aggregate(
+        ds,
+        "trajectory",
+        "modules",
+        **({"window_size": 3} if change == "settings" else {}),
+    )
+    draw_heatmap(ds, "modules")
+
+
+def test_modules_of_an_older_release_are_drawn(trajectory):
+    ds, _, _ = trajectory
+    aggregate(ds, "trajectory", "modules")
+    # Scarf 0.36.0 wrote the column without a record
+    modules = ds.RNA.feats.fetch_all("modules")
+    ds.RNA.feats.insert("modules", modules, fill_value=-1, overwrite=True)
+    assert "aggregation" not in ds.RNA.z["featureData/modules"].attrs
+
+    draw_heatmap(ds, "modules")
+
+
 def test_fewer_ordered_cells_than_two_windows_are_refused(trajectory):
     ds, _, _ = trajectory
     # 24 of the 36 selected cells have pseudotime. The rolling mean gives the first

@@ -614,7 +614,23 @@ class DataStore(MappingDatastore):
         assay.feats.insert(
             cluster_label, temp.astype(int), fill_value=-1, overwrite=True
         )
+        location = f"aggregated_{cell_key}_{feat_key}_{pseudotime_key}"
+        # What the modules were made from, for `plot_pseudotime_heatmap`
+        set_attrs(
+            assay.feats._get_array(cluster_label),
+            {"aggregation": self._aggregation_record(assay, location)},
+        )
         return None
+
+    @staticmethod
+    def _aggregation_record(assay: Assay, location: str) -> dict:
+        """Returns what the aggregated values at `location` were calculated from."""
+        attrs = assay.z[location].attrs
+        return {
+            "location": location,
+            "hashes": attrs["hashes"],
+            "params": attrs.get("params"),
+        }
 
     def get_markers(
         self,
@@ -2062,6 +2078,19 @@ class DataStore(MappingDatastore):
                     "ERROR: The values under one or more of these columns: `cell_key`, `feat_key` or/and "
                     "`pseudotime_key have been updated after running `run_pseudotime_aggregation`"
                 )
+
+        # Columns that the aggregation did not write, and those of older releases, have no record
+        made_from = assay.feats._get_array(feature_cluster_key).attrs.get("aggregation")
+        if (
+            made_from is not None
+            and made_from["location"] == location
+            and made_from != self._aggregation_record(assay, location)
+        ):
+            raise ValueError(
+                f"ERROR: The modules in `{feature_cluster_key}` were made before these cells were "
+                f"aggregated again. Run `run_pseudotime_aggregation` with "
+                f"cluster_label='{feature_cluster_key}' again, or plot the modules made last."
+            )
 
         da = daskarr.from_zarr(assay.z[location + "/data"], inline_array=True)
         feature_indices = assay.z[location + "/feature_indices"][:]
