@@ -2505,7 +2505,7 @@ requires-dist = [
     { name = "joblib" },
     { name = "kneed", marker = "extra == 'extra'" },
     { name = "leidenalg", marker = "extra == 'leiden'", specifier = "==0.10.2" },
-    { name = "loguru" },
+    { name = "loguru", specifier = ">=0.7,<0.9" },
     { name = "matplotlib", marker = "extra == 'extra'" },
     { name = "networkx", specifier = ">=3.4.2" },
     { name = "numba", specifier = ">=0.61.2" },

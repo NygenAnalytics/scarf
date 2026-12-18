@@ -28,7 +28,9 @@ dependencies = [
     "h5py>=3.3.0",
     "hnswlib==0.8.0",
     "joblib",
-    "loguru",
+    # Scarf sets the filter of loguru's own handler through private names, which
+    # tests/test_logging.py checked in loguru 0.7.0, 0.7.3 and 0.8.0.
+    "loguru>=0.7,<0.9",
     "networkx>=3.4.2",
     "numba>=0.61.2",
     "numcodecs>=0.16",
