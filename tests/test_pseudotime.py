@@ -353,6 +353,28 @@ def test_subset_with_a_cell_outside_the_cell_key_is_refused(tmp_path):
     )
 
 
+@pytest.mark.parametrize("subset", [None, "subset"])
+def test_a_graph_of_other_cells_is_refused_with_what_to_do(tmp_path, subset):
+    ds = store_with_graph(tmp_path / "ring.zarr", 12, ring_edges(np.arange(12)))
+    ds.cells.insert("cluster", np.arange(12) % 3)
+    # As `filter_cells` does after the graph is made
+    ds.cells.update_key(np.arange(12) > 2, "I")
+    ds.cells.insert("subset", np.arange(12) > 5)
+
+    with pytest.raises(
+        ValueError,
+        match="graph was made from 12 cells, and `I` now selects 9. Run `make_graph` again",
+    ):
+        score(
+            ds,
+            source_sink_key="cluster",
+            sources=[0],
+            sinks=[1],
+            subset_cell_key=subset,
+        )
+    assert "RNA_pseudotime" not in ds.cells.columns
+
+
 def connected_store(path):
     """A connected graph of 60 cells with unequal weights, and the columns its scoring reads."""
     cells = np.arange(60)

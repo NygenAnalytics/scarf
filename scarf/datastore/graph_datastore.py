@@ -1930,7 +1930,8 @@ class GraphDataStore(BaseDataStore):
             ValueError: If no source, sink or `ss_vec` is provided, or if sources or sinks are provided without
                         `source_sink_key`. If a label is both a source and a sink, or if no scored cell has it. If
                         all scored cells are sources or sinks, in unequal numbers. If `ss_vec` does not add up to 0,
-                        or has the same value for all scored cells. If the graph has negative weights, connects
+                        or has the same value for all scored cells. If the graph was made from another number
+                        of cells than `cell_key` selects now. If the graph has negative weights, connects
                         fewer than 4 of the selected cells, or joins parts of them only by links too weak for an
                         accurate solution. If `n_singular_vals` is less than 2. If `n_singular_vals` or `random_seed`
                         is provided without method='truncated'.
@@ -1975,6 +1976,11 @@ class GraphDataStore(BaseDataStore):
             symmetric=True,
             upper_only=False,
         )
+        if graph.shape[0] != cell_idx.shape[0]:
+            raise ValueError(
+                f"The graph was made from {graph.shape[0]} cells, and `{cell_key}` now selects "
+                f"{cell_idx.shape[0]}. Run `make_graph` again for these cells."
+            )
         if cell_idx.shape[0] != cell_idx.sum():
             graph = graph[cell_idx][:, cell_idx]
 
