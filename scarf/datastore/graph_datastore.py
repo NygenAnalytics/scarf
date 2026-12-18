@@ -425,7 +425,53 @@ class GraphDataStore(BaseDataStore):
         reduction_loc = self.zw[normed_loc].attrs["latest_reduction"]
         ann_loc = self.zw[reduction_loc].attrs["latest_ann"]
         knn_loc = self.zw[ann_loc].attrs["latest_knn"]
-        return self.zw[knn_loc].attrs["latest_graph"]
+        graph_loc = self.zw[knn_loc].attrs["latest_graph"]
+        self._check_cells_of_graph(graph_loc, cell_key)
+        return graph_loc
+
+    def _check_cells_of_graph(self, loc: str, cell_key: str) -> None:
+        """Raises ValueError when a graph was made from other cells than `cell_key` selects now.
+
+        A graph that Scarf 0.36.0 or earlier made records its cells together with its features. When that record
+        no longer fits and the number of cells does, either can have changed, and a warning says so.
+
+        Args:
+            loc: Location of a KNN graph, of a graph below it or of an integrated graph.
+            cell_key: Cell key whose cells the graph is used for.
+        """
+        cell_idx = self.cells.active_index(cell_key)
+        if loc.startswith(f"{self._integratedGraphsLoc}/"):
+            made_from, remake = self.zw[loc].attrs, "`integrate_assays`"
+            n_cells = made_from["n_cells"]
+        else:
+            levels = loc.split("/")
+            made_from, remake = self.zw["/".join(levels[:2])].attrs, "`make_graph`"
+            n_cells = self.zw["/".join(levels[:5])]["indices"].shape[0]
+        if n_cells != len(cell_idx):
+            now = len(cell_idx)
+        elif made_from.get("cells_hash", hash(tuple(cell_idx))) != hash(tuple(cell_idx)):
+            now = "other cells"
+        else:
+            if "cells_hash" not in made_from and "subset_hash" in made_from:
+                assay = self._get_assay(levels[0])
+                feat_key = levels[1].removeprefix(f"normed__{cell_key}__")
+                feat_key = feat_key if feat_key == "I" else f"{cell_key}__{feat_key}"
+                if (
+                    feat_key not in assay.feats.columns
+                    or assay._create_subset_hash(
+                        cell_idx, assay.feats.active_index(feat_key)
+                    )
+                    != made_from["subset_hash"]
+                ):
+                    logger.warning(
+                        f"The cells of `{cell_key}` or the features of `{feat_key}` have changed since the graph "
+                        f"was made. Run `make_graph` again if the cells have."
+                    )
+            return
+        raise ValueError(
+            f"The graph was made from {n_cells} cells, and `{cell_key}` now selects {now}. "
+            f"Run {remake} again for these cells."
+        )
 
     def _get_latest_knn_loc(self, from_assay: str = None) -> str:
         """Convenience function to identify location of the latest KNN graph in
@@ -451,6 +497,7 @@ class GraphDataStore(BaseDataStore):
         latest_ann = self.zw[reduction_loc].attrs["latest_ann"]
         ann_loc = self.zw[latest_ann]
         latest_knn = ann_loc.attrs["latest_knn"]
+        self._check_cells_of_graph(latest_knn, latest_cell_key)
         return latest_knn
 
     @staticmethod
@@ -1142,6 +1189,8 @@ class GraphDataStore(BaseDataStore):
 
         if graph_loc is None:
             graph_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
+        elif graph_loc in self.zw:
+            self._check_cells_of_graph(graph_loc, cell_key)
         if graph_loc not in self.zw:
             raise ValueError(
                 f"{graph_loc} not found in zarr location. "
@@ -1577,6 +1626,7 @@ class GraphDataStore(BaseDataStore):
                 raise KeyError(
                     f"ERROR: An integrated graph with label: {integrated_graph} does not exist"
                 )
+            self._check_cells_of_graph(graph_loc, cell_key)
 
         dendrogram_loc = f"{graph_loc}/dendrogram"
         # tuple are changed to list when saved as zarr attrs
@@ -1930,8 +1980,8 @@ class GraphDataStore(BaseDataStore):
             ValueError: If no source, sink or `ss_vec` is provided, or if sources or sinks are provided without
                         `source_sink_key`. If a label is both a source and a sink, or if no scored cell has it. If
                         all scored cells are sources or sinks, in unequal numbers. If `ss_vec` does not add up to 0,
-                        or has the same value for all scored cells. If the graph was made from another number
-                        of cells than `cell_key` selects now. If the graph has negative weights, connects
+                        or has the same value for all scored cells. If the graph was made from other cells than
+                        `cell_key` selects now. If the graph has negative weights, connects
                         fewer than 4 of the selected cells, or joins parts of them only by links too weak for an
                         accurate solution. If `n_singular_vals` is less than 2. If `n_singular_vals` or `random_seed`
                         is provided without method='truncated'.
@@ -1976,11 +2026,6 @@ class GraphDataStore(BaseDataStore):
             symmetric=True,
             upper_only=False,
         )
-        if graph.shape[0] != cell_idx.shape[0]:
-            raise ValueError(
-                f"The graph was made from {graph.shape[0]} cells, and `{cell_key}` now selects "
-                f"{cell_idx.shape[0]}. Run `make_graph` again for these cells."
-            )
         if cell_idx.shape[0] != cell_idx.sum():
             graph = graph[cell_idx][:, cell_idx]
 
@@ -2086,6 +2131,16 @@ class GraphDataStore(BaseDataStore):
                 f"Method {method} not supported, choose one of these: 'snn', 'wnn'"
             )
 
+        cells_hashes = {
+            hash(tuple(self.cells.active_index(self._get_latest_cell_key(x))))
+            for x in assays
+        }
+        if len(cells_hashes) > 1:
+            raise ValueError(
+                "ERROR: The latest graphs of the assays were made from different cells. Run `make_graph` "
+                "for each assay with cell keys that select the same cells"
+            )
+
         n_cells = merged_graph.shape[0]
         n_neighbors = int(merged_graph.size / n_cells)
 
@@ -2095,7 +2150,14 @@ class GraphDataStore(BaseDataStore):
         if label in self.zw[ig_loc]:
             del self.zw[f"{ig_loc}/{label}"]
         store = self.zw.create_group(f"{ig_loc}/{label}")
-        set_attrs(store, {"n_cells": n_cells, "n_neighbors": n_neighbors})
+        set_attrs(
+            store,
+            {
+                "n_cells": n_cells,
+                "n_neighbors": n_neighbors,
+                "cells_hash": cells_hashes.pop(),
+            },
+        )
 
         zge = create_zarr_dataset(
             store,

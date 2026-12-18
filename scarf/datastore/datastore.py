@@ -2199,6 +2199,7 @@ class DataStore(MappingDatastore):
 
         # The graph holds the cells of the cell key that its location names
         cell_key = self._knn_loc_levels(knn_loc)[1].split("__", 2)[1]
+        self._check_cells_of_graph(knn_loc, cell_key)
         knn = self.zw[knn_loc]
 
         distances = knn["distances"]

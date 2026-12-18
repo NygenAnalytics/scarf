@@ -304,7 +304,11 @@ def test_an_integrated_graph_records_its_cells_and_neighbours(
     ds.integrate_assays(["RNA", "ADT"], label="both")
 
     stored = load_zarr(str(path), "r")[f"{ds._integratedGraphsLoc}/both"]
-    assert dict(stored.attrs) == {"n_cells": N_CELLS, "n_neighbors": 5}
+    assert dict(stored.attrs) == {
+        "n_cells": N_CELLS,
+        "n_neighbors": 5,
+        "cells_hash": hash(tuple(range(N_CELLS))),
+    }
     assert type(stored.attrs["n_cells"]) is int
 
 

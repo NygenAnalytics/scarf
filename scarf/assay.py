@@ -733,6 +733,8 @@ class Assay:
             feat_key = cell_key + "__" + feat_key
         cell_idx, feat_idx = self._get_cell_feat_idx(cell_key, feat_key)
         subset_hash = self._create_subset_hash(cell_idx, feat_idx)
+        # `GraphDataStore._check_cells_of_graph` compares it when a graph is used
+        cells_hash = hash(tuple(cell_idx))
         subset_params = {
             "log_transform": log_transform,
             "renormalize_subset": renormalize_subset,
@@ -745,6 +747,9 @@ class Assay:
                 logger.info(
                     f"Using existing normalized data with cell key {cell_key} and feat key {feat_key}"
                 )
+                if "cells_hash" not in self.z[location].attrs:
+                    # Saved by Scarf 0.36.0 or earlier
+                    set_attrs(self.z[location], {"cells_hash": cells_hash})
                 if update_keys:
                     set_attrs(
                         self.z,
@@ -768,7 +773,11 @@ class Assay:
         dask_to_zarr(vals, self.z, location + "/data", batch_size, self.nthreads)
         set_attrs(
             self.z[location],
-            {"subset_hash": subset_hash, "subset_params": subset_params},
+            {
+                "subset_hash": subset_hash,
+                "subset_params": subset_params,
+                "cells_hash": cells_hash,
+            },
         )
         if update_keys:
             set_attrs(

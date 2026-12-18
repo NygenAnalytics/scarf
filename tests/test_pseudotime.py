@@ -363,7 +363,7 @@ def test_a_graph_of_other_cells_is_refused_with_what_to_do(tmp_path, subset):
 
     with pytest.raises(
         ValueError,
-        match="graph was made from 12 cells, and `I` now selects 9. Run `make_graph` again",
+        match="graph was made from 12 cells, and `I` now selects 9. Run .* again",
     ):
         score(
             ds,
