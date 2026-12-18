@@ -875,7 +875,8 @@ class DataStore(MappingDatastore):
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
             group_key: This is mandatory parameter. Name of the column in feature metadata table to be used for
                        grouping features.
-            assay_label: This is mandatory parameter. A name for the new assay.
+            assay_label: This is mandatory parameter. A name for the new assay. An assay that this method added under
+                         the same name is replaced.
             exclude_values: These groups/clusters will be ignored and not added to new assay. By default, it is set to
                             [-1], this means that all the features that have the group identity of -1 are not used.
 
@@ -897,6 +898,18 @@ class DataStore(MappingDatastore):
             )
 
         assay = self._get_assay(from_assay)
+        assay_label = member_name(assay_label, "assay_label")
+        if assay_label in self.zw:
+            # The ids of a grouped assay's features tell it from the others.
+            grouped = assay_label in self.assay_names and all(
+                str(x).startswith("group_")
+                for x in self._get_assay(assay_label).feats.fetch_all("ids")
+            )
+            if not grouped or assay_label == assay.name:
+                raise ValueError(
+                    f"ERROR: `{assay_label}` already exists, and the grouped assay would replace it. "
+                    f"Please choose another `assay_label`"
+                )
         groups = assay.feats.fetch_all(group_key)
         if exclude_values is None:
             exclude_values = [-1]

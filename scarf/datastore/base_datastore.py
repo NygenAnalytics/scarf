@@ -246,6 +246,9 @@ class BaseDataStore:
         if custom_assay_types is None:
             custom_assay_types = {}
         for i in self.assay_names:
+            if i not in custom_assay_types and isinstance(getattr(self, i, None), Assay):
+                # Loaded before, with settings that the user may have changed since
+                continue
             if i in custom_assay_types:
                 if custom_assay_types[i] in preset_assay_types:
                     assay = preset_assay_types[custom_assay_types[i]]
