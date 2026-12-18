@@ -47,6 +47,104 @@ class GraphDataStore(BaseDataStore):
         root = getattr(self.zw.store, "root", None)
         return None if root is None else os.path.join(root, ann_loc, "ann_idx")
 
+    def _load_ann_index(
+        self,
+        ann_loc: str,
+        ann_metric: str,
+        dims: int,
+        ann_index_fetcher: Optional[Callable] = None,
+    ):
+        """Returns the ANN index saved for `ann_loc`, or None with a warning when its file is not found."""
+        if ann_index_fetcher is None:
+            ann_index_fn = self._ann_index_path(ann_loc)
+            if ann_index_fn is None:
+                logger.warning(
+                    f"No custom `ann_index_fetcher` provided and zarr path is not local"
+                )
+        else:
+            # noinspection PyBroadException
+            try:
+                ann_index_fn = ann_index_fetcher(ann_loc)
+            except:
+                ann_index_fn = None
+                logger.warning(f"Custom `ann_index_fetcher` failed")
+        if ann_index_fn is None or os.path.exists(ann_index_fn) is False:
+            logger.warning(f"Ann index file expected but could not be found")
+            return None
+        import hnswlib
+
+        ann_idx = hnswlib.Index(space=ann_metric, dim=dims)
+        ann_idx.load_index(ann_index_fn)
+        # TODO: check if ANN is index is trained with expected number of cells.
+        logger.info(f"Using existing ANN index")
+        return ann_idx
+
+    def _stored_ann_stream(
+        self,
+        knn_loc: str,
+        corrected: bool = True,
+        ann_index_fetcher: Optional[Callable] = None,
+    ):
+        """Returns an `AnnStream` with the reduction and the ANN index of a KNN graph as they are stored, and stores nothing.
+
+        Args:
+            knn_loc: Location of the KNN graph.
+            corrected: Whether the index holds the values that Harmony corrected, when the graph was made from them.
+                       If False, an index of the uncorrected values is made in memory instead, for cells that Harmony
+                       did not correct.
+            ann_index_fetcher: Same as in `make_graph`.
+        """
+        from ..ann import AnnStream
+
+        levels = self._knn_loc_levels(knn_loc)
+        normed = self.zw["/".join(levels[:2])]
+        reduction_loc, ann_loc = "/".join(levels[:3]), "/".join(levels[:4])
+        reduction = self.zw[reduction_loc]
+        method, dims = levels[2].split("__")[1:3]
+        ann_metric, ann_efc, ann_ef, ann_m, rand_state = levels[3].split("__")[1:]
+        data = from_zarr(normed["data"], inline_array=True)
+        harmonized = bool(self.zw[ann_loc].attrs.get("isHarmonized"))
+        ann_idx = None
+        if corrected or not harmonized:
+            ann_idx = self._load_ann_index(
+                ann_loc,
+                ann_metric,
+                int(dims) if int(dims) > 0 else data.shape[1],
+                ann_index_fetcher,
+            )
+        return AnnStream(
+            data=data,
+            k=int(levels[4].split("__")[1]),
+            n_cluster=2,
+            reduction_method=method,
+            dims=int(dims),
+            loadings=reduction["reduction"][:] if "reduction" in reduction else None,
+            use_for_pca=np.ones(data.shape[0], dtype=bool),
+            mu=normed["mu"][:] if method == "pca" else None,
+            sigma=normed["sigma"][:] if method == "pca" else None,
+            ann_metric=ann_metric,
+            ann_efc=int(ann_efc),
+            ann_ef=int(ann_ef),
+            ann_m=int(ann_m),
+            nthreads=self.nthreads,
+            ann_parallel=False,
+            rand_state=int(rand_state),
+            do_kmeans_fit=False,
+            disable_scaling=(
+                self._stored_reduction_params(reduction_loc, method).get("feat_scaling")
+                is False
+            ),
+            ann_idx=ann_idx,
+            lsi_skip_first=False,
+            lsi_params={},
+            harmonize=harmonized and corrected,
+            harmonized_data=(
+                from_zarr(reduction["harmonizedData"], inline_array=True)
+                if harmonized and corrected
+                else None
+            ),
+        )
+
     @staticmethod
     def _choose_reduction_method(assay: Assay, reduction_method: str) -> str:
         """This is a convenience function to determine the linear dimension
@@ -422,10 +520,16 @@ class GraphDataStore(BaseDataStore):
             Path of graph in the Zarr hierarchy
         """
         normed_loc = f"{from_assay}/normed__{cell_key}__{feat_key}"
-        reduction_loc = self.zw[normed_loc].attrs["latest_reduction"]
-        ann_loc = self.zw[reduction_loc].attrs["latest_ann"]
-        knn_loc = self.zw[ann_loc].attrs["latest_knn"]
-        graph_loc = self.zw[knn_loc].attrs["latest_graph"]
+        try:
+            reduction_loc = self.zw[normed_loc].attrs["latest_reduction"]
+            ann_loc = self.zw[reduction_loc].attrs["latest_ann"]
+            knn_loc = self.zw[ann_loc].attrs["latest_knn"]
+            graph_loc = self.zw[knn_loc].attrs["latest_graph"]
+        except KeyError as error:
+            raise KeyError(
+                f"There is no graph of assay '{from_assay}' for cell key '{cell_key}' and feature key "
+                f"'{feat_key}'. Run `make_graph` first"
+            ) from error
         self._check_cells_of_graph(graph_loc, cell_key)
         return graph_loc
 
@@ -983,29 +1087,12 @@ class GraphDataStore(BaseDataStore):
             if reset_ann:
                 del self.zw[ann_loc]
             else:
-                if ann_index_fetcher is None:
-                    ann_index_fn = self._ann_index_path(ann_loc)
-                    if ann_index_fn is None:
-                        logger.warning(
-                            f"No custom `ann_index_fetcher` provided and zarr path is not local"
-                        )
-                else:
-                    # noinspection PyBroadException
-                    try:
-                        ann_index_fn = ann_index_fetcher(ann_loc)
-                    except:
-                        ann_index_fn = None
-                        logger.warning(f"Custom `ann_index_fetcher` failed")
-                if ann_index_fn is None or os.path.exists(ann_index_fn) is False:
-                    logger.warning(f"Ann index file expected but could not be found")
-                else:
-                    import hnswlib
-
-                    temp = dims if dims > 0 else data.shape[1]
-                    ann_idx = hnswlib.Index(space=ann_metric, dim=temp)
-                    ann_idx.load_index(ann_index_fn)
-                    # TODO: check if ANN is index is trained with expected number of cells.
-                    logger.info(f"Using existing ANN index")
+                ann_idx = self._load_ann_index(
+                    ann_loc,
+                    ann_metric,
+                    dims if dims > 0 else data.shape[1],
+                    ann_index_fetcher,
+                )
 
         if kmeans_loc in self.zw:
             fit_kmeans = False
@@ -2086,20 +2173,19 @@ class GraphDataStore(BaseDataStore):
                 symmetric=False,
                 upper_only=False,
             ).tocsr()
-            ao = self.make_graph(
-                from_assay=assay_name,
-                feat_key=self._get_latest_feat_key(assay_name),
-                return_ann_object=True,
-                update_keys=False,
-            )
-            if ao.loadings is None:
+            levels = self._knn_loc_levels(self._get_latest_knn_loc(assay_name))
+            reduction = self.zw["/".join(levels[:3])]
+            if self.zw["/".join(levels[:4])].attrs.get("isHarmonized"):
+                # The values that the neighbours in the graph were found with
+                return g, reduction["harmonizedData"][:]
+            data = from_zarr(self.zw["/".join(levels[:2])]["data"], inline_array=True)
+            if "reduction" not in reduction:
                 logger.warning(
                     f"No dimension reduction was user for {assay_name} data. "
                     f"Memory consumption will be high."
                 )
-                return g, ao.data.compute()
-            else:
-                return g, ao.data.dot(ao.loadings).compute()
+                return g, data.compute()
+            return g, data.dot(reduction["reduction"][:]).compute()
 
         if method == "snn":
             merged_graph = []

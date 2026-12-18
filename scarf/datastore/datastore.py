@@ -2291,49 +2291,9 @@ class DataStore(MappingDatastore):
         levels = self._knn_loc_levels(knn_loc)
         from_assay = levels[0]
         normed_loc = f"{from_assay}/{levels[1]}"
-        reduction_loc = f"{normed_loc}/{levels[2]}"
-        ann_loc = f"{reduction_loc}/{levels[3]}"
-        cell_key, feat_key = levels[1].split("__", 2)[1:]
-        reduction_method, dims, pca_cell_key = levels[2].split("__", 3)[1:]
-        ann_metric, ann_efc, ann_ef, ann_m, rand_state = levels[3].split("__")[1:]
-        k = levels[4].split("__")[1]
-
-        isHarmonized = self.zw[ann_loc].attrs["isHarmonized"]
-
-        batches = None
-        if isHarmonized:
-            batches = self.zw[reduction_loc + "/harmonizedData"].attrs["batches"]
-
-        # make_graph marks the graph it returns as the latest one of its feature
-        # key. Scoring a graph should not change which graph later steps use.
-        latest = [
-            (loc, name, self.zw[loc].attrs[name])
-            for loc, name in (
-                (normed_loc, "latest_reduction"),
-                (reduction_loc, "latest_ann"),
-                (ann_loc, "latest_knn"),
-            )
-        ]
-        ann_obj = self.make_graph(
-            from_assay=from_assay,
-            cell_key=cell_key,
-            feat_key=feat_key,
-            pca_cell_key=pca_cell_key,
-            reduction_method=reduction_method,
-            dims=int(dims),
-            k=int(k),
-            ann_metric=ann_metric,
-            ann_efc=int(ann_efc),
-            ann_ef=int(ann_ef),
-            ann_m=int(ann_m),
-            rand_state=int(rand_state),
-            update_keys=False,
-            return_ann_object=True,
-            harmonize=isHarmonized,
-            batch_columns=batches,
-        )
-        for loc, name, value in latest:
-            set_attrs(self.zw[loc], {name: value})
+        cell_key = levels[1].split("__", 2)[1]
+        self._check_cells_of_graph(knn_loc, cell_key)
+        ann_obj = self._stored_ann_stream(knn_loc)
 
         hvg_data = self.z[normed_loc + "/data"]
         return silhouette_scoring(

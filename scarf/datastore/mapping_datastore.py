@@ -110,6 +110,8 @@ class MappingDatastore(GraphDataStore):
                 f"ERROR: `target_feat_key` cannot be sample as `feat_key`: {feat_key}"
             )
 
+        knn_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
+        knn_loc = knn_loc.rsplit("/", 1)[0]
         feat_idx = align_features(
             source_assay,
             target_assay,
@@ -133,8 +135,13 @@ class MappingDatastore(GraphDataStore):
             source_assay.feats.insert(
                 cell_key + "__" + ann_feat_key, a, fill_value=False, overwrite=True
             )
-        graph_settings: Dict = {}
-        if ann_feat_key != feat_key:
+        if ann_feat_key == feat_key:
+            # The target cells are not corrected by Harmony, so they are looked up among
+            # the uncorrected reference cells, also when the graph holds corrected ones.
+            ann_obj = self._stored_ann_stream(
+                knn_loc, corrected=False, ann_index_fetcher=ann_index_fetcher
+            )
+        else:
             # The graph of the common features is made with the settings of the
             # reference graph. The target is normalized with those settings too.
             (
@@ -152,7 +159,12 @@ class MappingDatastore(GraphDataStore):
                 n_centroids,
                 local_connectivity,
                 bandwidth,
-            ) = self._set_graph_params(from_assay, cell_key, feat_key)
+            ) = self._set_graph_params(
+                from_assay,
+                cell_key,
+                feat_key,
+                reduction_method=self._knn_loc_levels(knn_loc)[2].split("__")[1],
+            )
             reduction_loc = (
                 f"{from_assay}/normed__{cell_key}__{feat_key}/"
                 f"reduction__{reduction_method}__{dims}__{pca_cell_key}"
@@ -180,16 +192,16 @@ class MappingDatastore(GraphDataStore):
                     self._stored_reduction_params(reduction_loc, reduction_method) or {}
                 ),
             )
-        ann_obj = self.make_graph(
-            from_assay=from_assay,
-            cell_key=cell_key,
-            feat_key=ann_feat_key,
-            return_ann_object=True,
-            update_keys=False,
-            ann_index_fetcher=ann_index_fetcher,
-            ann_index_saver=ann_index_saver,
-            **graph_settings,
-        )
+            ann_obj = self.make_graph(
+                from_assay=from_assay,
+                cell_key=cell_key,
+                feat_key=ann_feat_key,
+                return_ann_object=True,
+                update_keys=False,
+                ann_index_fetcher=ann_index_fetcher,
+                ann_index_saver=ann_index_saver,
+                **graph_settings,
+            )
         if save_k > ann_obj.k:
             logger.warning(f"`save_k` was decreased to {ann_obj.k}")
             save_k = ann_obj.k
