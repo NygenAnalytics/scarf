@@ -924,9 +924,10 @@ class DataStore(MappingDatastore):
         assay_label = member_name(assay_label, "assay_label")
         if assay_label in self.zw:
             # The ids of a grouped assay's features tell it from the others.
+            # They are read from the store, as another DataStore object can have added it.
             grouped = assay_label in self.assay_names and all(
                 str(x).startswith("group_")
-                for x in self._get_assay(assay_label).feats.fetch_all("ids")
+                for x in self.zw[f"{assay_label}/featureData/ids"][:]
             )
             if not grouped or assay_label == assay.name:
                 raise ValueError(

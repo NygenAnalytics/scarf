@@ -136,3 +136,16 @@ def test_a_replaced_assay_is_normalized_by_its_own_totals(reopen, bed):
     assert "Scores_percentRibo" not in ds.cells.columns
     normed = ds.Scores.normed(np.arange(N_CELLS), np.arange(2)).compute()
     np.testing.assert_allclose(normed, ds.Scores.sf * counts / total[:, None])
+
+
+def test_an_assay_that_another_session_added_is_replaced(reopen, bed):
+    ds, other = reopen(), reopen()
+    ds.add_melded_assay(external_bed_fn=bed(), assay_label="Scores")
+
+    other.add_melded_assay(external_bed_fn=bed(GENES[:2]), assay_label="Scores")
+
+    assert other.Scores.feats.fetch_all("ids").tolist() == GENES[:2]
+    counts = other.Scores.rawData.compute()
+    np.testing.assert_allclose(
+        other.cells.fetch_all("Scores_nCounts"), counts.sum(axis=1)
+    )

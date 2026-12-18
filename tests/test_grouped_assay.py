@@ -107,3 +107,18 @@ def test_a_replaced_assay_gets_the_totals_of_its_own_counts(ds):
 
     assert_totals_of(ds, "MODULES")
     assert not np.allclose(ds.cells.fetch_all("MODULES_nCounts"), before)
+
+
+def test_an_assay_that_another_session_added_is_replaced(ds, store, load_datastore):
+    other = load_datastore(store)
+    ds.add_grouped_assay(group_key="module", assay_label="MODULES")
+    other.RNA.feats.insert("parts", np.arange(8) % 3)
+
+    other.add_grouped_assay(group_key="parts", assay_label="MODULES")
+
+    assert other.MODULES.feats.fetch_all("ids").tolist() == [
+        "group_0",
+        "group_1",
+        "group_2",
+    ]
+    assert_totals_of(other, "MODULES")
