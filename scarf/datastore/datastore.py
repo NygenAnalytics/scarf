@@ -1740,6 +1740,59 @@ class DataStore(MappingDatastore):
                 scatter_kwargs,
             )
 
+    def _save_cluster_tree(
+        self, subgraph, labels: np.ndarray, made_from: str, location: str
+    ) -> None:
+        """Stores a tree of clusters for later calls of `plot_cluster_tree`.
+
+        Args:
+            subgraph: The tree, as `CoalesceTree` returns it.
+            labels: The labels of the clusters, sorted.
+            made_from: Record of the dendrogram and the clusters that the tree was made from.
+            location: The group to store the tree in.
+        """
+        from networkx import to_pandas_edgelist
+
+        edge_list = to_pandas_edgelist(subgraph).values
+        self._new_result(location)
+        store = create_zarr_dataset(
+            self.zw, location + "/edgelist", (100000,), "u8", edge_list.shape
+        )
+        store[:] = edge_list
+        node_list = []
+        partition_id_list = []
+        for i in subgraph.nodes():
+            d = subgraph.nodes[i]
+            # The place of the label, as text would not give back its type
+            p = (
+                np.searchsorted(labels, d["partition_id"])
+                if "partition_id" in d
+                else -1
+            )
+            node_list.append((i, d["nleaves"]))
+            partition_id_list.append(str(p))
+
+        node_list = np.array(node_list)
+        store = create_zarr_dataset(
+            self.zw,
+            location + "/nodelist",
+            (100000,),
+            node_list.dtype,
+            node_list.shape,
+        )
+        store[:] = node_list
+
+        store = create_zarr_dataset(
+            self.zw,
+            location + "/partition_id",
+            (100000,),
+            str,
+            (len(partition_id_list),),
+        )
+        store[:] = partition_id_list
+        set_attrs(self.zw[location], {"made_from": made_from})
+        self._finish_result(location)
+
     def plot_cluster_tree(
         self,
         from_assay: Optional[str] = None,
@@ -1838,7 +1891,7 @@ class DataStore(MappingDatastore):
             None
         """
 
-        from networkx import DiGraph, to_pandas_edgelist
+        from networkx import DiGraph
 
         from ..dendrogram import CoalesceTree, make_digraph
         from ..plots import plot_cluster_hierarchy
@@ -1877,45 +1930,8 @@ class DataStore(MappingDatastore):
                     subgraph.nodes[node]["partition_id"] = labels[int(j)]
         else:
             subgraph = CoalesceTree(make_digraph(dendrogram), clusts)
-            edge_list = to_pandas_edgelist(subgraph).values
-            self._new_result(coalesced_loc)
-            store = create_zarr_dataset(
-                self.zw, coalesced_loc + "/edgelist", (100000,), "u8", edge_list.shape
-            )
-            store[:] = edge_list
-            node_list = []
-            partition_id_list = []
-            for i in subgraph.nodes():
-                d = subgraph.nodes[i]
-                # The place of the label, as text would not give back its type
-                p = (
-                    np.searchsorted(labels, d["partition_id"])
-                    if "partition_id" in d
-                    else -1
-                )
-                node_list.append((i, d["nleaves"]))
-                partition_id_list.append(str(p))
-
-            node_list = np.array(node_list)
-            store = create_zarr_dataset(
-                self.zw,
-                coalesced_loc + "/nodelist",
-                (100000,),
-                node_list.dtype,
-                node_list.shape,
-            )
-            store[:] = node_list
-
-            store = create_zarr_dataset(
-                self.zw,
-                coalesced_loc + "/partition_id",
-                (100000,),
-                str,
-                (len(partition_id_list),),
-            )
-            store[:] = partition_id_list
-            set_attrs(self.zw[coalesced_loc], {"made_from": made_from})
-            self._finish_result(coalesced_loc)
+            if not self.zw.read_only:
+                self._save_cluster_tree(subgraph, labels, made_from, coalesced_loc)
 
         if fill_by_value is not None:
             color_values = self.get_cell_vals(

@@ -119,3 +119,26 @@ def test_a_tree_of_an_older_release_is_made_again(ds, drawn):
     ds.plot_cluster_tree(cluster_key="RNA_cluster", show_fig=False)
 
     assert described(drawn[0]) == described(drawn[1])
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_a_tree_is_drawn_in_a_store_that_is_read_only(
+    ds, drawn, load_datastore, stored
+):
+    path = ds.z.store.root
+    ds.plot_cluster_tree(cluster_key="RNA_cluster", show_fig=False)
+    (name,) = [x for x, _ in ds.z.members(max_depth=None) if x.endswith("_coalesced_4")]
+    if not stored:
+        # A tree of Scarf 0.36.0, which has no record
+        attrs = dict(ds.z[name].attrs)
+        del attrs["made_from"], attrs["finished"]
+        ds.z[name].attrs.put(attrs)
+    files = {p: p.stat().st_mtime_ns for p in path.rglob("*")}
+
+    reader = load_datastore(path, zarr_mode="r")
+    for _ in range(2):
+        reader.plot_cluster_tree(cluster_key="RNA_cluster", show_fig=False)
+
+    first, *again = [described(x) for x in drawn]
+    assert again == [first, first]
+    assert {p: p.stat().st_mtime_ns for p in path.rglob("*")} == files
