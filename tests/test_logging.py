@@ -460,3 +460,26 @@ def test_set_verbosity_installs_a_handler_when_its_old_one_is_gone(monkeypatch):
         utils.logger.remove(utils._handler_id)
         monkeypatch.setattr(utils, "_handler_id", original)
         utils.set_verbosity(level)
+
+
+def test_a_stdout_that_can_only_write_gets_the_messages(monkeypatch, capsys):
+    from scarf import utils
+
+    class Output:
+        written: list[str] = []
+
+        def write(self, text):
+            self.written.append(text)
+
+    level = utils._log_level
+    utils.set_verbosity("INFO")
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr("sys.stdout", Output())
+            utils.logger.warning("a message for a stream without flush")
+    finally:
+        utils.set_verbosity(level)
+
+    assert sum("without flush" in x for x in Output.written) == 1
+    # Loguru reports there when a handler fails
+    assert capsys.readouterr().err == ""

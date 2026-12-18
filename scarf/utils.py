@@ -73,7 +73,9 @@ def _print_on_stdout(message: str) -> None:
     """Writes to the `sys.stdout` of the moment, which a notebook cell can redirect."""
     if sys.stdout is not None:
         sys.stdout.write(message)
-        sys.stdout.flush()
+        # Some replacements of sys.stdout can only write, and loguru's own sinks allow for them too
+        if callable(getattr(sys.stdout, "flush", None)):
+            sys.stdout.flush()
 
 
 def _install_handler(level: str, sink: Any) -> None:
