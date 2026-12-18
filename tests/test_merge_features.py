@@ -731,3 +731,41 @@ def test_other_cells_are_not_merged_into_an_existing_file(
     assert {p: p.read_bytes() for p in path.rglob("*") if p.is_file()} == before
     merge("abc", "ADT")
     assert zarr.open(str(path), mode="r")["ADT/counts"].shape == (18, 2)
+
+
+@pytest.mark.parametrize("workspace", [None, "ws"])
+def test_an_existing_assay_is_replaced_only_when_asked(
+    tmp_path, open_datasets, workspace
+):
+    datasets = [make_dataset(name, 6, 1, RNA=["g1", "g2"]) for name in "ab"]
+    stores = open_datasets(datasets)
+    path = tmp_path / "merged.zarr"
+
+    def merge(**kwargs):
+        scarf.AssayMerge(
+            zarr_path=str(path),
+            assays=[ds.RNA for ds in stores],
+            names=["a", "b"],
+            merge_assay_name="RNA",
+            chunk_size=CHUNKS,
+            out_workspace=workspace,
+            **kwargs,
+        ).dump(nthreads=1)
+
+    def counts():
+        location = "RNA/counts" if workspace is None else "matrices/RNA/counts"
+        return zarr.open(str(path), mode="r")[location][:]
+
+    merge()
+    first = counts()
+    assert first.sum() > 0
+    # Other counts in the same cells
+    for ds in stores:
+        ds.RNA._counts[:] = ds.RNA._counts[:] * 10
+
+    with pytest.raises(ValueError, match="already contains RNA assay"):
+        merge()
+    np.testing.assert_array_equal(counts(), first)
+
+    merge(overwrite=True)
+    np.testing.assert_array_equal(counts(), first * 10)

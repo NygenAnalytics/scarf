@@ -511,7 +511,7 @@ class AssayMerge:
             assay_slot = merge_assay_name
         else:
             cell_slot = f"{self.outWorkspace}/cellData"
-            assay_slot = f"{self.outWorkspace}/merge_assay_name"
+            assay_slot = f"{self.outWorkspace}/{merge_assay_name}"
 
         try:
             z = load_zarr(zarr_loc, mode="r")
