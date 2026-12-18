@@ -11,7 +11,7 @@ import json
 import re
 
 import zarr
-from zarr.core.buffer import default_buffer_prototype
+from zarr.buffer import default_buffer_prototype
 from zarr.core.sync import sync
 
 from .utils import logger

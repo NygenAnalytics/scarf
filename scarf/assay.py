@@ -28,11 +28,11 @@ __all__ = ["Assay", "RNAassay", "ATACassay", "ADTassay"]
 # Bytes of stored count values that one task reads in a pass that computes
 # summary statistics. A task reads the stored column chunks of one row chunk
 # that fit in this size with one read from zarr, which fetches the chunks
-# together. Each value counts as at
-# least four bytes: the pass works on 64-bit float copies of the values, so a
-# store of 8-bit or 16-bit counts reads as many values per task as one of
-# 32-bit counts. Each thread holds a few arrays of this many values, so memory
-# grows with this size times the number of threads.
+# together. Each value counts as at least four bytes: the pass works on 64-bit
+# float copies of the values, so a store of 8-bit or 16-bit counts reads as
+# many values per task as one of 32-bit counts. Each thread holds a few arrays
+# of this many values, so memory grows with this size times the number of
+# threads.
 STATISTICS_BLOCK_BYTES = 16 * 1024 * 1024
 
 
