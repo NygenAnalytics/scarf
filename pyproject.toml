@@ -21,6 +21,8 @@ classifiers = [
 ]
 dependencies = [
     "dask[array]<=2024.7.1",
+    # Zarr needs fsspec 2024.12 for file systems that are not asynchronous.
+    "fsspec>=2024.12.0",
     "h5py>=3.3.0",
     "hnswlib==0.8.0",
     "joblib",

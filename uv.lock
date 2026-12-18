@@ -2410,6 +2410,7 @@ name = "scarf"
 source = { editable = "." }
 dependencies = [
     { name = "dask", extra = ["array"] },
+    { name = "fsspec" },
     { name = "h5py" },
     { name = "hnswlib" },
     { name = "joblib" },
@@ -2481,6 +2482,7 @@ test = [
 requires-dist = [
     { name = "dask", extras = ["array"], specifier = "<=2024.7.1" },
     { name = "datashader", marker = "extra == 'extra'" },
+    { name = "fsspec", specifier = ">=2024.12.0" },
     { name = "h5py", specifier = ">=3.3.0" },
     { name = "harmonypy", marker = "extra == 'harmony'", specifier = "==0.0.10" },
     { name = "hnswlib", specifier = "==0.8.0" },
