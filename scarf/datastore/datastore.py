@@ -1821,7 +1821,7 @@ class DataStore(MappingDatastore):
         dendrogram_loc = self.zw[graph_loc].attrs["latest_dendrogram"]
         n_clusts = len(set(clusts))
         coalesced_loc = dendrogram_loc + f"_coalesced_{n_clusts}"
-        if coalesced_loc in self.zw:
+        if self._is_finished(coalesced_loc):
             subgraph = DiGraph()
             subgraph.add_edges_from(self.zw[coalesced_loc + "/edgelist"][:])
             for i, j in zip(
@@ -1835,6 +1835,7 @@ class DataStore(MappingDatastore):
         else:
             subgraph = CoalesceTree(make_digraph(self.zw[dendrogram_loc][:]), clusts)
             edge_list = to_pandas_edgelist(subgraph).values
+            self._new_result(coalesced_loc)
             store = create_zarr_dataset(
                 self.zw, coalesced_loc + "/edgelist", (100000,), "u8", edge_list.shape
             )
@@ -1865,6 +1866,7 @@ class DataStore(MappingDatastore):
                 (len(partition_id_list),),
             )
             store[:] = partition_id_list
+            self._finish_result(coalesced_loc)
 
         if fill_by_value is not None:
             color_values = self.get_cell_vals(

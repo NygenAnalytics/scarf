@@ -741,7 +741,8 @@ class Assay:
         }
         if location in self.z:
             if (
-                subset_hash == self.z[location].attrs["subset_hash"]
+                # Written last, so data without it were not finished
+                subset_hash == self.z[location].attrs.get("subset_hash")
                 and subset_params == self.z[location].attrs["subset_params"]
             ):
                 logger.info(
@@ -761,9 +762,10 @@ class Assay:
                         },
                     )
                 return from_zarr(self.z[location + "/data"], inline_array=True)
-            else:
-                # Creating group here to overwrite all children
-                self.z.create_group(location, overwrite=True)
+            # Without its hash, what an interrupted deletion leaves is not used
+            set_attrs(self.z[location], {"subset_hash": None})
+        # Creating group here to overwrite all children, also those that an interrupted deletion left
+        self.z.create_group(location, overwrite=True)
         vals = self.normed(
             cell_idx,
             feat_idx,

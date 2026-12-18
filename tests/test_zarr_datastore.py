@@ -308,6 +308,7 @@ def test_an_integrated_graph_records_its_cells_and_neighbours(
         "n_cells": N_CELLS,
         "n_neighbors": 5,
         "cells_hash": hash(tuple(range(N_CELLS))),
+        "finished": True,
     }
     assert type(stored.attrs["n_cells"]) is int
 
