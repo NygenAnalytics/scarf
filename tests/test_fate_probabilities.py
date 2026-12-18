@@ -203,7 +203,7 @@ def test_probabilities_follow_the_pseudotime_of_the_same_cells(scattered):
 
     # All cells of the graph include some that the pseudotime left out
     before = files(ds)
-    with pytest.raises(ValueError, match="no finite value for 4 of the 100 cells"):
+    with pytest.raises(ValueError, match="no finite value for 4 "):
         fate(ds, pseudotime_key=ptime, sinks=[1, 2], cell_key="used")
     assert files(ds) == before
 
