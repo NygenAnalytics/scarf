@@ -184,3 +184,13 @@ def test_other_features_under_the_same_key_leave_the_graph_in_use(ds, scarf_warn
 
     np.testing.assert_array_equal(ds.load_graph().toarray(), before)
     assert scarf_warnings == []
+
+
+def test_a_label_that_ends_in_a_slash_names_the_same_graph(ds):
+    before = ds.load_graph(graph_loc="integratedGraphs/both").toarray()
+
+    for _ in range(2):
+        ds.integrate_assays(["RNA", "ADT"], label="both/")
+        after = ds.load_graph(graph_loc="integratedGraphs/both").toarray()
+        np.testing.assert_array_equal(after, before)
+        ds.run_clustering(n_clusters=2, integrated_graph="both/")

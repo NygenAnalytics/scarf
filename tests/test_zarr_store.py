@@ -167,6 +167,20 @@ def test_an_integer_names_the_member_of_its_digits(tmp_path, name):
 
 
 @pytest.mark.parametrize(
+    "name, stored",
+    [("a/", "a"), ("/a", "a"), ("//a\\", "a"), ("a/b/", "a/b"), ("a b", "a b")],
+)
+def test_slashes_at_the_ends_are_no_part_of_a_name(tmp_path, name, stored):
+    root = load_zarr(str(tmp_path / "s.zarr"), "w")
+
+    root.create_group(name)
+
+    assert member_name(name, "name") == stored
+    # Zarr names the member the same
+    assert member_names(root) == [stored.split("/")[0]] and stored in root
+
+
+@pytest.mark.parametrize(
     "name", [None, True, np.bool_(True), 1.5, b"x", ("a", "b")], ids=repr
 )
 def test_a_name_of_another_type_is_refused(tmp_path, name):

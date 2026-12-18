@@ -391,9 +391,11 @@ def location_in_use(zarr_loc: ZARRLOC) -> bool:
 def member_name(name: Any, argument: str) -> str:
     """Returns `name` as the text that names a member of a Zarr group.
 
-    An integer names the member of the same digits. Zarr reads text that is
-    empty or holds only slashes as the group itself, which would then be
-    replaced or deleted with all that it holds, so such text is refused.
+    An integer names the member of the same digits. Zarr leaves slashes at
+    either end out of a name, and so does this function, as paths that are
+    made from the name would differ otherwise. Zarr reads text that is empty
+    or holds only slashes as the group itself, which would then be replaced or
+    deleted with all that it holds, so such text is refused.
 
     Args:
         name: The name, as a caller gave it.
@@ -410,9 +412,10 @@ def member_name(name: Any, argument: str) -> str:
             f"`{argument}` must be text or an integer, not {name!r} of type "
             f"{type(name).__name__}"
         )
-    if not name.strip("/\\"):
+    stripped = name.strip("/\\")
+    if not stripped:
         raise ValueError(f"`{argument}` must be a name, not {name!r}")
-    return name
+    return stripped
 
 
 # Held while attributes are read and written back, as threads can share a store.

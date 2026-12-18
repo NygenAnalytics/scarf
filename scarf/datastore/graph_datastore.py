@@ -708,6 +708,15 @@ class GraphDataStore(BaseDataStore):
             f"Run {remake} again for these cells."
         )
 
+    def _integrated_graph_loc(self, label: str) -> str:
+        """Returns the location of the graph that `integrate_assays` stored under `label`."""
+        loc = f"{self._integratedGraphsLoc}/{member_name(label, 'integrated_graph')}"
+        if loc not in self.zw:
+            raise KeyError(
+                f"ERROR: An integrated graph with label: {label} does not exist"
+            )
+        return loc
+
     def _get_latest_knn_loc(self, from_assay: str = None) -> str:
         """Convenience function to identify location of the latest KNN graph in
         the Zarr hierarchy.
@@ -1617,11 +1626,7 @@ class GraphDataStore(BaseDataStore):
         )
         graph_loc = None
         if integrated_graph is not None:
-            graph_loc = f"{self._integratedGraphsLoc}/{integrated_graph}"
-            if graph_loc not in self.zw:
-                raise KeyError(
-                    f"ERROR: An integrated graph with label: {integrated_graph} does not exist"
-                )
+            graph_loc = self._integrated_graph_loc(integrated_graph)
         graph = self.load_graph(
             from_assay=from_assay,
             cell_key=cell_key,
@@ -1751,11 +1756,7 @@ class GraphDataStore(BaseDataStore):
         )
         graph_loc = None
         if integrated_graph is not None:
-            graph_loc = f"{self._integratedGraphsLoc}/{integrated_graph}"
-            if graph_loc not in self.zw:
-                raise KeyError(
-                    f"ERROR: An integrated graph with label: {integrated_graph} does not exist"
-                )
+            graph_loc = self._integrated_graph_loc(integrated_graph)
         graph = self.load_graph(
             from_assay=from_assay,
             cell_key=cell_key,
@@ -1864,11 +1865,7 @@ class GraphDataStore(BaseDataStore):
 
         graph_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
         if integrated_graph is not None:
-            graph_loc = f"{self._integratedGraphsLoc}/{integrated_graph}"
-            if graph_loc not in self.zw:
-                raise KeyError(
-                    f"ERROR: An integrated graph with label: {integrated_graph} does not exist"
-                )
+            graph_loc = self._integrated_graph_loc(integrated_graph)
             self._check_cells_of_graph(graph_loc, cell_key)
 
         dendrogram_loc = f"{graph_loc}/dendrogram"
