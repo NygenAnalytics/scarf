@@ -1,4 +1,3 @@
-import hashlib
 from typing import Iterable, List, Literal, Optional, Tuple, Union
 
 import numpy as np
@@ -8,6 +7,13 @@ from dask import array as daskarr
 
 from ..assay import Assay, ATACassay, RNAassay
 from ..feat_utils import hto_demux
+from ..stored_results import (
+    digest,
+    latest_result,
+    made_from,
+    new_result,
+    reusable_result,
+)
 from ..utils import (
     ZARRLOC,
     controlled_compute,
@@ -1740,24 +1746,19 @@ class DataStore(MappingDatastore):
                 scatter_kwargs,
             )
 
-    def _save_cluster_tree(
-        self, subgraph, labels: np.ndarray, made_from: str, location: str
-    ) -> None:
+    @staticmethod
+    def _save_cluster_tree(subgraph, labels: np.ndarray, group: zarr.Group) -> None:
         """Stores a tree of clusters for later calls of `plot_cluster_tree`.
 
         Args:
             subgraph: The tree, as `CoalesceTree` returns it.
             labels: The labels of the clusters, sorted.
-            made_from: Record of the dendrogram and the clusters that the tree was made from.
-            location: The group to store the tree in.
+            group: The group to store the tree in.
         """
         from networkx import to_pandas_edgelist
 
         edge_list = to_pandas_edgelist(subgraph).values
-        self._new_result(location)
-        store = create_zarr_dataset(
-            self.zw, location + "/edgelist", (100000,), "u8", edge_list.shape
-        )
+        store = create_zarr_dataset(group, "edgelist", (100000,), "u8", edge_list.shape)
         store[:] = edge_list
         node_list = []
         partition_id_list = []
@@ -1774,8 +1775,8 @@ class DataStore(MappingDatastore):
 
         node_list = np.array(node_list)
         store = create_zarr_dataset(
-            self.zw,
-            location + "/nodelist",
+            group,
+            "nodelist",
             (100000,),
             node_list.dtype,
             node_list.shape,
@@ -1783,15 +1784,13 @@ class DataStore(MappingDatastore):
         store[:] = node_list
 
         store = create_zarr_dataset(
-            self.zw,
-            location + "/partition_id",
+            group,
+            "partition_id",
             (100000,),
             str,
             (len(partition_id_list),),
         )
         store[:] = partition_id_list
-        set_attrs(self.zw[location], {"made_from": made_from})
-        self._finish_result(location)
 
     def plot_cluster_tree(
         self,
@@ -1906,23 +1905,24 @@ class DataStore(MappingDatastore):
             )
         clusts = self.cells.fetch(cluster_key, key=cell_key)
         graph_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
-        dendrogram_loc = self.zw[graph_loc].attrs["latest_dendrogram"]
-        dendrogram = self.zw[dendrogram_loc][:]
+        graph = self.zw[graph_loc]
+        stored = latest_result(graph, "dendrogram")
+        if stored is None:
+            raise KeyError(
+                f"There is no finished dendrogram of {graph_loc}. Run `run_clustering` first"
+            )
+        dendrogram = stored[:]
         labels, label_of_cell = np.unique(clusts, return_inverse=True)
-        coalesced_loc = dendrogram_loc + f"_coalesced_{len(labels)}"
-        # Another clustering can have as many clusters. Scarf 0.36.0 and earlier stored no record.
-        made_from = hashlib.sha256(
-            dendrogram.tobytes() + label_of_cell.astype("i8").tobytes()
-        ).hexdigest()
-        if (
-            self._is_finished(coalesced_loc)
-            and self.zw[coalesced_loc].attrs.get("made_from") == made_from
-        ):
+        tree_name = f"dendrogram_coalesced_{len(labels)}"
+        # Another clustering can have as many clusters
+        asked = {**made_from(stored), "clusters": digest(label_of_cell)}
+        tree = reusable_result(graph, tree_name, asked)
+        if tree is not None:
             subgraph = DiGraph()
-            subgraph.add_edges_from(self.zw[coalesced_loc + "/edgelist"][:])
+            subgraph.add_edges_from(tree["edgelist"][:])
             for i, j in zip(
-                self.zw[coalesced_loc + "/nodelist"][:],
-                self.zw[coalesced_loc + "/partition_id"][:],
+                tree["nodelist"][:],
+                tree["partition_id"][:],
             ):
                 node = int(i[0])
                 subgraph.nodes[node]["nleaves"] = int(i[1])
@@ -1931,7 +1931,8 @@ class DataStore(MappingDatastore):
         else:
             subgraph = CoalesceTree(make_digraph(dendrogram), clusts)
             if not self.zw.read_only:
-                self._save_cluster_tree(subgraph, labels, made_from, coalesced_loc)
+                with new_result(graph, tree_name, asked) as store:
+                    self._save_cluster_tree(subgraph, labels, store)
 
         if fill_by_value is not None:
             color_values = self.get_cell_vals(
@@ -2166,11 +2167,11 @@ class DataStore(MappingDatastore):
                 )
 
         # Columns that the aggregation did not write, and those of older releases, have no record
-        made_from = assay.feats._get_array(feature_cluster_key).attrs.get("aggregation")
+        record = assay.feats._get_array(feature_cluster_key).attrs.get("aggregation")
         if (
-            made_from is not None
-            and made_from["location"] == location
-            and made_from != self._aggregation_record(assay, location)
+            record is not None
+            and record["location"] == location
+            and record != self._aggregation_record(assay, location)
         ):
             raise ValueError(
                 f"ERROR: The modules in `{feature_cluster_key}` were made before these cells were "
@@ -2272,7 +2273,7 @@ class DataStore(MappingDatastore):
 
         # The graph holds the cells of the cell key that its location names
         cell_key = self._knn_loc_levels(knn_loc)[1].split("__", 2)[1]
-        self._check_cells_of_graph(knn_loc, cell_key)
+        self._check_inputs_of_graph(self._results_at(knn_loc)[0], cell_key)
         knn = self.zw[knn_loc]
 
         distances = knn["distances"]
@@ -2365,7 +2366,7 @@ class DataStore(MappingDatastore):
         from_assay = levels[0]
         normed_loc = f"{from_assay}/{levels[1]}"
         cell_key = levels[1].split("__", 2)[1]
-        self._check_cells_of_graph(knn_loc, cell_key)
+        self._check_inputs_of_graph(self._results_at(knn_loc)[0], cell_key)
         ann_obj = self._stored_ann_stream(knn_loc)
 
         hvg_data = self.z[normed_loc + "/data"]

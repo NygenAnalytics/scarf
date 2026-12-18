@@ -136,7 +136,7 @@ def older(ds, path):
     root = zarr.open_group(str(path), mode="r+")
     for group in ("RNA/normed__chosen__few", "integratedGraphs/both"):
         attrs = dict(root[group].attrs)
-        del attrs["cells_hash"]
+        del attrs["made_from"], attrs["run"]
         root[group].attrs.put(attrs)
     return ds
 

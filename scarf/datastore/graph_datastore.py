@@ -6,9 +6,17 @@ import pandas as pd
 import zarr
 from dask.array import from_zarr  # type: ignore
 from scipy.sparse import coo_matrix, csr_matrix
-from zarr.core.sync import sync
 
 from ..assay import Assay
+from ..stored_results import (
+    REDUCTION_PARAM_DEFAULTS,
+    digest,
+    find_result,
+    latest_result,
+    made_from,
+    new_result,
+    reusable_result,
+)
 from ..utils import (
     clean_array,
     cytearc_output,
@@ -19,26 +27,6 @@ from ..utils import (
 )
 from ..writers import create_zarr_dataset
 from .base_datastore import BaseDataStore
-
-# The `make_graph` settings that the stored result of each reduction method
-# depends on, with their defaults. A PCA does not use `lsi_skip_first`, and an
-# LSI does not scale features.
-REDUCTION_PARAM_DEFAULTS: dict[str, dict[str, bool]] = {
-    "pca": {"feat_scaling": True},
-    "lsi": {"lsi_skip_first": True},
-    "custom": {},
-}
-
-
-# The arrays of each result that is made from normalized data, by the start of its name
-RESULT_ARRAYS = {
-    "reduction__": ("reduction",),
-    "kmeans__": ("cluster_centers", "cluster_labels"),
-    "knn__": ("indices", "distances"),
-    "graph__": ("edges", "weights"),
-    "magic_": ("row", "col", "data"),
-    "dendrogram_coalesced_": ("edgelist", "nodelist", "partition_id"),
-}
 
 
 class GraphDataStore(BaseDataStore):
@@ -67,95 +55,40 @@ class GraphDataStore(BaseDataStore):
         root = getattr(self.zw.store, "root", None)
         return None if root is None else os.path.join(root, ann_loc, "ann_idx")
 
-    def _new_result(self, loc: str) -> zarr.Group:
-        """Creates the group of a result, replacing what is there, and returns it.
+    def _results_at(self, loc: str) -> list[zarr.Group]:
+        """Opens the results on the way to a KNN graph, a graph below it or an integrated graph.
 
-        `_finish_result` must be called when all of the result is stored.
+        Returns:
+            The results from the normalized data down, or the integrated graph alone.
+
+        Raises:
+            ValueError: When one of them does not exist or is not finished.
         """
-        self._delete_result(loc)
-        return self.zw.create_group(
-            loc, overwrite=True, attributes={"finished": False}
-        )
-
-    def _delete_result(self, loc: str) -> None:
-        """Deletes the result at `loc`, if there is one, with all that is below it.
-
-        The group above names it meanwhile, so that what an interrupted deletion leaves is not used.
-        """
-        if loc in self.zw or self._is_half_deleted(loc):
-            above, name = loc.rsplit("/", 1)
-            set_attrs(self.zw[above], {"deleting": name})
-            # Its own metadata can be gone already, and then `del self.zw[loc]` raises
-            sync((self.zw.store_path / loc).delete_dir())
-            set_attrs(self.zw[above], {"deleting": None})
-
-    def _is_half_deleted(self, loc: str) -> bool:
-        above, name = loc.rsplit("/", 1)
-        return above in self.zw and self.zw[above].attrs.get("deleting") == name
-
-    def _finish_result(self, loc: str) -> None:
-        set_attrs(self.zw[loc], {"finished": True})
-
-    def _is_finished(self, loc: str) -> bool:
-        """Returns whether the result at `loc` exists and was stored to its end.
-
-        A run that is interrupted or killed leaves a result that looks like any other. Results say in their
-        attributes whether they are finished. Those of Scarf 0.36.0 and earlier don't, and there every chunk of an
-        array was stored, also one of zeros, so they are finished when no chunk is missing.
-        """
-        if loc not in self.zw or self._is_half_deleted(loc):
-            return False
-        result = self.zw[loc]
-        above, name = loc.rsplit("/", 1)
-        if name.startswith("normed__"):
-            # `save_normalized_data` stores the hash last
-            return result.attrs.get("subset_hash") is not None
-        if "finished" in result.attrs:
-            return bool(result.attrs["finished"])
-        if isinstance(result, zarr.Array):
-            arrays = [result]
-        else:
-            names: tuple[str, ...] = ()
-            for start, stored in RESULT_ARRAYS.items():
-                if name.startswith(start):
-                    names = stored
-            if above == self._integratedGraphsLoc:
-                names = RESULT_ARRAYS["graph__"]
-            elif name.startswith("reduction__") and name.split("__")[2] == "0":
-                # No reduction was asked for, so there are no loadings
-                names = ()
-            if any(x not in result for x in names):
-                return False
-            arrays = [result[x] for x in names]
-            if (
-                name.startswith("graph__")
-                and self.zw[above].attrs.get("latest_graph") != loc
-                and not np.all(result["weights"][:])
-            ):
-                # The run stopped before its last steps: giving weights of zero
-                # another value, and recording the graph as the latest
-                return False
-        return all(x.nchunks_initialized == x.nchunks for x in arrays)
-
-    def _discard_unfinished(self, *locs: str) -> None:
-        """Deletes each result that an interrupted run left, with all that is below it."""
-        for loc in locs:
-            if self._is_half_deleted(loc) or (
-                loc in self.zw and not self._is_finished(loc)
-            ):
-                logger.warning(
-                    f"{loc} was left unfinished by an interrupted run. It is made again."
+        first, *names = loc.split("/")
+        nodes: list = [self.zw[first]]
+        for name in names:
+            nodes.append(find_result(nodes[-1], name))
+            if nodes[-1] is None:
+                raise ValueError(
+                    f"{nodes[-2].path}/{name} does not exist or was left unfinished by an interrupted run. "
+                    f"Run `{'integrate_assays' if first == self._integratedGraphsLoc else 'make_graph'}` again."
                 )
-                self._delete_result(loc)
+        return nodes[1:]
 
-    def _harmonized_data(self, reduction_loc: str) -> zarr.Array:
-        """Returns the values that Harmony corrected, which the graphs below `reduction_loc` were made from."""
-        loc = f"{reduction_loc}/harmonizedData"
-        if not self._is_finished(loc):
+    @staticmethod
+    def _corrected_values(
+        reduction: zarr.Group, ann: zarr.Group
+    ) -> Optional[zarr.Array]:
+        """Returns the values that Harmony corrected for an index, or None when the index holds others."""
+        record = made_from(ann, reduction)
+        if record.get("batch_columns", []) == []:
+            return None
+        corrected = reusable_result(reduction, "harmonizedData", record)
+        if corrected is None:
             raise ValueError(
-                f"{loc} was left unfinished by an interrupted run. Run `make_graph` again."
+                f"The values that Harmony corrected for {ann.path} are no longer stored. Run `make_graph` again."
             )
-        return self.zw[loc]
+        return corrected
 
     def _load_ann_index(
         self,
@@ -211,21 +144,20 @@ class GraphDataStore(BaseDataStore):
         from ..ann import AnnStream
 
         levels = self._knn_loc_levels(knn_loc)
-        normed = self.zw["/".join(levels[:2])]
-        reduction_loc, ann_loc = "/".join(levels[:3]), "/".join(levels[:4])
-        reduction = self.zw[reduction_loc]
+        normed, reduction, ann, _ = self._results_at(knn_loc)
         method, dims = levels[2].split("__")[1:3]
         ann_metric, ann_efc, ann_ef, ann_m, rand_state = levels[3].split("__")[1:]
         data = from_zarr(normed["data"], inline_array=True)
-        harmonized = bool(self.zw[ann_loc].attrs.get("isHarmonized"))
+        values = self._corrected_values(reduction, ann)
         ann_idx = None
-        if corrected or not harmonized:
+        if corrected or values is None:
             ann_idx = self._load_ann_index(
-                ann_loc,
+                "/".join(levels[:4]),
                 ann_metric,
                 int(dims) if int(dims) > 0 else data.shape[1],
                 ann_index_fetcher,
             )
+        harmonized = corrected and values is not None
         return AnnStream(
             data=data,
             k=int(levels[4].split("__")[1]),
@@ -244,18 +176,13 @@ class GraphDataStore(BaseDataStore):
             ann_parallel=False,
             rand_state=int(rand_state),
             do_kmeans_fit=False,
-            disable_scaling=(
-                self._stored_reduction_params(reduction_loc, method).get("feat_scaling")
-                is False
-            ),
+            disable_scaling=made_from(reduction).get("feat_scaling") is False,
             ann_idx=ann_idx,
             lsi_skip_first=False,
             lsi_params={},
-            harmonize=harmonized and corrected,
+            harmonize=harmonized,
             harmonized_data=(
-                from_zarr(self._harmonized_data(reduction_loc), inline_array=True)
-                if harmonized and corrected
-                else None
+                from_zarr(values, inline_array=True) if harmonized else None
             ),
         )
 
@@ -289,19 +216,6 @@ class GraphDataStore(BaseDataStore):
                 logger.debug("Using PCA for dimension reduction")
                 reduction_method = "pca"
         return reduction_method
-
-    def _stored_reduction_params(
-        self, reduction_loc: str, reduction_method: str
-    ) -> dict[str, bool] | None:
-        """Returns the settings that the reduction stored at `reduction_loc` was fitted with.
-
-        Returns None when no reduction is stored there. A reduction that Scarf 0.34.0 or an earlier release stored has no record of its settings, and is taken to be fitted with the defaults.
-        """
-        if reduction_loc not in self.zw:
-            return None
-        return self.zw[reduction_loc].attrs.get(
-            "reduction_params", REDUCTION_PARAM_DEFAULTS[reduction_method]
-        )
 
     def _set_graph_params(
         self,
@@ -391,17 +305,11 @@ class GraphDataStore(BaseDataStore):
             "bandwidth": 1.5,
         }
 
-        normed_loc = f"{from_assay}/normed__{cell_key}__{feat_key}"
+        normed = find_result(self.zw[from_assay], f"normed__{cell_key}__{feat_key}")
         if log_transform is None or renormalize_subset is None:
-            if normed_loc in self.zw and "subset_params" in self.zw[normed_loc].attrs:
-                # This works in coordination with save_normalized_data
-                subset_params = self.zw[normed_loc].attrs["subset_params"]
-                c_log_transform, c_renormalize_subset = (
-                    subset_params["log_transform"],
-                    subset_params["renormalize_subset"],
-                )
-            else:
-                c_log_transform, c_renormalize_subset = None, None
+            known = {} if normed is None else made_from(normed)
+            c_log_transform = known.get("log_transform")
+            c_renormalize_subset = known.get("renormalize_subset")
             if log_transform is None:
                 if c_log_transform is not None:
                     log_transform = bool(c_log_transform)
@@ -420,14 +328,10 @@ class GraphDataStore(BaseDataStore):
         renormalize_subset = bool(renormalize_subset)
 
         if dims is None or pca_cell_key is None:
-            if (
-                normed_loc in self.zw
-                and "latest_reduction" in self.zw[normed_loc].attrs
-            ):
-                reduction_loc = self.zw[normed_loc].attrs["latest_reduction"]
-                c_dims, c_pca_cell_key = reduction_loc.rsplit("__", 2)[1:]
-            else:
-                c_dims, c_pca_cell_key = None, None
+            latest = latest_result(normed, "reduction")
+            c_dims, c_pca_cell_key = None, None
+            if latest is not None:
+                c_dims, c_pca_cell_key = latest.basename.split("__", 3)[2:]
             if dims is None:
                 if c_dims is not None:
                     dims = int(c_dims)
@@ -455,9 +359,10 @@ class GraphDataStore(BaseDataStore):
         reduction_method = self._choose_reduction_method(
             self._get_assay(from_assay), reduction_method
         )
-        reduction_loc = (
-            f"{normed_loc}/reduction__{reduction_method}__{dims}__{pca_cell_key}"
+        reduction = find_result(
+            normed, f"reduction__{reduction_method}__{dims}__{pca_cell_key}"
         )
+        ann = latest_result(reduction, "ann")
 
         if (
             ann_metric is None
@@ -466,26 +371,9 @@ class GraphDataStore(BaseDataStore):
             or ann_m is None
             or rand_state is None
         ):
-            if (
-                reduction_loc in self.zw
-                and "latest_ann" in self.zw[reduction_loc].attrs
-            ):
-                ann_loc = self.zw[reduction_loc].attrs["latest_ann"]
-                (
-                    c_ann_metric,
-                    c_ann_efc,
-                    c_ann_ef,
-                    c_ann_m,
-                    c_rand_state,
-                ) = ann_loc.rsplit("/", 1)[1].split("__")[1:]
-            else:
-                c_ann_metric, c_ann_efc, c_ann_ef, c_ann_m, c_rand_state = (
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
+            c_ann_metric, c_ann_efc, c_ann_ef, c_ann_m, c_rand_state = (
+                [None] * 5 if ann is None else ann.basename.split("__")[1:]
+            )
             if ann_metric is None:
                 if c_ann_metric is not None:
                     ann_metric = c_ann_metric
@@ -526,13 +414,9 @@ class GraphDataStore(BaseDataStore):
         rand_state = int(rand_state)
 
         if k is None:
-            if (
-                reduction_loc in self.zw
-                and "latest_ann" in self.zw[reduction_loc].attrs
-            ):
-                ann_loc = self.zw[reduction_loc].attrs["latest_ann"]
-                knn_loc = self.zw[ann_loc].attrs["latest_knn"]
-                k = int(knn_loc.rsplit("__", 1)[1])
+            latest = latest_result(ann, "knn")
+            if latest is not None:
+                k = int(latest.basename.split("__")[1])
                 log_message("cached", "k", k)
             else:
                 k = default_values["k"]
@@ -544,18 +428,11 @@ class GraphDataStore(BaseDataStore):
         if ann_efc is None:
             ann_efc = min(100, max(k * 3, 50))
         ann_efc = int(ann_efc)
-        ann_loc = f"{reduction_loc}/ann__{ann_metric}__{ann_efc}__{ann_ef}__{ann_m}__{rand_state}"
-        knn_loc = f"{ann_loc}/knn__{k}"
 
         if n_centroids is None:
-            if (
-                reduction_loc in self.zw
-                and "latest_kmeans" in self.zw[reduction_loc].attrs
-            ):
-                kmeans_loc = self.zw[reduction_loc].attrs["latest_kmeans"]
-                n_centroids = int(
-                    kmeans_loc.split("/")[-1].split("__")[1]
-                )  # depends on param_joiner
+            latest = latest_result(reduction, "kmeans")
+            if latest is not None:
+                n_centroids = int(latest.basename.split("__")[1])
                 log_message("default", "n_centroids", n_centroids)
             else:
                 # n_centroids = min(data.shape[0]/10, max(500, data.shape[0]/100))
@@ -564,13 +441,16 @@ class GraphDataStore(BaseDataStore):
         n_centroids = int(n_centroids)
 
         if local_connectivity is None or bandwidth is None:
-            if knn_loc in self.zw and "latest_graph" in self.zw[knn_loc].attrs:
-                graph_loc = self.zw[knn_loc].attrs["latest_graph"]
+            ann = find_result(
+                reduction,
+                f"ann__{ann_metric}__{ann_efc}__{ann_ef}__{ann_m}__{rand_state}",
+            )
+            latest = latest_result(find_result(ann, f"knn__{k}"), "graph")
+            c_local_connectivity, c_bandwidth = None, None
+            if latest is not None:
                 c_local_connectivity, c_bandwidth = map(
-                    float, graph_loc.rsplit("/")[-1].split("__")[1:]
+                    float, latest.basename.split("__")[1:]
                 )
-            else:
-                c_local_connectivity, c_bandwidth = None, None
             if local_connectivity is None:
                 if c_local_connectivity is not None:
                     local_connectivity = c_local_connectivity
@@ -638,75 +518,69 @@ class GraphDataStore(BaseDataStore):
         Returns:
             Path of graph in the Zarr hierarchy
         """
-        normed_loc = f"{from_assay}/normed__{cell_key}__{feat_key}"
-        try:
-            reduction_loc = self.zw[normed_loc].attrs["latest_reduction"]
-            ann_loc = self.zw[reduction_loc].attrs["latest_ann"]
-            knn_loc = self.zw[ann_loc].attrs["latest_knn"]
-            graph_loc = self.zw[knn_loc].attrs["latest_graph"]
-        except KeyError as error:
+        nodes = [find_result(self.zw[from_assay], f"normed__{cell_key}__{feat_key}")]
+        for kind in ("reduction", "ann", "knn", "graph"):
+            nodes.append(latest_result(nodes[-1], kind))
+        if nodes[-1] is None:
             raise KeyError(
-                f"There is no graph of assay '{from_assay}' for cell key '{cell_key}' and feature key "
+                f"There is no finished graph of assay '{from_assay}' for cell key '{cell_key}' and feature key "
                 f"'{feat_key}'. Run `make_graph` first"
-            ) from error
-        self._check_cells_of_graph(graph_loc, cell_key)
-        return graph_loc
+            )
+        self._check_inputs_of_graph(nodes[0], cell_key)
+        return "/".join([from_assay, *(x.basename for x in nodes)])
 
-    def _check_cells_of_graph(self, loc: str, cell_key: str) -> None:
-        """Raises ValueError when a graph is unfinished, or was made from other cells than `cell_key` selects now.
+    def _check_inputs_of_graph(
+        self, result: zarr.Group, cell_key: str, features: bool = False
+    ) -> None:
+        """Raises ValueError when a graph was made from other cells than `cell_key` selects now.
 
-        A graph that Scarf 0.36.0 or earlier made records its cells together with its features. When that record
-        no longer fits and the number of cells does, either can have changed, and a warning says so.
+        Scarf 0.36.0 and earlier recorded the cells together with the features. When that record no longer fits and
+        the number of cells does, either can have changed, and a warning says so.
 
         Args:
-            loc: Location of a KNN graph, of a graph below it or of an integrated graph.
+            result: The normalized data that the graph was made from, or an integrated graph.
             cell_key: Cell key whose cells the graph is used for.
+            features: Whether the graph must also be made from the features that its feature key selects now.
         """
         cell_idx = self.cells.active_index(cell_key)
-        levels = loc.split("/")
-        if levels[0] == self._integratedGraphsLoc:
-            made_from, remake = self.zw[loc].attrs, "`integrate_assays`"
-            results = [loc]
+        record = made_from(result)
+        integrated = not result.basename.startswith("normed__")
+        if "n_cells" in record:
+            n_cells = record["n_cells"]
         else:
-            made_from, remake = self.zw["/".join(levels[:2])].attrs, "`make_graph`"
-            # From the normalized data down to the neighbours or the graph
-            results = ["/".join(levels[:n]) for n in range(2, len(levels) + 1)]
-        for result in results:
-            if not self._is_finished(result):
-                raise ValueError(
-                    f"{result} was left unfinished by an interrupted run. Run {remake} again."
-                )
-        if levels[0] == self._integratedGraphsLoc:
-            n_cells = made_from["n_cells"]
-        else:
-            n_cells = self.zw["/".join(levels[:5])]["indices"].shape[0]
-        if n_cells != len(cell_idx):
-            now = len(cell_idx)
-        elif "cells_hash" in made_from and made_from["cells_hash"] != hash(
-            tuple(cell_idx)
-        ):
-            now = "other cells"
-        else:
-            if "cells_hash" not in made_from and "subset_hash" in made_from:
-                assay = self._get_assay(levels[0])
-                feat_key = levels[1].removeprefix(f"normed__{cell_key}__")
-                feat_key = feat_key if feat_key == "I" else f"{cell_key}__{feat_key}"
-                if (
-                    feat_key not in assay.feats.columns
-                    or assay._create_subset_hash(
-                        cell_idx, assay.feats.active_index(feat_key)
-                    )
-                    != made_from["subset_hash"]
-                ):
-                    logger.warning(
-                        f"The cells of `{cell_key}` or the features of `{feat_key}` have changed since the graph "
-                        f"was made. Run `make_graph` again if the cells have."
-                    )
+            n_cells = result.attrs["n_cells"] if integrated else result["data"].shape[0]
+        cells = digest(cell_idx)
+        if n_cells != len(cell_idx) or record.get("cells", cells) != cells:
+            now = len(cell_idx) if n_cells != len(cell_idx) else "other cells"
+            remake = "integrate_assays" if integrated else "make_graph"
+            raise ValueError(
+                f"The graph was made from {n_cells} cells, and `{cell_key}` now selects {now}. "
+                f"Run `{remake}` again for these cells."
+            )
+        if integrated or ("features" in record and not features):
             return
-        raise ValueError(
-            f"The graph was made from {n_cells} cells, and `{cell_key}` now selects {now}. "
-            f"Run {remake} again for these cells."
-        )
+        assay = self._get_assay(result.path.split("/")[-2])
+        feat_key = result.basename.removeprefix(f"normed__{cell_key}__")
+        feat_key = feat_key if feat_key == "I" else f"{cell_key}__{feat_key}"
+        feat_idx = None
+        if feat_key in assay.feats.columns:
+            feat_idx = assay.feats.active_index(feat_key)
+        if "features" in record:
+            if feat_idx is None or record["features"] != digest(feat_idx):
+                raise ValueError(
+                    f"The graph was made from other features than `{feat_key}` selects now. "
+                    f"Run `make_graph` again for these features."
+                )
+        elif feat_idx is None or record["subset_hash"] != assay._create_subset_hash(
+            cell_idx, feat_idx
+        ):
+            message = (
+                f"The cells of `{cell_key}` or the features of `{feat_key}` have changed since the graph was made. "
+                f"Run `make_graph` again"
+            )
+            if features:
+                raise ValueError(f"{message}.")
+            logger.warning(f"{message} if the cells have.")
 
     def _integrated_graph_loc(self, label: str) -> str:
         """Returns the location of the graph that `integrate_assays` stored under `label`."""
@@ -790,19 +664,17 @@ class GraphDataStore(BaseDataStore):
 
         from ..utils import rescale_array
 
-        normed_loc = f"{from_assay}/normed__{cell_key}__{feat_key}"
-        reduction_loc = self.zw[normed_loc].attrs["latest_reduction"]
-        kmeans_loc = self.zw[reduction_loc].attrs["latest_kmeans"]
-        if not self._is_finished(kmeans_loc):
+        normed = find_result(self.zw[from_assay], f"normed__{cell_key}__{feat_key}")
+        kmeans = latest_result(latest_result(normed, "reduction"), "kmeans")
+        if kmeans is None:
             raise ValueError(
-                f"{kmeans_loc} was left unfinished by an interrupted run. Run `make_graph` again."
+                f"The k-means clusters of the latest graph of {from_assay} do not exist or were left unfinished by "
+                f"an interrupted run. Run `make_graph` again."
             )
-        pc = PCA(n_components=n_comps).fit_transform(
-            self.zw[kmeans_loc]["cluster_centers"][:]
-        )
+        pc = PCA(n_components=n_comps).fit_transform(kmeans["cluster_centers"][:])
         for i in range(n_comps):
             pc[:, i] = rescale_array(pc[:, i])
-        clusters = self.zw[kmeans_loc]["cluster_labels"][:].astype(np.uint32)
+        clusters = kmeans["cluster_labels"][:].astype(np.uint32)
         return np.array([pc[x] for x in clusters]).astype(np.float32, order="C")
 
     def _get_graph_ncells_k(self, graph_loc: str) -> Tuple[int, int]:
@@ -1110,145 +982,83 @@ class GraphDataStore(BaseDataStore):
                 f"Provided custom loadings has {custom_loadings.shape[0]} features while the data "
                 f"has {data.shape[1]} features."
             )
-        self._discard_unfinished(
-            f"{normed_loc}/mu",
-            f"{normed_loc}/sigma",
-            reduction_loc,
-            ann_loc,
-            kmeans_loc,
-            knn_loc,
-            graph_loc,
-        )
-        loadings = None
-        fit_kmeans = True
-        mu, sigma = np.ndarray([]), np.ndarray([])
         use_for_pca = self.cells.fetch(pca_cell_key, key=cell_key)
-        harmonized_data = None
 
+        # What each level is made from. The other settings are in the names of the levels.
+        (normed,) = self._results_at(normed_loc)
+        asked = made_from(normed)
+        mu, sigma = np.ndarray([]), np.ndarray([])
         if reduction_method in ["pca", "manual"]:
-            if "mu" in self.zw[normed_loc]:
-                mu = self.zw[normed_loc]["mu"][:]
-            else:
-                mu = clean_array(
-                    show_dask_progress(
-                        data.mean(axis=0),
-                        "Calculating mean of norm. data",
-                        self.nthreads,
-                    )
-                )
-                g = create_zarr_dataset(
-                    self.zw[normed_loc], "mu", (100000,), "f8", mu.shape
-                )
-                g[:] = mu
-                self._finish_result(f"{normed_loc}/mu")
-            if "sigma" in self.zw[normed_loc]:
-                sigma = self.zw[normed_loc]["sigma"][:]
-            else:
-                sigma = clean_array(
-                    show_dask_progress(
-                        data.std(axis=0),
-                        "Calculating std. dev. of norm. data",
-                        self.nthreads,
-                    ),
-                    1,
-                )
-                g = create_zarr_dataset(
-                    self.zw[normed_loc], "sigma", (100000,), "f8", sigma.shape
-                )
-                g[:] = sigma
-                self._finish_result(f"{normed_loc}/sigma")
-        stored_params = self._stored_reduction_params(reduction_loc, reduction_method)
+            mu = self._feature_statistic(
+                normed, "mu", data.mean(axis=0), "Calculating mean of norm. data", 0
+            )
+            sigma = self._feature_statistic(
+                normed,
+                "sigma",
+                data.std(axis=0),
+                "Calculating std. dev. of norm. data",
+                1,
+            )
+
+        reduction_name, ann_name, knn_name, graph_name = graph_loc.split("/")[2:]
+        stored = find_result(normed, reduction_name)
+        known = {} if stored is None else made_from(stored)
         requested_params = {
             "feat_scaling": feat_scaling,
             "lsi_skip_first": lsi_skip_first,
         }
         reduction_params = {}
         for name, default in REDUCTION_PARAM_DEFAULTS[reduction_method].items():
-            if requested_params[name] is not None:
-                reduction_params[name] = bool(requested_params[name])
-            elif stored_params is not None:
-                reduction_params[name] = stored_params[name]
-            else:
-                reduction_params[name] = default
-        if stored_params is not None and stored_params != reduction_params:
-            logger.info(
-                f"The stored {reduction_method} reduction was fitted with {stored_params}. "
-                f"Replacing it and the graphs made from it with a fit that uses {reduction_params}."
+            requested = requested_params[name]
+            reduction_params[name] = bool(
+                known.get(name, default) if requested is None else requested
             )
-            self._delete_result(reduction_loc)
-        if reduction_loc in self.zw:
-            if "reduction" in self.zw[reduction_loc]:
-                loadings = self.zw[reduction_loc]["reduction"][:]
-                if data.shape[1] != loadings.shape[0]:
-                    logger.warning(
-                        "Consistency breached in loading pre-cached loadings. Will perform fresh reduction."
-                    )
-                    loadings = None
-                    self._delete_result(reduction_loc)
-            if harmonize and self._is_finished(f"{reduction_loc}/harmonizedData"):
-                if "batches" in self.zw[reduction_loc]["harmonizedData"].attrs:
-                    if (
-                        self.zw[reduction_loc]["harmonizedData"].attrs["batches"]
-                        == batch_columns
-                    ):
-                        harmonized_data = from_zarr(
-                            self.zw[reduction_loc]["harmonizedData"], inline_array=True
-                        )
+        asked |= {"pca_cells": digest(use_for_pca), **reduction_params}
+        if custom_loadings is not None:
+            asked["loadings"] = digest(custom_loadings)
+        reduction = reusable_result(normed, reduction_name, asked)
+        reduction_asked = dict(asked)
+        loadings = custom_loadings
+        if reduction is not None and "reduction" in reduction:
+            loadings = reduction["reduction"][:]
+            logger.info(
+                f"Using existing loadings for {reduction_method} with {dims} dims"
+            )
+        elif custom_loadings is not None:
+            logger.info(f"Using custom loadings with {dims} dims")
 
-        if custom_loadings is None:
-            if loadings is not None:
-                logger.info(
-                    f"Using existing loadings for {reduction_method} with {dims} dims"
-                )
-        else:
-            if loadings is not None and np.array_equal(loadings, custom_loadings):
-                logger.info("Custom loadings same as used before. Loading from cache")
-            else:
-                loadings = custom_loadings
-                logger.info(
-                    f"Using custom loadings with {dims} dims. Will overwrite any "
-                    f"previously used custom loadings"
-                )
-                self._delete_result(reduction_loc)
-        if harmonized_data is not None:
-            # Moved this statement here to print after the status of dim loadings
-            logger.info(f"Using existing harmonized data with {dims} dims")
-        elif harmonize:
+        asked["batch_columns"] = batch_columns if harmonize else []
+        harmonized_data = None
+        if harmonize:
             from ..harmony import import_harmonypy
 
-            # Without harmonypy, fail now rather than after transforming the data
-            import_harmonypy()
+            asked["batches"] = digest(batches)
+            stored = reusable_result(reduction, "harmonizedData", asked)
+            if stored is not None:
+                harmonized_data = from_zarr(stored, inline_array=True)
+                logger.info(f"Using existing harmonized data with {dims} dims")
+            else:
+                # Without harmonypy, fail now rather than after transforming the data
+                import_harmonypy()
 
+        ann = None
+        if not harmonize or harmonized_data is not None:
+            # An index that is there would keep Harmony from correcting the values again
+            ann = reusable_result(reduction, ann_name, asked)
+        knn = reusable_result(ann, knn_name, asked)
+        graph = reusable_result(knn, graph_name, asked)
         ann_idx = None
-        if ann_loc in self.zw:
-            reset_ann = False
-            if "isHarmonized" in self.zw[ann_loc].attrs:
-                if self.zw[ann_loc].attrs["isHarmonized"]:
-                    if harmonize is False:
-                        reset_ann = True
-                    if harmonized_data is None:
-                        reset_ann = True
-                else:
-                    if harmonize:
-                        reset_ann = True
-            else:
-                # Mostly for backward compatibility. An interrupted run of an older release
-                # can also have left an index of harmonized data without saying so.
-                if harmonize or "harmonizedData" in self.zw[reduction_loc]:
-                    reset_ann = True
-
-            if reset_ann:
-                self._delete_result(ann_loc)
-            else:
-                ann_idx = self._load_ann_index(
-                    ann_loc,
-                    ann_metric,
-                    dims if dims > 0 else data.shape[1],
-                    ann_index_fetcher,
-                )
-
-        if kmeans_loc in self.zw:
-            fit_kmeans = False
+        if ann is not None:
+            ann_idx = self._load_ann_index(
+                ann_loc,
+                ann_metric,
+                dims if dims > 0 else data.shape[1],
+                ann_index_fetcher,
+            )
+        kmeans_name = kmeans_loc.rsplit("/", 1)[1]
+        # Clusters are fitted on the values that Harmony did not correct
+        kmeans = reusable_result(reduction, kmeans_name, reduction_asked)
+        if kmeans is not None:
             logger.info(f"using existing kmeans cluster centers")
         disable_scaling = reduction_params.get("feat_scaling") is False
 
@@ -1270,7 +1080,7 @@ class GraphDataStore(BaseDataStore):
             nthreads=self.nthreads,
             ann_parallel=ann_parallel,
             rand_state=rand_state,
-            do_kmeans_fit=fit_kmeans,
+            do_kmeans_fit=kmeans is None,
             disable_scaling=disable_scaling,
             ann_idx=ann_idx,
             lsi_skip_first=reduction_params.get("lsi_skip_first", False),
@@ -1280,107 +1090,96 @@ class GraphDataStore(BaseDataStore):
             batches=batches,
         )
 
-        if reduction_loc not in self.zw:
+        if reduction is None:
             logger.debug(f"Saving loadings to {reduction_loc}")
-            self._new_result(reduction_loc)
-            set_attrs(self.zw[reduction_loc], {"reduction_params": reduction_params})
-            if ann_obj.loadings is not None:
-                # can be None when no dimred is performed
-                g = create_zarr_dataset(
-                    self.zw[reduction_loc],
-                    "reduction",
+            with new_result(normed, reduction_name, reduction_asked) as reduction:
+                # Scarf 0.36.0 reads the settings here
+                set_attrs(reduction, {"reduction_params": reduction_params})
+                if ann_obj.loadings is not None:
+                    # can be None when no dimred is performed
+                    g = create_zarr_dataset(
+                        reduction,
+                        "reduction",
+                        data.chunksize,
+                        "f8",
+                        ann_obj.loadings.shape,
+                    )
+                    g[:, :] = ann_obj.loadings
+        if harmonize and harmonized_data is None and ann_obj.harmonizedData is not None:
+            with new_result(
+                reduction,
+                "harmonizedData",
+                asked,
+                lambda: create_zarr_dataset(
+                    reduction,
+                    "harmonizedData",
                     data.chunksize,
                     "f8",
-                    ann_obj.loadings.shape,
-                )
-                g[:, :] = ann_obj.loadings
-            self._finish_result(reduction_loc)
-        if harmonize and harmonized_data is None and ann_obj.harmonizedData is not None:
-            self._delete_result(f"{reduction_loc}/harmonizedData")
-            g = create_zarr_dataset(
-                self.zw[reduction_loc],
-                "harmonizedData",
-                data.chunksize,
-                "f8",
-                ann_obj.harmonizedData.shape,
-            )
-            g[:] = ann_obj.harmonizedData
-            set_attrs(g, {"batches": batch_columns, "finished": True})
-        if ann_loc not in self.zw:
+                    ann_obj.harmonizedData.shape,
+                ),
+            ) as g:
+                g[:] = ann_obj.harmonizedData
+        if ann is None:
             logger.debug(f"Saving ANN index to {ann_loc}")
-            self.zw.create_group(
-                ann_loc, overwrite=True, attributes={"isHarmonized": harmonize}
-            )
-        if ann_idx is None:
-            if ann_index_saver is None:
-                ann_index_fn = self._ann_index_path(ann_loc)
-                if ann_index_fn is not None:
-                    ann_obj.annIdx.save_index(ann_index_fn)
-                else:
-                    logger.warning(
-                        "No custom `ann_index_saver` provided and local path is unknown"
-                    )
-            if ann_index_saver is not None:
-                try:
-                    ann_index_saver(ann_obj.annIdx, ann_loc)
-                except:
-                    logger.warning("Custom `ann_index_saver` failed")
+            with new_result(reduction, ann_name, asked) as ann:
+                # Scarf 0.36.0 reads it
+                set_attrs(ann, {"isHarmonized": harmonize})
+                self._save_ann_index(ann_obj.annIdx, ann_loc, ann_index_saver)
+        elif ann_idx is None:
+            self._save_ann_index(ann_obj.annIdx, ann_loc, ann_index_saver)
 
-        if fit_kmeans:
+        if kmeans is None:
             logger.debug(f"Saving kmeans clusters to {kmeans_loc}")
-            self._new_result(kmeans_loc)
-            g = create_zarr_dataset(
-                self.zw[kmeans_loc],
-                "cluster_centers",
-                (1000, 1000),
-                "f8",
-                ann_obj.kmeans.cluster_centers_.shape,
-            )
-            g[:, :] = ann_obj.kmeans.cluster_centers_
-            g = create_zarr_dataset(
-                self.zw[kmeans_loc],
-                "cluster_labels",
-                (100000,),
-                "f8",
-                ann_obj.clusterLabels.shape,
-            )
-            g[:] = ann_obj.clusterLabels
-            self._finish_result(kmeans_loc)
-        if knn_loc in self.zw and graph_loc in self.zw:
+            with new_result(reduction, kmeans_name, reduction_asked) as kmeans:
+                g = create_zarr_dataset(
+                    kmeans,
+                    "cluster_centers",
+                    (1000, 1000),
+                    "f8",
+                    ann_obj.kmeans.cluster_centers_.shape,
+                )
+                g[:, :] = ann_obj.kmeans.cluster_centers_
+                g = create_zarr_dataset(
+                    kmeans,
+                    "cluster_labels",
+                    (100000,),
+                    "f8",
+                    ann_obj.clusterLabels.shape,
+                )
+                g[:] = ann_obj.clusterLabels
+        if graph is not None:
             logger.info(f"KNN graph already exists will not recompute.")
         else:
             from ..knn_utils import self_query_knn, smoothen_dists
 
             recall = None
-            if knn_loc not in self.zw:
-                recall = self_query_knn(
-                    ann_obj=ann_obj,
-                    store=self._new_result(knn_loc),
-                    chunk_size=batch_size,
-                    nthreads=self.nthreads,
-                )
-                self._finish_result(knn_loc)
+            if knn is None:
+                with new_result(ann, knn_name, asked) as knn:
+                    recall = self_query_knn(
+                        ann_obj=ann_obj,
+                        store=knn,
+                        chunk_size=batch_size,
+                        nthreads=self.nthreads,
+                    )
                 recall = "%.2f" % recall
 
-            smoothen_dists(
-                self._new_result(graph_loc),
-                self.zw[knn_loc]["indices"],
-                self.zw[knn_loc]["distances"],
-                local_connectivity,
-                bandwidth,
-                batch_size,
-            )
-            self._finish_result(graph_loc)
+            with new_result(knn, graph_name, asked) as graph:
+                smoothen_dists(
+                    graph,
+                    knn["indices"],
+                    knn["distances"],
+                    local_connectivity,
+                    bandwidth,
+                    batch_size,
+                )
             if recall is not None:
                 logger.info(f"ANN recall: {recall}%")
 
         # From the graph upwards, so that each record leads to a whole graph when it is written
-        set_attrs(self.zw[knn_loc], {"latest_graph": graph_loc})
-        set_attrs(self.zw[ann_loc], {"isHarmonized": harmonize, "latest_knn": knn_loc})
-        set_attrs(
-            self.zw[reduction_loc], {"latest_ann": ann_loc, "latest_kmeans": kmeans_loc}
-        )
-        set_attrs(self.zw[normed_loc], {"latest_reduction": reduction_loc})
+        set_attrs(knn, {"latest_graph": graph_loc})
+        set_attrs(ann, {"latest_knn": knn_loc})
+        set_attrs(reduction, {"latest_ann": ann_loc, "latest_kmeans": kmeans_loc})
+        set_attrs(normed, {"latest_reduction": reduction_loc})
         if return_ann_object:
             return ann_obj
         if show_elbow_plot:
@@ -1393,6 +1192,44 @@ class GraphDataStore(BaseDataStore):
             else:
                 plot_elbow(var_exp)
         return None
+
+    def _feature_statistic(
+        self, normed: zarr.Group, name: str, values, message: str, zero: int
+    ) -> np.ndarray:
+        """Returns a statistic of each feature of normalized data, which is stored beside the data."""
+        asked = made_from(normed)
+        stored = reusable_result(normed, name, asked)
+        if stored is None:
+            computed = clean_array(
+                show_dask_progress(values, message, self.nthreads), zero
+            )
+            with new_result(
+                normed,
+                name,
+                asked,
+                lambda: create_zarr_dataset(
+                    normed, name, (100000,), "f8", computed.shape
+                ),
+            ) as stored:
+                stored[:] = computed
+        return stored[:]
+
+    def _save_ann_index(
+        self, ann_idx, ann_loc: str, ann_index_saver: Optional[Callable]
+    ) -> None:
+        if ann_index_saver is not None:
+            try:
+                ann_index_saver(ann_idx, ann_loc)
+            except:
+                logger.warning("Custom `ann_index_saver` failed")
+            return
+        ann_index_fn = self._ann_index_path(ann_loc)
+        if ann_index_fn is None:
+            logger.warning(
+                "No custom `ann_index_saver` provided and local path is unknown"
+            )
+        else:
+            ann_idx.save_index(ann_index_fn)
 
     def load_graph(
         self,
@@ -1418,7 +1255,8 @@ class GraphDataStore(BaseDataStore):
             use_k: Number of top k-nearest neighbours to keep in the graph. This value must be greater than 0 and less
                    the parameter k used. By default, all neighbours are used. (Default value: None)
             graph_loc: Zarr hierarchy where the graph is stored. If no value is provided then graph location is
-                       obtained from `_get_latest_graph_loc` method.
+                       obtained from `_get_latest_graph_loc` method. The cells of the graph are compared with those
+                       of `cell_key` if that is given too.
 
         Returns:
             A scipy sparse matrix representing cell neighbourhood graph.
@@ -1431,19 +1269,14 @@ class GraphDataStore(BaseDataStore):
 
         from scipy.sparse import triu
 
-        from_assay, cell_key, feat_key = self._get_latest_keys(
-            from_assay, cell_key, feat_key
-        )
-
         if graph_loc is None:
-            graph_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
-        elif graph_loc in self.zw:
-            self._check_cells_of_graph(graph_loc, cell_key)
-        if graph_loc not in self.zw:
-            raise ValueError(
-                f"{graph_loc} not found in zarr location. "
-                f"Run `make_graph` for assay {from_assay}"
+            graph_loc = self._get_latest_graph_loc(
+                *self._get_latest_keys(from_assay, cell_key, feat_key)
             )
+        elif cell_key is None:
+            self._results_at(graph_loc)
+        else:
+            self._check_inputs_of_graph(self._results_at(graph_loc)[0], cell_key)
         n_cells, graph = self._store_to_sparse(graph_loc, "csr", use_k)
         if symmetric is True:
             graph = symmetrize(graph)
@@ -1866,12 +1699,19 @@ class GraphDataStore(BaseDataStore):
         graph_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
         if integrated_graph is not None:
             graph_loc = self._integrated_graph_loc(integrated_graph)
-            self._check_cells_of_graph(graph_loc, cell_key)
+            self._check_inputs_of_graph(self._results_at(graph_loc)[0], cell_key)
 
-        dendrogram_loc = f"{graph_loc}/dendrogram"
-        # tuple are changed to list when saved as zarr attrs
-        if self._is_finished(dendrogram_loc) and force_recalc is False:
-            dendrogram = self.zw[dendrogram_loc][:]
+        stored_graph = self.zw[graph_loc]
+        asked = {
+            **made_from(stored_graph),
+            "symmetric_graph": bool(symmetric_graph),
+            "graph_upper_only": bool(graph_upper_only),
+        }
+        stored = None
+        if force_recalc is False:
+            stored = reusable_result(stored_graph, "dendrogram", asked)
+        if stored is not None:
+            dendrogram = stored[:]
             logger.info("Using existing dendrogram")
         else:
             paris = skn.hierarchy.Paris(reorder=False)
@@ -1885,17 +1725,16 @@ class GraphDataStore(BaseDataStore):
             )
             dendrogram = paris.fit_transform(graph)
             dendrogram[dendrogram == np.inf] = 0
-            self._delete_result(dendrogram_loc)
-            g = create_zarr_dataset(
-                self.zw[graph_loc],
-                dendrogram_loc.rsplit("/", 1)[1],
-                (5000,),
-                "f8",
-                (graph.shape[0] - 1, 4),
-            )
-            g[:] = dendrogram
-            self._finish_result(dendrogram_loc)
-        set_attrs(self.zw[graph_loc], {"latest_dendrogram": dendrogram_loc})
+            with new_result(
+                stored_graph,
+                "dendrogram",
+                asked,
+                lambda: create_zarr_dataset(
+                    stored_graph, "dendrogram", (5000,), "f8", dendrogram.shape
+                ),
+            ) as g:
+                g[:] = dendrogram
+        set_attrs(stored_graph, {"latest_dendrogram": f"{graph_loc}/dendrogram"})
 
         if balanced_cut:
             from ..dendrogram import BalancedCut
@@ -2011,8 +1850,9 @@ class GraphDataStore(BaseDataStore):
             use_k=use_k,
         )
         graph_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
-        if self._is_finished(f"{graph_loc}/dendrogram"):
-            dendrogram = self.zw[f"{graph_loc}/dendrogram"][:]
+        stored = find_result(self.zw[graph_loc], "dendrogram")
+        if stored is not None:
+            dendrogram = stored[:]
         else:
             raise KeyError(
                 "ERROR: Couldn't find the dendrogram for clustering. Please note that "
@@ -2114,20 +1954,24 @@ class GraphDataStore(BaseDataStore):
 
         graph_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
         magic_loc = f"{graph_loc}/magic_{t}"
-        if self._is_finished(magic_loc):
+        stored_graph = self.zw[graph_loc]
+        asked = made_from(stored_graph)
+        store = reusable_result(stored_graph, f"magic_{t}", asked)
+        if store is not None:
             logger.info("Using existing MAGIC diffusion operator")
-            if self._cachedMagicOperatorLoc == magic_loc:
+            # Another run can have made it again at the same location
+            cached = (magic_loc, store.attrs.get("run"))
+            if self._cachedMagicOperatorLoc == cached:
                 diff_op = self._cachedMagicOperator
             else:
                 n_cells, _ = self._get_graph_ncells_k(graph_loc)
-                store = self.zw[magic_loc]
                 diff_op = coo_matrix(
                     (store["data"][:], (store["row"][:], store["col"][:])),
                     shape=(n_cells, n_cells),
                 )
                 if cache_operator:
                     self._cachedMagicOperator = diff_op
-                    self._cachedMagicOperatorLoc = magic_loc
+                    self._cachedMagicOperatorLoc = cached
                 else:
                     self._cachedMagicOperator = None
                     self._cachedMagicOperatorLoc = None
@@ -2141,15 +1985,16 @@ class GraphDataStore(BaseDataStore):
             )
             diff_op = calc_diff_operator(graph, t)
             shape = diff_op.data.shape
-            store = self._new_result(magic_loc)
-            for i, j in zip(["row", "col", "data"], ["uint32", "uint32", "float32"]):
-                zg = create_zarr_dataset(store, i, (1000000,), j, shape)
-                zg[:] = diff_op.__getattribute__(i)
-            self._finish_result(magic_loc)
-            set_attrs(self.zw[graph_loc], {"latest_magic": magic_loc})
+            with new_result(stored_graph, f"magic_{t}", asked) as store:
+                for i, j in zip(
+                    ["row", "col", "data"], ["uint32", "uint32", "float32"]
+                ):
+                    zg = create_zarr_dataset(store, i, (1000000,), j, shape)
+                    zg[:] = diff_op.__getattribute__(i)
+            set_attrs(stored_graph, {"latest_magic": magic_loc})
             if cache_operator:
                 self._cachedMagicOperator = diff_op
-                self._cachedMagicOperatorLoc = magic_loc
+                self._cachedMagicOperatorLoc = (magic_loc, store.attrs.get("run"))
             else:
                 self._cachedMagicOperator = None
                 self._cachedMagicOperatorLoc = None
@@ -2333,12 +2178,14 @@ class GraphDataStore(BaseDataStore):
                 symmetric=False,
                 upper_only=False,
             ).tocsr()
-            levels = self._knn_loc_levels(self._get_latest_knn_loc(assay_name))
-            reduction = self.zw["/".join(levels[:3])]
-            if self.zw["/".join(levels[:4])].attrs.get("isHarmonized"):
+            normed, reduction, ann, _ = self._results_at(
+                self._get_latest_knn_loc(assay_name)
+            )
+            corrected = self._corrected_values(reduction, ann)
+            if corrected is not None:
                 # The values that the neighbours in the graph were found with
-                return g, self._harmonized_data("/".join(levels[:3]))[:]
-            data = from_zarr(self.zw["/".join(levels[:2])]["data"], inline_array=True)
+                return g, corrected[:]
+            data = from_zarr(normed["data"], inline_array=True)
             if "reduction" not in reduction:
                 logger.warning(
                     f"No dimension reduction was user for {assay_name} data. "
@@ -2377,11 +2224,11 @@ class GraphDataStore(BaseDataStore):
                 f"Method {method} not supported, choose one of these: 'snn', 'wnn'"
             )
 
-        cells_hashes = {
-            hash(tuple(self.cells.active_index(self._get_latest_cell_key(x))))
+        cells = {
+            digest(self.cells.active_index(self._get_latest_cell_key(x)))
             for x in assays
         }
-        if len(cells_hashes) > 1:
+        if len(cells) > 1:
             raise ValueError(
                 "ERROR: The latest graphs of the assays were made from different cells. Run `make_graph` "
                 "for each assay with cell keys that select the same cells"
@@ -2393,31 +2240,25 @@ class GraphDataStore(BaseDataStore):
         ig_loc = self._integratedGraphsLoc
         if ig_loc not in self.zw:
             self.zw.create_group(ig_loc)
-        store = self._new_result(f"{ig_loc}/{label}")
-        set_attrs(
-            store,
-            {
-                "n_cells": n_cells,
-                "n_neighbors": n_neighbors,
-                "cells_hash": cells_hashes.pop(),
-            },
-        )
-
-        zge = create_zarr_dataset(
-            store,
-            f"edges",
-            (chunk_size,),
-            (np.uint32, np.uint32),
-            (n_cells * n_neighbors, 2),
-        )
-        zgw = create_zarr_dataset(
-            store, f"weights", (chunk_size,), np.float64, (n_cells * n_neighbors)
-        )
-
-        zge[:, 0] = merged_graph.row
-        zge[:, 1] = merged_graph.col
-        zgw[:] = merged_graph.data
-        self._finish_result(f"{ig_loc}/{label}")
+        with new_result(self.zw[ig_loc], label, {"cells": cells.pop()}) as store:
+            set_attrs(store, {"n_cells": n_cells, "n_neighbors": n_neighbors})
+            zge = create_zarr_dataset(
+                store,
+                f"edges",
+                (chunk_size,),
+                (np.uint32, np.uint32),
+                (n_cells * n_neighbors, 2),
+            )
+            zgw = create_zarr_dataset(
+                store,
+                f"weights",
+                (chunk_size,),
+                np.float64,
+                (n_cells * n_neighbors),
+            )
+            zge[:, 0] = merged_graph.row
+            zge[:, 1] = merged_graph.col
+            zgw[:] = merged_graph.data
 
 
 def _require_working_pcst_fast() -> None:

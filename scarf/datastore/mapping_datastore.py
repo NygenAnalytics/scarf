@@ -2,11 +2,19 @@ from typing import Generator, Tuple, List, Dict, Union, Callable, Optional
 
 import numpy as np
 import pandas as pd
+import zarr
 from dask import array as daskarr
 from scipy.sparse import csr_matrix
 
 from .graph_datastore import GraphDataStore
 from ..assay import Assay, RNAassay
+from ..stored_results import (
+    REDUCTION_PARAM_DEFAULTS,
+    digest,
+    find_result,
+    made_from,
+    new_result,
+)
 from ..utils import (
     show_dask_progress,
     clean_array,
@@ -112,6 +120,9 @@ class MappingDatastore(GraphDataStore):
 
         knn_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
         knn_loc = knn_loc.rsplit("/", 1)[0]
+        normed, reduction, *_ = self._results_at(knn_loc)
+        # The target is projected with the loadings of the graph, so it needs its features
+        self._check_inputs_of_graph(normed, cell_key, features=True)
         feat_idx = align_features(
             source_assay,
             target_assay,
@@ -165,10 +176,6 @@ class MappingDatastore(GraphDataStore):
                 feat_key,
                 reduction_method=self._knn_loc_levels(knn_loc)[2].split("__")[1],
             )
-            reduction_loc = (
-                f"{from_assay}/normed__{cell_key}__{feat_key}/"
-                f"reduction__{reduction_method}__{dims}__{pca_cell_key}"
-            )
             graph_settings = dict(
                 log_transform=log_transform,
                 renormalize_subset=renormalize_subset,
@@ -188,9 +195,11 @@ class MappingDatastore(GraphDataStore):
                 n_centroids=n_centroids,
                 local_connectivity=local_connectivity,
                 bandwidth=bandwidth,
-                **(
-                    self._stored_reduction_params(reduction_loc, reduction_method) or {}
-                ),
+                **{
+                    x: v
+                    for x, v in made_from(reduction).items()
+                    if x in REDUCTION_PARAM_DEFAULTS[reduction_method]
+                },
             )
             ann_obj = self.make_graph(
                 from_assay=from_assay,
@@ -231,23 +240,41 @@ class MappingDatastore(GraphDataStore):
                 ann_obj.sigma = clean_array(sigma, 1)
         if "projections" not in source_assay.z:
             source_assay.z.create_group("projections")
-        store = source_assay.z["projections"].create_group(target_name, overwrite=True)
-        nc, nk = target_data.shape[0], save_k
-        zi = create_zarr_dataset(store, "indices", (batch_size,), "u8", (nc, nk))
-        zd = create_zarr_dataset(store, "distances", (batch_size,), "f8", (nc, nk))
-        entry_start = 0
-        for i in tqdmbar(
-            target_data.blocks,
-            desc=f"Mapping cells from {target_name}",
-            total=target_data.numblocks[0],
-        ):
-            a: np.ndarray = controlled_compute(i, self.nthreads)
-            ki, kd = ann_obj.transform_ann(ann_obj.reducer(a), k=save_k)
-            entry_end = entry_start + len(ki)
-            zi[entry_start:entry_end, :] = ki
-            zd[entry_start:entry_end, :] = kd
-            entry_start = entry_end
+        cells = {"cells": digest(self.cells.active_index(cell_key))}
+        with new_result(source_assay.z["projections"], target_name, cells) as store:
+            nc, nk = target_data.shape[0], save_k
+            zi = create_zarr_dataset(store, "indices", (batch_size,), "u8", (nc, nk))
+            zd = create_zarr_dataset(store, "distances", (batch_size,), "f8", (nc, nk))
+            entry_start = 0
+            for i in tqdmbar(
+                target_data.blocks,
+                desc=f"Mapping cells from {target_name}",
+                total=target_data.numblocks[0],
+            ):
+                a: np.ndarray = controlled_compute(i, self.nthreads)
+                ki, kd = ann_obj.transform_ann(ann_obj.reducer(a), k=save_k)
+                entry_end = entry_start + len(ki)
+                zi[entry_start:entry_end, :] = ki
+                zd[entry_start:entry_end, :] = kd
+                entry_start = entry_end
         return None
+
+    def _mapping(self, from_assay: str, target_name: str, cell_key: str) -> zarr.Group:
+        """Returns the result of `run_mapping` for a target, if it was mapped onto the cells of `cell_key`."""
+        name = member_name(target_name, "target_name")
+        assay = self.zw[from_assay]
+        stored = find_result(assay.get("projections"), name)
+        if stored is None:
+            raise KeyError(
+                f"ERROR: There is no finished mapping of {target_name}. Please run `run_mapping`"
+            )
+        cells = digest(self.cells.active_index(cell_key))
+        if made_from(stored).get("cells", cells) != cells:
+            raise ValueError(
+                f"{target_name} was mapped onto other cells than `{cell_key}` selects now. Run `run_mapping` again "
+                f"for these cells."
+            )
+        return stored
 
     def get_mapping_score(
         self,
@@ -285,13 +312,7 @@ class MappingDatastore(GraphDataStore):
         """
         if from_assay is None:
             from_assay = self._defaultAssay
-        store_loc = f"{from_assay}/projections/{target_name}"
-        if store_loc not in self.zw:
-            raise KeyError(
-                f"ERROR: Projections have not been computed for {target_name} in th latest graph. Please"
-                f" run `run_mapping` or update latest_graph by running `make_graph` with desired parameters"
-            )
-        store = self.zw[store_loc]
+        store = self._mapping(from_assay, target_name, cell_key)
 
         indices = store["indices"][:]
         dists = store["distances"][:]
@@ -355,12 +376,7 @@ class MappingDatastore(GraphDataStore):
         """
         if from_assay is None:
             from_assay = self._defaultAssay
-        store_loc = f"{from_assay}/projections/{target_name}"
-        if store_loc not in self.zw:
-            raise KeyError(
-                f"ERROR: Projections have not been computed for {target_name} in th latest graph. Please"
-                f" run `run_mapping` or update latest_graph by running `make_graph` with desired parameters"
-            )
+        store = self._mapping(from_assay, target_name, cell_key)
         if reference_class_group is None:
             raise ValueError(
                 "ERROR: A value is required for the parameter `reference_class_group`. "
@@ -377,7 +393,6 @@ class MappingDatastore(GraphDataStore):
                 raise TypeError("ERROR:  `target_subset` should be <list> type")
             target_subset = {x: None for x in target_subset}
 
-        store = self.zw[store_loc]
         indices = store["indices"][:]
         dists = store["distances"][:]
 
@@ -439,9 +454,8 @@ class MappingDatastore(GraphDataStore):
         edges = self.zw[graph_loc]["edges"][:]
         weights = self.zw[graph_loc]["weights"][:]
         ref_n_cells = self.cells.fetch_all(cell_key).sum()
-        store = self.zw[from_assay]["projections"]
         indices = [
-            store[member_name(x, "target_names")]["indices"] for x in target_names
+            self._mapping(from_assay, x, cell_key)["indices"] for x in target_names
         ]
         pidx = np.vstack([x[:, :use_k] for x in indices])
         n_cells = [ref_n_cells] + [x.shape[0] for x in indices]

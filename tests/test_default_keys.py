@@ -65,7 +65,7 @@ NEED_A_GRAPH = {
 def test_keys_without_a_graph_are_named(ds, method):
     with pytest.raises(
         KeyError,
-        match="no graph of assay 'RNA' for cell key 'I' and feature key 'few'.*`make_graph`",
+        match="no finished graph of assay 'RNA' for cell key 'I' and feature key 'few'.*`make_graph`",
     ):
         getattr(ds, method)(cell_key="I", **NEED_A_GRAPH[method])
 

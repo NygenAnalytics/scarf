@@ -188,7 +188,7 @@ def test_mapping_without_a_graph_says_what_to_do(made_once, tmp_path):
     ds.RNA.feats.insert("I__few", np.arange(N_GENES) < 10)
 
     with pytest.raises(
-        KeyError, match="no graph of assay 'RNA'.*'few'. Run `make_graph`"
+        KeyError, match="no finished graph of assay 'RNA'.*'few'. Run `make_graph`"
     ):
         map_onto_itself(ds, feat_key="few")
 

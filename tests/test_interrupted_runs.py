@@ -11,7 +11,7 @@ import pytest
 import zarr
 
 import scarf
-from scarf.utils import _LocalFolder, load_zarr, member_names, set_attrs
+from scarf.utils import _LocalFolder, load_zarr, member_names
 from scarf.writers import create_cell_data, create_zarr_count_assay
 
 N_CELLS = 80
@@ -103,13 +103,14 @@ def results_without_index(path):
     for name, node in root.members(max_depth=None):
         if isinstance(node, zarr.Array):
             found[name] = node[:]
-        # A result can be whole when the run stops before it is marked as finished
-        assert node.attrs.get("finished", True) and not node.attrs.get("deleting")
+        assert "made_from" in node.attrs or "run" not in node.attrs
+        assert not node.attrs.get("deleting")
+        # Each run has another name
         found.update(
             {
                 (name, k): v
                 for k, v in node.attrs.items()
-                if k not in ("finished", "deleting")
+                if k not in ("run", "deleting")
             }
         )
     found["latest"] = root.attrs["latest_reduction"]
@@ -138,9 +139,8 @@ def without_records(path):
     """Takes away what Scarf 0.36.0 did not store."""
     for node in [x for _, x in zarr.open_group(str(path)).members(max_depth=None)]:
         attrs = dict(node.attrs)
-        if attrs.keys() & {"finished", "cells_hash"}:
-            attrs.pop("finished", None)
-            attrs.pop("cells_hash", None)
+        for name in attrs.keys() & {"run", "made_from"}:
+            del attrs[name]
             node.attrs.put(attrs)
 
 
@@ -160,7 +160,14 @@ def test_a_stopped_run_is_completed_by_the_next(
         if used is not None:
             np.testing.assert_array_equal(used, graph)
         open_store(copy).make_graph(**SETTINGS)
-        assert_same(results(copy), expected)
+        found = results(copy)
+        if release == "0.36.0":
+            # What was whole is used as it is, and tells less of what it was made from
+            for name in [x for x in expected if x[-1] == "made_from"]:
+                record = found.get(name, {})
+                assert record.items() <= expected[name].items()
+                found[name] = expected[name]
+        assert_same(found, expected)
     assert any("left unfinished by an interrupted run" in x for x in scarf_warnings)
 
 
@@ -211,7 +218,8 @@ def halve(path, loc, release):
     if release == "0.36.0":
         without_records(path)
     else:
-        set_attrs(zarr.open_group(str(path))[loc], {"finished": False})
+        node = zarr.open_group(str(path))[loc]
+        node.attrs.put({k: v for k, v in node.attrs.items() if k != "made_from"})
 
 
 @pytest.fixture
@@ -247,7 +255,7 @@ def test_half_of_a_kmeans_result_is_refused_and_made_again(ds, path, release):
     halve(path, f"{NORMED}/reduction__pca__3__I/kmeans__4__4466", release)
     ds = open_store(path)
 
-    with pytest.raises(ValueError, match="kmeans.*unfinished.*Run `make_graph` again"):
+    with pytest.raises(ValueError, match="k-means.*unfinished.*Run `make_graph` again"):
         ds._get_ini_embed("RNA", "I", "few", 2)
 
     ds.make_graph(**SETTINGS)

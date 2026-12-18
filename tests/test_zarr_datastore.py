@@ -10,6 +10,7 @@ import zarr
 
 import scarf
 from scarf.metadata import MetaData
+from scarf.stored_results import digest
 from scarf.utils import load_zarr, logger, member_names
 from scarf.writers import create_zarr_obj_array
 
@@ -304,11 +305,12 @@ def test_an_integrated_graph_records_its_cells_and_neighbours(
     ds.integrate_assays(["RNA", "ADT"], label="both")
 
     stored = load_zarr(str(path), "r")[f"{ds._integratedGraphsLoc}/both"]
-    assert dict(stored.attrs) == {
+    attrs = dict(stored.attrs)
+    assert attrs.pop("run")
+    assert attrs == {
         "n_cells": N_CELLS,
         "n_neighbors": 5,
-        "cells_hash": hash(tuple(range(N_CELLS))),
-        "finished": True,
+        "made_from": {"cells": digest(np.arange(N_CELLS))},
     }
     assert type(stored.attrs["n_cells"]) is int
 

@@ -21,6 +21,7 @@ from dask.base import tokenize
 from scipy.sparse import csr_matrix, vstack
 
 from .metadata import MetaData
+from .stored_results import digest, new_result, reopened, reusable_result
 from .utils import (
     attrs_lock,
     controlled_compute,
@@ -733,54 +734,44 @@ class Assay:
             feat_key = cell_key + "__" + feat_key
         cell_idx, feat_idx = self._get_cell_feat_idx(cell_key, feat_key)
         subset_hash = self._create_subset_hash(cell_idx, feat_idx)
-        # `GraphDataStore._check_cells_of_graph` compares it when a graph is used
-        cells_hash = hash(tuple(cell_idx))
         subset_params = {
             "log_transform": log_transform,
             "renormalize_subset": renormalize_subset,
         }
-        if location in self.z:
-            if (
-                # Written last, so data without it were not finished
-                subset_hash == self.z[location].attrs.get("subset_hash")
-                and subset_params == self.z[location].attrs["subset_params"]
-            ):
-                logger.info(
-                    f"Using existing normalized data with cell key {cell_key} and feat key {feat_key}"
+        method = getattr(self.normMethod, "__qualname__", "<no name>")
+        asked = {
+            "n_cells": len(cell_idx),
+            "cells": digest(cell_idx),
+            "features": digest(feat_idx),
+            "subset_hash": subset_hash,
+            **subset_params,
+            # A lambda or a partial has no name of its own. It is told by its
+            # place in memory, so another session makes the data again.
+            "normalization": repr(self.normMethod) if "<" in method else method,
+            "size_factor": self.sf,
+        }
+        stored = reusable_result(reopened(self.z), location, asked)
+        if stored is not None:
+            logger.info(
+                f"Using existing normalized data with cell key {cell_key} and feat key {feat_key}"
+            )
+            if "made_from" not in stored.attrs:
+                # Scarf 0.36.0 and earlier did not tell the method and the size factor
+                del asked["normalization"], asked["size_factor"]
+                set_attrs(stored, {"made_from": asked})
+        else:
+            vals = self.normed(
+                cell_idx,
+                feat_idx,
+                log_transform=log_transform,
+                renormalize_subset=renormalize_subset,
+            )
+            with new_result(self.z, location, asked) as stored:
+                dask_to_zarr(vals, stored, "data", batch_size, self.nthreads)
+                # Scarf 0.36.0 needs both to open the data
+                set_attrs(
+                    stored, {"subset_hash": subset_hash, "subset_params": subset_params}
                 )
-                if "cells_hash" not in self.z[location].attrs:
-                    # Saved by Scarf 0.36.0 or earlier
-                    set_attrs(self.z[location], {"cells_hash": cells_hash})
-                if update_keys:
-                    set_attrs(
-                        self.z,
-                        {
-                            "latest_feat_key": (
-                                feat_key.split("__", 1)[1] if feat_key != "I" else "I"
-                            ),
-                            "latest_cell_key": cell_key,
-                        },
-                    )
-                return from_zarr(self.z[location + "/data"], inline_array=True)
-            # Without its hash, what an interrupted deletion leaves is not used
-            set_attrs(self.z[location], {"subset_hash": None})
-        # Creating group here to overwrite all children, also those that an interrupted deletion left
-        self.z.create_group(location, overwrite=True)
-        vals = self.normed(
-            cell_idx,
-            feat_idx,
-            log_transform=log_transform,
-            renormalize_subset=renormalize_subset,
-        )
-        dask_to_zarr(vals, self.z, location + "/data", batch_size, self.nthreads)
-        set_attrs(
-            self.z[location],
-            {
-                "subset_hash": subset_hash,
-                "subset_params": subset_params,
-                "cells_hash": cells_hash,
-            },
-        )
         if update_keys:
             set_attrs(
                 self.z,
@@ -791,7 +782,7 @@ class Assay:
                     "latest_cell_key": cell_key,
                 },
             )
-        return from_zarr(self.z[location + "/data"], inline_array=True)
+        return from_zarr(stored["data"], inline_array=True)
 
     def iter_normed_feature_wise(
         self,

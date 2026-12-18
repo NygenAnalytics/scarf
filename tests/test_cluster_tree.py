@@ -111,7 +111,7 @@ def test_a_tree_of_an_older_release_is_made_again(ds, drawn):
     (name,) = [x for x, _ in ds.z.members(max_depth=None) if x.endswith("_coalesced_4")]
     tree = ds.z[name]
     # Scarf 0.36.0 stored the labels themselves, and no record
-    attrs = {k: v for k, v in tree.attrs.items() if k not in ("made_from", "finished")}
+    attrs = {k: v for k, v in tree.attrs.items() if k not in ("made_from", "run")}
     tree.attrs.put(attrs)
     stored = tree["partition_id"][:]
     tree["partition_id"][:] = [x if x == "-1" else str(int(x) + 1) for x in stored]
@@ -131,7 +131,7 @@ def test_a_tree_is_drawn_in_a_store_that_is_read_only(
     if not stored:
         # A tree of Scarf 0.36.0, which has no record
         attrs = dict(ds.z[name].attrs)
-        del attrs["made_from"], attrs["finished"]
+        del attrs["made_from"], attrs["run"]
         ds.z[name].attrs.put(attrs)
     files = {p: p.stat().st_mtime_ns for p in path.rglob("*")}
 

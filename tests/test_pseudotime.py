@@ -21,6 +21,7 @@ from scipy.sparse import csr_matrix
 from scipy.stats import pearsonr
 
 import scarf
+from scarf.stored_results import digest, new_result
 from scarf.utils import logger, set_attrs
 
 GRAPH_LABEL = "handmade"
@@ -63,20 +64,27 @@ def store_with_graph(path, n_cells, edges, weights=None, counts=None):
         min_cells_per_feature=0,
         nthreads=1,
     )
-    # The layout that `integrate_assays` writes and `load_graph` reads
-    group = ds.zw.create_group(f"integratedGraphs/{GRAPH_LABEL}")
-    group.attrs["n_cells"] = n_cells
-    group.attrs["n_neighbors"] = 1
-    group.create_array("edges", data=np.asarray(edges, dtype=np.uint64))
-    group.create_array("weights", data=np.asarray(weights, dtype=np.float64))
-    # The attributes that lead from cell key I and feature key I to their latest graph
-    normed = "RNA/normed__I__I"
-    ds.zw.create_group(normed).attrs["latest_reduction"] = f"{normed}/reduction"
-    ds.zw.create_group(f"{normed}/reduction").attrs["latest_ann"] = f"{normed}/ann"
-    ds.zw.create_group(f"{normed}/ann").attrs["latest_knn"] = f"{normed}/knn"
-    ds.zw.create_group(f"{normed}/knn").attrs["latest_graph"] = (
-        f"integratedGraphs/{GRAPH_LABEL}"
-    )
+    # The results that `make_graph` stores, each below the one it is made from
+    made_from = {
+        "n_cells": n_cells,
+        "cells": digest(np.arange(n_cells)),
+        "features": digest(np.arange(counts.shape[1])),
+    }
+    names = {
+        "reduction": "reduction__pca__2__I",
+        "ann": "ann__l2__50__50__48__1",
+        "knn": "knn__1",
+        "graph": "graph__1.0__1.5",
+    }
+    group, name = ds.zw["RNA"], "normed__I__I"
+    for kind, below in names.items():
+        with new_result(group, name, made_from) as result:
+            set_attrs(result, {f"latest_{kind}": f"{result.path}/{below}"})
+        group, name = result, below
+    group.create_array("indices", data=np.zeros((n_cells, 1), dtype=np.uint64))
+    with new_result(group, name, made_from) as graph:
+        graph.create_array("edges", data=np.asarray(edges, dtype=np.uint64))
+        graph.create_array("weights", data=np.asarray(weights, dtype=np.float64))
     return ds
 
 
