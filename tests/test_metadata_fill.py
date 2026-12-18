@@ -70,3 +70,42 @@ def test_text_column_of_a_subset_keeps_its_width(table):
     stored = table.fetch_all("label")
     np.testing.assert_array_equal(stored[ACTIVE], values)
     np.testing.assert_array_equal(stored[~ACTIVE], "NA")
+
+
+@pytest.mark.parametrize("kind", ["U", "S", "O"])
+def test_the_fill_value_of_text_is_not_cut(table, kind):
+    # Labels of one letter, one of which is the start of "nan"
+    values = np.array(list("nmenmen"), dtype=kind)
+
+    table.insert("state", values, key="subset")
+    table.insert("named", values, fill_value="unknown", key="subset")
+
+    expected = np.full(N_ROWS, "nan", dtype="<U7")
+    expected[ACTIVE] = list("nmenmen")
+    np.testing.assert_array_equal(table.fetch_all("state"), expected)
+    np.testing.assert_array_equal(table.fetch_all("named")[~ACTIVE], "unknown")
+    np.testing.assert_array_equal(table.fetch("named", key="subset"), list("nmenmen"))
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.uint8])
+def test_zero_is_not_filled_in_where_it_is_a_label(table, dtype):
+    values = np.arange(ACTIVE.sum(), dtype=dtype)
+
+    with pytest.raises(ValueError, match="`values` hold 0, .* `subset` leaves out"):
+        table.insert("cluster", values, key="subset")
+    assert "cluster" not in table.columns
+
+    # A value that the caller chooses is taken, also 0.
+    table.insert("cluster", values, fill_value=0, key="subset")
+    np.testing.assert_array_equal(table.fetch_all("cluster")[~ACTIVE], 0)
+    table.insert("marked", values.astype(np.int64), fill_value=-1, key="subset")
+    np.testing.assert_array_equal(table.fetch_all("marked")[~ACTIVE], -1)
+    np.testing.assert_array_equal(table.fetch("marked", key="subset"), values)
+
+
+def test_a_column_for_all_rows_may_hold_zeros_and_false(table):
+    table.insert("cluster", np.arange(N_ROWS))
+    table.insert("flag", np.arange(ACTIVE.sum()) % 2 == 0, key="subset")
+
+    assert table.fetch_all("cluster").tolist() == list(range(N_ROWS))
+    assert not table.fetch_all("flag")[~ACTIVE].any()

@@ -522,3 +522,18 @@ def test_two_open_sessions_keep_what_the_other_records(store, load_datastore):
     assert third.load_graph(symmetric=False, upper_only=False).shape == (40, 40)
     assert "RNA_percentG1" in third.RNA.attrs["percentFeatures"]
     assert type(third.Modules).__name__ == "RNAassay"
+
+
+def test_relabelled_cells_of_a_key_are_stored_for_those_cells(store, load_datastore):
+    ds = load_datastore(store)
+    key = np.arange(N_CELLS) % 4 != 0
+    ds.cells.insert("chosen", key)
+    ds.cells.insert("cluster", np.arange(N_CELLS) % 3 + 1)
+    ds.cells.insert("type", np.array(["x", "y", "z"])[np.arange(N_CELLS) % 3])
+
+    ds.smart_label("cluster", "type", cell_key="chosen", new_col_name="named")
+
+    named = ds.cells.fetch_all("named")
+    assert named[~key].tolist() == ["nan"] * int((~key).sum())
+    expected = np.array(["xa", "ya", "za"])[np.arange(N_CELLS) % 3]
+    np.testing.assert_array_equal(named[key], expected[key])

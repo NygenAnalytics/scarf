@@ -1301,7 +1301,7 @@ class DataStore(MappingDatastore):
         if new_col_name is None:
             return ret_val
         else:
-            self.cells.insert(new_col_name, ret_val, overwrite=True)
+            self.cells.insert(new_col_name, ret_val, key=cell_key, overwrite=True)
 
     def plot_cells_dists(
         self,

@@ -327,6 +327,7 @@ class MetaData:
 
         if isinstance(values, np.ndarray) is False:
             values = np.array(values)
+        zero_chosen_here = False
         if auto_fill_disable is False:
             if values.dtype == bool:
                 fill_value = False
@@ -335,6 +336,7 @@ class MetaData:
                     if np.isnan(fill_value):
                         if min(values) > -1:
                             fill_value = 0
+                            zero_chosen_here = True
                         else:
                             raise ValueError("`fill_value should be an integer value. ")
                 except TypeError:
@@ -353,7 +355,17 @@ class MetaData:
                     f" Chosen key ({key}) has {v_n} active rows"
                 )
             else:
-                a = np.empty(self.N, dtype=values.dtype)
+                dtype = values.dtype
+                if zero_chosen_here and (values == 0).any():
+                    raise ValueError(
+                        f"ERROR: `values` hold 0, which the rows that `{key}` leaves out would get too. "
+                        f"Please provide a `fill_value` that marks them, such as -1."
+                    )
+                if dtype.kind in "US":
+                    # Wide enough for the fill value, which would be cut to the width of `values`
+                    fill = np.array([str(fill_value)]).astype(dtype.kind)
+                    dtype = np.promote_types(dtype, fill.dtype)
+                a = np.empty(self.N, dtype=dtype)
                 a[k] = values
                 a[~k] = fill_value
                 return a
@@ -429,7 +441,8 @@ class MetaData:
         Args:
             column_name (str): Name of column to modify.
             values (np.array): Values the column should contain.
-            fill_value (Any = np.nan): Value to fill unassigned slots with.
+            fill_value (Any = np.nan): Value to fill unassigned slots with. By default, these are NaN, 'nan' in a
+                        column of text, False in a boolean one and 0 in one of integers, unless 0 is one of the values.
             key (str = 'I'):
             overwrite (bool = False): Should function overwrite column if it already exists?
             location (str = 'primary'):
