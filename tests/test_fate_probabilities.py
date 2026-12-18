@@ -8,7 +8,7 @@ from tests.graph_stores import store_with_graph
 
 N_CELLS = 90
 SINKS = ["B", "T/NK", "Mono"]
-COLUMNS = ["RNA_fate_B", "RNA_fate_T_NK", "RNA_fate_Mono"]
+COLUMNS = ["RNA_fate__B", "RNA_fate__T_NK", "RNA_fate__Mono"]
 
 
 def solved(weights, pseudotime, groups, sinks, beta):
@@ -188,7 +188,7 @@ def test_probabilities_lie_on_the_cells_of_the_keys(scattered, subset):
         [2, 1],
         10,
     )
-    found = stored(ds, [f"RNA_{key}_fate_2", f"RNA_{key}_fate_1"])
+    found = stored(ds, [f"RNA_{key}_fate__2", f"RNA_{key}_fate__1"])
     np.testing.assert_allclose(found, expected, atol=5e-6, rtol=0)
     assert np.isnan(found[~cells]).all() and not np.isnan(found[cells]).any()
 
@@ -214,7 +214,7 @@ def test_probabilities_follow_the_pseudotime_of_the_same_cells(scattered):
         cell_key="used",
         subset_cell_key="inner",
     )
-    found = stored(ds, ["RNA_inner_fate_1", "RNA_inner_fate_2"])
+    found = stored(ds, ["RNA_inner_fate__1", "RNA_inner_fate__2"])
     scored = ~np.isnan(ds.cells.fetch_all(ptime))
     np.testing.assert_array_equal(~np.isnan(found).any(axis=1), scored)
 
@@ -231,12 +231,12 @@ def test_groups_match_as_those_of_the_pseudotime_do(ds):
 
     for sinks in ([1, 2, 3], [np.int64(1), np.int8(2), 3], list(np.arange(1, 4))):
         fate(ds, source_sink_key="code", sinks=sinks, label="coded")
-        found = stored(ds, [f"RNA_coded_{i}" for i in (1, 2, 3)])
+        found = stored(ds, [f"RNA_coded__{i}" for i in (1, 2, 3)])
         np.testing.assert_array_equal(found, expected)
     for sinks in ([True, False], [np.True_, np.False_]):
         fate(ds, source_sink_key="is_b", sinks=sinks, label="flag")
         ends = ds.cells.fetch_all("is_b")[:80]
-        assert ds.cells.fetch_all("RNA_flag_True")[:80].tolist() == ends.tolist()
+        assert ds.cells.fetch_all("RNA_flag__True")[:80].tolist() == ends.tolist()
 
     # Text is not taken for a number, by either method
     for key, sinks in (("code", ["1"]), ("is_b", ["True"])):
@@ -248,25 +248,121 @@ def test_groups_match_as_those_of_the_pseudotime_do(ds):
             )
 
 
-def test_other_sinks_replace_the_columns_of_the_label(ds):
+def assert_one_result(ds, prefix, sinks):
+    """Only the columns of these sinks have the prefix, and those of a cell add up to 1."""
+    columns = {x for x in ds.cells.columns if x.startswith(prefix)}
+    assert columns == {f"{prefix}{x}" for x in sinks}
+    total = np.nansum(stored(ds, sorted(columns)), axis=1)
+    np.testing.assert_allclose(total[total > 0], 1, atol=1e-6)
+
+
+def test_another_run_replaces_the_columns_of_its_label_only(ds):
     cells = ds.cells
     cells.insert("sub", np.arange(N_CELLS) < 80)
-    fate(ds)
-    fate(ds, label="kept")
-    fate(ds, label="fate_B")
+    # Labels that begin like this one, one of which made the same name before
+    fate(ds, label="fate_T")
+    fate(ds, label="fat")
     fate(ds, subset_cell_key="sub")
-    # Columns of the user, one of them beside a result and one in its place
-    cells.insert("RNA_fate_notes", np.arange(N_CELLS))
-    cells.insert("RNA_fate_Mono", np.arange(N_CELLS), overwrite=True)
-    others = {x: cells.fetch_all(x) for x in cells.columns if x not in COLUMNS[:2]}
+    for name in ("RNA_fate_notes", "RNA_fate", "my_RNA_fate__B"):
+        cells.insert(name, np.arange(N_CELLS))
+    others = {x: cells.fetch_all(x) for x in cells.columns}
+    groups = cells.fetch_all("group")
+    groups[60], groups[61] = "a__b", "_c"
+    cells.insert("odd", groups, overwrite=True)
+    others["odd"] = groups
 
-    fate(ds, sinks=["B", "progenitor"])
+    for key, sinks in (
+        ("group", SINKS[::2]),
+        ("odd", ["a__b", "_c", "B"]),
+        ("group", ["B", "progenitor"]),
+    ):
+        fate(ds, source_sink_key=key, sinks=sinks)
 
-    assert set(cells.columns) == {*others, "RNA_fate_B", "RNA_fate_progenitor"}
+        assert_one_result(ds, "RNA_fate__", sinks)
+        kept = {x for x in cells.columns if not x.startswith("RNA_fate__")}
+        assert kept == set(others)
     for name, values in others.items():
         np.testing.assert_array_equal(cells.fetch_all(name), values, err_msg=name)
-    found = stored(ds, ["RNA_fate_B", "RNA_fate_progenitor"])
-    np.testing.assert_allclose(np.nansum(found[:80], axis=1), 1, atol=1e-6)
+
+
+def test_labels_that_meet_have_columns_of_their_own(ds):
+    groups = ds.cells.fetch_all("group")
+    groups[60:62], groups[62:64] = "T_reg", "reg"
+    ds.cells.insert("group", groups, overwrite=True)
+    fate(ds, sinks=["T_reg", "B"])
+    first = stored(ds, ["RNA_fate__T_reg", "RNA_fate__B"])
+
+    fate(ds, sinks=["reg", "Mono"], label="fate_T")
+
+    assert_one_result(ds, "RNA_fate__", ["T_reg", "B"])
+    assert_one_result(ds, "RNA_fate_T__", ["reg", "Mono"])
+    again = stored(ds, ["RNA_fate__T_reg", "RNA_fate__B"])
+    np.testing.assert_array_equal(again, first)
+
+
+@pytest.mark.parametrize("stop", ["dropping", "inserting"])
+def test_a_run_that_stops_while_it_saves_leaves_one_result(ds, monkeypatch, stop):
+    fate(ds)
+    former = stored(ds)
+    method, done = ("drop", "insert")[stop == "inserting"], []
+    original = getattr(type(ds.cells), method)
+
+    def stopped(self, name, *args, **kwargs):
+        if done:
+            raise KeyboardInterrupt
+        done.append(name)
+        return original(self, name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(ds.cells), method, stopped)
+        with pytest.raises(KeyboardInterrupt):
+            fate(ds, sinks=["Mono", "progenitor"])
+
+    left = [x for x in ds.cells.columns if x.startswith("RNA_fate__")]
+    if stop == "inserting":
+        assert left == ["RNA_fate__Mono"]
+    else:
+        for name in left:
+            np.testing.assert_array_equal(
+                ds.cells.fetch_all(name), former[:, COLUMNS.index(name)]
+            )
+    fate(ds, sinks=["B", "progenitor"])
+    assert_one_result(ds, "RNA_fate__", ["B", "progenitor"])
+
+
+def test_fates_of_a_subset_store_replace_those_of_its_parent(
+    scattered, load_datastore, tmp_path
+):
+    settings = dict(feat_key="all", k=12, dims=4, n_centroids=5)
+    parent, source = scattered, dict(source_sink_key="group")
+    parent.RNA.feats.insert("I__all", np.ones(parent.RNA.feats.N, dtype=bool))
+    parent.make_graph(**settings)
+    fate(parent, **source, sinks=[0, 1, 2])
+    scarf.SubsetZarr(
+        str(tmp_path / "part.zarr"), assays=[parent.RNA], cell_idx=np.arange(0, 150, 2)
+    ).dump()
+    part = load_datastore(tmp_path / "part.zarr", default_assay="RNA")
+    assert "RNA_fate__0" in part.cells.columns
+
+    part.RNA.feats.insert("I__all", np.ones(part.RNA.feats.N, dtype=bool))
+    part.make_graph(**settings)
+    fate(part, **source, sinks=[1, 2])
+
+    assert_one_result(part, "RNA_fate__", [1, 2])
+
+
+def test_clip_fraction_clips_probabilities(ds):
+    fate(ds)
+    values = ds.cells.fetch_all("RNA_fate__Mono")
+    assert values.dtype == np.float32 and np.isnan(values).sum() == 10
+
+    found = ds.get_cell_vals(
+        from_assay="RNA", cell_key="I", k="RNA_fate__Mono", clip_fraction=0.2
+    )
+
+    low, high = np.nanpercentile(values, [20, 80])
+    assert low < high < values[:80].max()
+    np.testing.assert_allclose(found, np.clip(values, low, high))
 
 
 def test_the_columns_that_are_dropped_are_named(ds):
@@ -282,8 +378,8 @@ def test_the_columns_that_are_dropped_are_named(ds):
         scarf.utils.logger.remove(sink)
 
     (dropped,) = [x for x in messages if "Dropped" in x]
-    assert "RNA_fate_T_NK" in dropped and "RNA_fate_Mono" in dropped
-    assert "RNA_fate_B" not in dropped
+    assert "RNA_fate__T_NK" in dropped and "RNA_fate__Mono" in dropped
+    assert "RNA_fate__B" not in dropped
 
 
 REFUSED = {
@@ -299,6 +395,8 @@ REFUSED = {
     "sinks left out": (dict(sinks=None), "parameter `sinks`"),
     "pseudotime left out": (dict(pseudotime_key=None), "parameter `pseudotime_key`"),
     "groups left out": (dict(source_sink_key=None), "parameter `source_sink_key`"),
+    "a label with the separator": (dict(label="fate__T"), "must not hold '__'"),
+    "a label that ends in its half": (dict(label="fate_"), "must not hold '__'"),
     "a label with a slash": (dict(label="a/b"), "`label` must not hold a slash"),
     "pseudotime of some cells": (dict(pseudotime_key="some"), "no finite value for 5"),
     "pseudotime that is text": (dict(pseudotime_key="group"), "must hold real numbers"),

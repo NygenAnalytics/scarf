@@ -586,7 +586,7 @@ class BaseDataStore:
                 "ERROR: Value for `clip_fraction` parameter should be between 0 and 1"
             )
         if clip_fraction > 0:
-            if vals.dtype in [np.float64, np.uint64]:
+            if vals.dtype in [np.float64, np.float32, np.uint64]:
                 min_v = np.nanpercentile(vals, 100 * clip_fraction)
                 max_v = np.nanpercentile(vals, 100 - 100 * clip_fraction)
                 vals[vals < min_v] = min_v

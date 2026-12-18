@@ -2182,11 +2182,12 @@ class GraphDataStore(BaseDataStore):
         d is the drop in pseudotime, rescaled to between 0 and 1 over the cells that get probabilities. The
         calculation is done by `compute_fate_probabilities` of CyteArc.
 
-        The probabilities are saved in one cell metadata column for each sink, `<assay>_<label>_<sink>`, or
-        `<assay>_<cell key>_<label>_<sink>` when the cells have a cell key other than 'I'. Those of a cell add up to
+        The probabilities are saved in one cell metadata column for each sink, `<assay>_<label>__<sink>`, or
+        `<assay>_<cell key>_<label>__<sink>` when the cells have a cell key other than 'I'. Those of a cell add up to
         1. Cells without a pseudotime, and cells that no sink is connected to in the graph, get NaN, and a warning
-        reports their numbers. The columns of one `label` belong to one result: when the method is run again with
-        other sinks, the columns of the former sinks are dropped.
+        reports their numbers. All columns whose names agree up to the double underscore belong to one result. When
+        the method is run again they are all dropped and the new ones saved, and a message names those that don't
+        come back.
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
@@ -2204,8 +2205,8 @@ class GraphDataStore(BaseDataStore):
                    Usually these are the terminally differentiated cell states.
             beta: Strength of the preference for later cells. At 0, the walk ignores the pseudotime.
                   (Default value: 10)
-            label: Base label for the columns. A slash in the name of a sink is replaced by '_'.
-                   (Default value: 'fate')
+            label: Base label for the columns. It must not hold '__' or end with '_'. A slash in the name of a sink
+                   is replaced by '_'. (Default value: 'fate')
 
         Returns:
 
@@ -2233,20 +2234,25 @@ class GraphDataStore(BaseDataStore):
                 f"`sinks` must be a list of groups from `source_sink_key`, not {sinks!r}"
             )
         label = column_name(label, "label")
+        if "__" in label or label.endswith("_"):
+            raise ValueError(
+                f"`label` must not hold '__' or end with '_', as {label!r} does: in the names of the columns, '__' "
+                f"separates the label from the sink"
+            )
         from_assay, subset_cell_key, graph = self._graph_of_subset(
             from_assay, cell_key, subset_cell_key, feat_key
         )
-        prefix = self._col_renamer(from_assay, subset_cell_key, label)
-        columns: dict[str, str] = {}
+        prefix = self._col_renamer(from_assay, subset_cell_key, f"{label}__")
+        columns: list[str] = []
         for sink in sinks:
-            column = f"{prefix}_{sink}".replace("/", "_").replace("\\", "_")
+            column = f"{prefix}{sink}".replace("/", "_").replace("\\", "_")
             # Stores on macOS and Windows keep names that differ in case only in one folder
             if column.casefold() in map(str.casefold, columns):
                 raise ValueError(
                     f"Two of the sinks would be saved in the column '{column}'. Rename one of these groups in "
                     f"'{source_sink_key}', or leave one out: {sinks}"
                 )
-            columns[column] = sink
+            columns.append(column)
 
         with cytearc_output():
             probabilities = compute_fate_probabilities(
@@ -2256,24 +2262,15 @@ class GraphDataStore(BaseDataStore):
                 sinks=sinks,
                 beta=beta,
             )
+        # Dropped first, so that a run that stops here leaves no columns of two results
+        former = [x for x in self.cells.columns if x.startswith(prefix)]
+        for column in former:
+            self.cells.drop(column)
         for column, values in zip(columns, probabilities.T):
             self.cells.insert(column, values, key=subset_cell_key, overwrite=True)
-            # It tells the columns of one result from others with a similar name
-            set_attrs(
-                self.cells._get_array(column),
-                {"fate_probabilities": {"label": prefix, "sinks": sinks}},
-            )
-        former = []
-        for column in self.cells.columns:
-            if column.startswith(f"{prefix}_") and column not in columns:
-                record = self.cells._get_array(column).attrs.get("fate_probabilities")
-                if record is not None and record["label"] == prefix:
-                    self.cells.drop(column)
-                    former.append(column)
-        if former:
-            logger.info(
-                f"Dropped the columns of the former sinks of '{prefix}': {', '.join(former)}"
-            )
+        gone = [x for x in former if x not in columns]
+        if gone:
+            logger.info(f"Dropped the columns of the former result: {', '.join(gone)}")
 
     def integrate_assays(
         self,
