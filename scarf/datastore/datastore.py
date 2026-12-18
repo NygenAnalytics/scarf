@@ -875,6 +875,12 @@ class DataStore(MappingDatastore):
             phase_label, np.array(phase.values), key=cell_key, overwrite=True
         )
 
+    def _drop_totals(self, assay_label: str) -> None:
+        """Drops the cell columns that `_ini_cell_props` fills, so that it calculates them for a replaced assay."""
+        for suffix in ("nCounts", "nFeatures", "percentMito", "percentRibo"):
+            if f"{assay_label}_{suffix}" in self.cells.columns:
+                self.cells.drop(f"{assay_label}_{suffix}")
+
     def add_grouped_assay(
         self,
         from_assay: Optional[str] = None,
@@ -933,6 +939,7 @@ class DataStore(MappingDatastore):
         group_set = sorted(set(groups).difference(exclude_values))
 
         module_ids = [f"group_{x}" for x in group_set]
+        self._drop_totals(assay_label)
         g = create_zarr_count_assay(
             z=self.z,
             assay_name=assay_label,
@@ -1038,6 +1045,7 @@ class DataStore(MappingDatastore):
             if len(i.split(":")[1].split("-")) != 2:
                 raise ValueError(error_msg)
 
+        self._drop_totals(assay_label)
         coordinate_melding(
             assay,
             workspace=self.workspace,

@@ -85,3 +85,25 @@ def test_a_grouped_assay_is_not_made_from_itself(ds):
         )
 
     np.testing.assert_array_equal(ds.MODULES.rawData.compute(), before)
+
+
+def assert_totals_of(ds, label):
+    counts = getattr(ds, label).rawData.compute()
+    np.testing.assert_allclose(
+        ds.cells.fetch_all(f"{label}_nCounts"), counts.sum(axis=1)
+    )
+    np.testing.assert_array_equal(
+        ds.cells.fetch_all(f"{label}_nFeatures"), (counts > 0).sum(axis=1)
+    )
+
+
+def test_a_replaced_assay_gets_the_totals_of_its_own_counts(ds):
+    ds.add_grouped_assay(group_key="module", assay_label="MODULES")
+    before = ds.cells.fetch_all("MODULES_nCounts")
+    assert_totals_of(ds, "MODULES")
+    ds.RNA.feats.insert("module", np.arange(8) % 3, overwrite=True)
+
+    ds.add_grouped_assay(group_key="module", assay_label="MODULES")
+
+    assert_totals_of(ds, "MODULES")
+    assert not np.allclose(ds.cells.fetch_all("MODULES_nCounts"), before)

@@ -112,3 +112,27 @@ def test_an_assay_without_the_record_is_kept(reopen, bed):
 
     with pytest.raises(ValueError, match="choose another `assay_label`"):
         reopen().add_melded_assay(external_bed_fn=bed(), assay_label="Scores")
+
+
+def test_a_replaced_assay_is_normalized_by_its_own_totals(reopen, bed):
+    ds = reopen()
+    settings = dict(assay_label="Scores", assay_type="RNA", renormalization=False)
+    # `MT-` marks a mitochondrial gene, whose share of the counts is stored too
+    ds.add_melded_assay(external_bed_fn=bed(["MT-1", "RPS1", "gene"]), **settings)
+    assert {"Scores_percentMito", "Scores_percentRibo"} < set(ds.cells.columns)
+
+    ds.add_melded_assay(external_bed_fn=bed(["MT-1", "gene"]), **settings)
+
+    counts = ds.Scores.rawData.compute()
+    total = counts.sum(axis=1)
+    np.testing.assert_allclose(ds.cells.fetch_all("Scores_nCounts"), total)
+    np.testing.assert_array_equal(
+        ds.cells.fetch_all("Scores_nFeatures"), (counts > 0).sum(axis=1)
+    )
+    np.testing.assert_allclose(
+        ds.cells.fetch_all("Scores_percentMito"), 100 * counts[:, 0] / total
+    )
+    # No feature of the new assay is ribosomal
+    assert "Scores_percentRibo" not in ds.cells.columns
+    normed = ds.Scores.normed(np.arange(N_CELLS), np.arange(2)).compute()
+    np.testing.assert_allclose(normed, ds.Scores.sf * counts / total[:, None])
