@@ -231,6 +231,11 @@ class _LocalFolder(LocalStore):
 
     set_if_not_exists = Store.set_if_not_exists
 
+    async def exists(self, key: str) -> bool:
+        # Zarr's class asks another thread, which takes longer than the look
+        # itself, and a new array takes twelve of them.
+        return (self.root / key).is_file()
+
 
 class _FsspecFolder(FsspecStore):
     """A place that fsspec reaches, whose folders are made when a file needs them.
