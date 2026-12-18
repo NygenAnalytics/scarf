@@ -471,6 +471,52 @@ def test_truncated_method_uses_30_singular_values_and_seed_4444_by_default(tmp_p
     np.testing.assert_allclose(other_seed, default, rtol=0, atol=1e-7)
 
 
+@pytest.fixture
+def two_rings(tmp_path):
+    """Rings of 12 and 8 cells, whose scoring warns about the smaller one and shows a bar."""
+    edges = np.vstack([ring_edges(np.arange(12)), ring_edges(np.arange(12, 20))])
+    ds = store_with_graph(tmp_path / "rings.zarr", 20, edges)
+    ds.cells.insert("cluster", np.r_[[1, 1], [0] * 4, [2, 2], [0] * 12], overwrite=True)
+    yield ds
+    scarf.set_verbosity("INFO")
+
+
+TWO_RINGS = dict(source_sink_key="cluster", sources=[1], sinks=[2])
+
+
+def test_set_verbosity_silences_the_scoring(two_rings, capsys):
+    scarf.set_verbosity("ERROR")
+    capsys.readouterr()
+
+    score(two_rings, **TWO_RINGS)
+
+    assert capsys.readouterr() == ("", "")
+
+
+def test_the_scoring_prints_its_warning_once_and_a_bar(two_rings, capsys):
+    scarf.set_verbosity("INFO")
+    capsys.readouterr()
+
+    score(two_rings, **TWO_RINGS)
+
+    stdout, stderr = capsys.readouterr()
+    assert stdout.count("WARNING") == 1 and "12" in stdout and "8" in stdout
+    assert "WARNING" not in stderr and "Pseudotime solve" in stderr
+
+
+def test_the_warning_of_the_scoring_goes_to_the_file_of_set_verbosity(
+    two_rings, tmp_path, capsys
+):
+    scarf.set_verbosity("INFO", filepath=str(tmp_path / "scarf.log"))
+    capsys.readouterr()
+
+    score(two_rings, **TWO_RINGS)
+
+    assert (tmp_path / "scarf.log").read_text().count("WARNING") == 1
+    stdout, stderr = capsys.readouterr()
+    assert "WARNING" not in stdout + stderr
+
+
 def test_custom_vector_is_used_instead_of_labels(tmp_path):
     ds, order = connected_store(tmp_path / "connected.zarr")
     vector = connected_vector(order)

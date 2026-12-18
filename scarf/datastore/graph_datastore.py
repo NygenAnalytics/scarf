@@ -9,7 +9,14 @@ from scipy.sparse import coo_matrix, csr_matrix
 from zarr.core.sync import sync
 
 from ..assay import Assay
-from ..utils import clean_array, logger, member_name, set_attrs, show_dask_progress
+from ..utils import (
+    clean_array,
+    cytearc_output,
+    logger,
+    member_name,
+    set_attrs,
+    show_dask_progress,
+)
 from ..writers import create_zarr_dataset
 from .base_datastore import BaseDataStore
 
@@ -2269,21 +2276,22 @@ class GraphDataStore(BaseDataStore):
         if cell_idx.shape[0] != cell_idx.sum():
             graph = graph[cell_idx][:, cell_idx]
 
-        ptime = compute_pseudotime(
-            graph,
-            method=method,
-            n_singular_vals=n_singular_vals,
-            source_sink=(
-                None
-                if source_sink_key is None
-                else self.cells.fetch(source_sink_key, key=subset_cell_key)
-            ),
-            sources=sources,
-            sinks=sinks,
-            ss_vec=ss_vec,
-            min_max_norm_ptime=min_max_norm_ptime,
-            random_seed=random_seed,
-        )
+        with cytearc_output():
+            ptime = compute_pseudotime(
+                graph,
+                method=method,
+                n_singular_vals=n_singular_vals,
+                source_sink=(
+                    None
+                    if source_sink_key is None
+                    else self.cells.fetch(source_sink_key, key=subset_cell_key)
+                ),
+                sources=sources,
+                sinks=sinks,
+                ss_vec=ss_vec,
+                min_max_norm_ptime=min_max_norm_ptime,
+                random_seed=random_seed,
+            )
         self.cells.insert(
             self._col_renamer(from_assay, subset_cell_key, label),
             ptime,
