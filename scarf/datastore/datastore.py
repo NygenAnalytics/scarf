@@ -985,7 +985,8 @@ class DataStore(MappingDatastore):
             external_bed_fn: This is mandatory parameter. This file should be a BED format file with at least five
                              columns containing: chromosome, start position, end position, feature id and feature name.
                              Coordinates should be in half open format. That means that actual end position is -1
-            assay_label: This is mandatory parameter. A name for the new assay.
+            assay_label: This is mandatory parameter. A name for the new assay. An assay that this method added under
+                         the same name is replaced, unless Scarf 0.36.0 or earlier made it.
             peaks_col: The column in feature metadata table that contains the genomic coordinate information of each
                        feature. The genomic coordinates are represented as strings in this format: chr:start-end
                        (Default value: 'ids')
@@ -1014,6 +1015,14 @@ class DataStore(MappingDatastore):
             )
 
         assay = self._get_assay(from_assay)
+        assay_label = member_name(assay_label, "assay_label")
+        if assay_label in self.zw and (
+            "melded_from" not in self.zw[assay_label].attrs or assay_label == assay.name
+        ):
+            raise ValueError(
+                f"ERROR: `{assay_label}` already exists, and the melded assay would replace it. "
+                f"Please choose another `assay_label`"
+            )
         feature_bed = pd.read_csv(external_bed_fn, header=None, sep="\t").sort_values(
             by=[0, 1]  # type: ignore
         )

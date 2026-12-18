@@ -1,0 +1,114 @@
+"""`DataStore.add_melded_assay` and the assays that it must not replace."""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from scarf.utils import load_zarr
+from scarf.writers import create_cell_data, create_zarr_count_assay
+
+N_CELLS = 30
+PEAKS = [f"chr1:{i * 100}-{i * 100 + 50}" for i in range(6)]
+GENES = [f"gene{i}" for i in range(3)]
+COUNTS = np.random.default_rng(0).poisson(4.0, (N_CELLS, 6)).astype(np.uint32) + 1
+
+
+@pytest.fixture(params=[None, "w"], ids=["no workspace", "workspace"])
+def workspace(request):
+    return request.param
+
+
+@pytest.fixture
+def path(tmp_path, workspace):
+    """A store of ATAC, and of RNA with the genes of the BED file and fractions as counts."""
+    root = load_zarr(tmp_path / "s.zarr", "w")
+    cells = np.array([f"c{i}" for i in range(N_CELLS)])
+    create_cell_data(root, workspace, cells, cells)
+    for name, ids, counts in (
+        ("ATAC", PEAKS, COUNTS),
+        ("RNA", GENES, COUNTS[:, :3] / 2),
+    ):
+        stored = create_zarr_count_assay(
+            root, name, workspace, (20, 4), N_CELLS, ids, ids, dtype=str(counts.dtype)
+        )
+        stored[:] = counts
+    return tmp_path / "s.zarr"
+
+
+@pytest.fixture
+def reopen(path, workspace, load_datastore):
+    types = {"ATAC": "ATAC", "RNA": "RNA"}
+    return lambda: load_datastore(
+        path, default_assay="ATAC", assay_types=types, workspace=workspace
+    )
+
+
+@pytest.fixture
+def bed(tmp_path):
+    """The first gene spans one peak, and each other one two."""
+
+    def _bed(genes=GENES):
+        lines = [
+            f"chr1\t{i * 200}\t{i * 200 + (160 if i else 60)}\t{gene}\t{gene}"
+            for i, gene in enumerate(genes)
+        ]
+        (tmp_path / "genes.bed").write_text("\n".join(lines) + "\n")
+        return str(tmp_path / "genes.bed")
+
+    return _bed
+
+
+def stored_files(path):
+    return {p: p.read_bytes() for p in Path(path).rglob("*") if p.is_file()}
+
+
+def test_an_assay_that_melding_did_not_make_is_refused(path, reopen, bed):
+    ds = reopen()
+    before = stored_files(path)
+
+    for label in ("RNA", "ATAC", "cellData"):
+        with pytest.raises(ValueError, match=f"`{label}` already exists"):
+            ds.add_melded_assay(external_bed_fn=bed(), assay_label=label)
+
+    assert stored_files(path) == before
+    np.testing.assert_array_equal(ds.RNA.rawData.compute(), COUNTS[:, :3] / 2)
+
+
+def test_a_melded_assay_is_replaced_under_its_own_name(reopen, bed):
+    reopen().add_melded_assay(external_bed_fn=bed(), assay_label="Scores")
+
+    # In a later session, which knows the assay from the store only
+    ds = reopen()
+    assert ds.Scores.feats.fetch_all("ids").tolist() == GENES
+    ds.add_melded_assay(external_bed_fn=bed(GENES[:2]), assay_label="Scores")
+
+    assert ds.Scores.feats.fetch_all("ids").tolist() == GENES[:2]
+    assert ds.Scores.rawData.shape == (N_CELLS, 2)
+    # Each cell is scaled to the same sum
+    np.testing.assert_allclose(ds.Scores.rawData.compute().sum(axis=1), 1e5)
+
+
+def test_a_melded_assay_is_not_made_from_itself(reopen, bed):
+    ds = reopen()
+    ds.add_melded_assay(external_bed_fn=bed(), assay_label="Scores")
+    before = ds.Scores.rawData.compute()
+
+    with pytest.raises(ValueError, match="`Scores` already exists"):
+        ds.add_melded_assay(
+            from_assay="Scores", external_bed_fn=bed(), assay_label="Scores"
+        )
+
+    np.testing.assert_array_equal(ds.Scores.rawData.compute(), before)
+
+
+def test_an_assay_without_the_record_is_kept(reopen, bed):
+    """Scarf 0.36.0 stored no record, so its assay cannot be told from imported counts."""
+    ds = reopen()
+    ds.add_melded_assay(external_bed_fn=bed(), assay_label="Scores")
+    attrs = dict(ds.zw["Scores"].attrs)
+    assert attrs.pop("melded_from") == "ATAC"
+    ds.zw["Scores"].attrs.put(attrs)
+
+    with pytest.raises(ValueError, match="choose another `assay_label`"):
+        reopen().add_melded_assay(external_bed_fn=bed(), assay_label="Scores")

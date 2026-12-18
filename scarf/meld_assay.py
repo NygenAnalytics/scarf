@@ -20,7 +20,7 @@ from numba import jit
 from scipy.sparse import coo_matrix
 import zarr
 
-from .utils import controlled_compute, logger, tqdmbar
+from .utils import controlled_compute, logger, set_attrs, tqdmbar
 from .writers import create_zarr_count_assay
 
 __all__ = ["GffReader", "coordinate_melding"]
@@ -482,6 +482,9 @@ def coordinate_melding(
         feat_names=feat_names,
         dtype="float",
     )
+    # `DataStore.add_melded_assay` replaces assays with this record only
+    parent = "" if workspace is None else f"{workspace}/"
+    set_attrs(assay.root[f"{parent}{new_assay_name}"], {"melded_from": assay.name})
 
     create_counts_mat(
         assay=assay,
