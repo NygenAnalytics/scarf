@@ -527,12 +527,13 @@ class AssayMerge:
                         "a different zarr path or a different assay name. Otherwise set overwrite to True"
                     )
             try:
-                if not all(
-                    z[cell_slot]["ids"][:]
-                    == np.array(np.array(self.mergedCells["ids"]))  # type: ignore
+                if not np.array_equal(
+                    z[cell_slot]["ids"][:],  # type: ignore
+                    np.array(self.mergedCells["ids"]),
                 ):
                     raise ValueError(
-                        f"ERROR: order of cells does not match the one in existing file"  # noqa: F541
+                        f"ERROR: The file at `{zarr_loc}` exists and holds other cells, or the same "
+                        "cells in another order. Either delete it or use another name"
                     )
             except KeyError:
                 raise ValueError(

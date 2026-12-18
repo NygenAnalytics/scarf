@@ -698,3 +698,36 @@ def test_keys_of_a_name_repeated_many_times_take_linear_time():
     assert len(keys) == 20_000
     assert list(keys)[:3] == ["NA", "NA_1", "NA_2"]
     assert seconds < 5
+
+
+@pytest.mark.parametrize(
+    "second", [("a", "b"), ("a", "b", "x"), ("b", "a", "c")], ids=lambda x: "-".join(x)
+)
+def test_other_cells_are_not_merged_into_an_existing_file(
+    tmp_path, open_datasets, second
+):
+    panels = {"RNA": ["g1", "g2"], "ADT": ["p1", "p2"]}
+    datasets = {
+        name: make_dataset(name, 6, seed, **panels) for seed, name in enumerate("abcx")
+    }
+    stores = dict(zip(datasets, open_datasets(datasets.values(), default_assay="RNA")))
+    path = tmp_path / "merged.zarr"
+
+    def merge(names, assay):
+        merge_assays(
+            path, [stores[n] for n in names], [datasets[n] for n in names], assay
+        )
+
+    merge("abc", "RNA")
+    before = {p: p.read_bytes() for p in path.rglob("*") if p.is_file()}
+
+    # Two datasets have another number of cells, the others have other cells or
+    # the same ones in another order.
+    with pytest.raises(
+        ValueError, match=r"merged\.zarr` exists and holds other cells, .* another name"
+    ):
+        merge(second, "ADT")
+
+    assert {p: p.read_bytes() for p in path.rglob("*") if p.is_file()} == before
+    merge("abc", "ADT")
+    assert zarr.open(str(path), mode="r")["ADT/counts"].shape == (18, 2)
