@@ -16,10 +16,16 @@ import fsspec
 import numpy as np
 import pytest
 import zarr
+from fsspec.implementations.memory import MemoryFileSystem
 from zarr.storage import LocalStore, MemoryStore
 
 import scarf
-from scarf.utils import load_zarr, location_in_use, member_names, set_attrs
+from scarf.utils import (
+    load_zarr,
+    location_in_use,
+    member_names,
+    set_attrs,
+)
 from scarf.writers import create_zarr_obj_array
 
 N_CELLS = 24
@@ -168,16 +174,49 @@ def test_a_store_changes_on_a_drive_without_hard_links(store, monkeypatch):
 # Places that fsspec reaches
 
 
-def test_a_cached_address_gets_the_folders_that_its_files_need(store):
-    # A cache over the local file system stands for a file system, such as
-    # SFTP, that does not make the folder of a new file.
-    ds = open_store(f"simplecache::file://{store}")
+class NoNewFolders(MemoryFileSystem):
+    """Files in memory that, as over SFTP, can only be written into a folder that exists."""
 
-    ds.cells.insert("new", np.arange(N_CELLS))
-    ds.cells.insert("new", np.arange(N_CELLS) + 5, overwrite=True)
+    protocol = "nonewfolders"
+    store: dict = {}
+    pseudo_dirs = [""]
 
-    again = open_store(store)
-    assert again.cells.fetch_all("new").tolist() == list(range(5, 5 + N_CELLS))
+    def pipe_file(self, path, value, *args, **kwargs):
+        if not self.isdir(self._parent(path)):
+            raise FileNotFoundError(path)
+        return super().pipe_file(path, value, *args, **kwargs)
+
+
+def test_files_get_the_folders_that_they_need():
+    files = NoNewFolders()
+    with pytest.raises(FileNotFoundError):
+        files.pipe_file("/missing/file", b"")
+    place = fsspec.FSMap("/s.zarr", files)
+
+    create_zarr_obj_array(load_zarr(place, "w"), "deep/down/x", np.arange(3), np.int64)
+    set_attrs(load_zarr(place, "r+")["deep/down/x"], {"note": 1})
+
+    stored = load_zarr(place, "r")["deep/down/x"]
+    assert stored[:].tolist() == [0, 1, 2] and stored.attrs["note"] == 1
+
+
+@pytest.mark.parametrize("cache", ["simplecache", "filecache", "blockcache"])
+def test_a_store_is_only_read_through_a_cache(store, cache):
+    address = f"{cache}::file://{store}"
+    # The first time it is opened, a store gets its statistics
+    open_store(store)
+    before = contents(store)
+
+    for location in (address, fsspec.get_mapper(address)):
+        for mode in ("r+", "a", "w", "w-"):
+            with pytest.raises(ValueError, match="through a cache.*mode 'r'"):
+                load_zarr(location, mode)
+        # The other caches of fsspec sometimes fail when threads read through them
+        if cache == "simplecache":
+            ds = open_store(location, zarr_mode="r")
+            np.testing.assert_array_equal(ds.RNA.rawData.compute(), COUNTS)
+
+    assert contents(store) == before
 
 
 def test_an_address_in_memory_holds_a_store():

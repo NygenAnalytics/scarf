@@ -19,6 +19,7 @@ import numpy as np
 import zarr
 import zarr.errors
 from dask.array.core import Array
+from fsspec.implementations.cached import CachingFileSystem
 from fsspec.implementations.local import LocalFileSystem
 from fsspec.mapping import FSMap
 from loguru import logger as _loguru_logger
@@ -293,11 +294,21 @@ def _store_at(zarr_loc: ZARRLOC, mode: str) -> Any:
     """Returns the store at `zarr_loc`, to be opened with `mode`."""
     path = local_path(zarr_loc)
     if path is None:
+        store: Any = zarr_loc
         if isinstance(zarr_loc, str):
-            return _FsspecFolder.from_url(zarr_loc)
-        if isinstance(zarr_loc, FSMap):
-            return _FsspecFolder.from_mapper(zarr_loc)
-        return zarr_loc
+            store = _FsspecFolder.from_url(zarr_loc)
+        elif isinstance(zarr_loc, FSMap):
+            store = _FsspecFolder.from_mapper(zarr_loc)
+        files = getattr(store, "fs", None)
+        # Zarr wraps file systems that are not asynchronous
+        if mode != "r" and isinstance(
+            getattr(files, "sync_fs", files), CachingFileSystem
+        ):
+            raise ValueError(
+                f"{zarr_loc} is read through a cache, which keeps files that were replaced or deleted since. "
+                f"Open it with mode 'r', or use the address without the cache to change the store."
+            )
+        return store
     if path.endswith(".zip"):
         if mode not in ("r", "w"):
             raise ValueError(
