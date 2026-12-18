@@ -357,9 +357,11 @@ class MetaData:
             else:
                 dtype = values.dtype
                 if zero_chosen_here and (values == 0).any():
+                    # An unsigned type cannot hold -1
+                    example = -1 if dtype.kind == "i" else np.iinfo(dtype).max
                     raise ValueError(
                         f"ERROR: `values` hold 0, which the rows that `{key}` leaves out would get too. "
-                        f"Please provide a `fill_value` that marks them, such as -1."
+                        f"Please provide a `fill_value` that marks them, such as {example}."
                     )
                 if dtype.kind in "US":
                     # Wide enough for the fill value, which would be cut to the width of `values`

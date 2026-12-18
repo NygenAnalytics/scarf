@@ -109,3 +109,18 @@ def test_a_column_for_all_rows_may_hold_zeros_and_false(table):
 
     assert table.fetch_all("cluster").tolist() == list(range(N_ROWS))
     assert not table.fetch_all("flag")[~ACTIVE].any()
+
+
+@pytest.mark.parametrize("dtype", [np.int8, np.int64, np.uint8, np.uint32, np.uint64])
+def test_the_fill_value_that_the_error_names_can_be_used(table, dtype):
+    values = np.arange(ACTIVE.sum(), dtype=dtype)
+    with pytest.raises(ValueError, match="such as ") as error:
+        table.insert("cluster", values, key="subset")
+    named = int(str(error.value).rsplit("such as ", 1)[1].rstrip("."))
+
+    table.insert("cluster", values, fill_value=named, key="subset")
+
+    stored = table.fetch_all("cluster")
+    assert stored.dtype == dtype and named not in values
+    assert stored[ACTIVE].tolist() == values.tolist()
+    assert stored[~ACTIVE].tolist() == [named] * int((~ACTIVE).sum())
