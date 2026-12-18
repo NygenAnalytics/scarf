@@ -2001,6 +2001,40 @@ class GraphDataStore(BaseDataStore):
                 self._cachedMagicOperatorLoc = None
         return diff_op.dot(data)
 
+    def _graph_of_subset(
+        self,
+        from_assay: str | None,
+        cell_key: str | None,
+        subset_cell_key: str | None,
+        feat_key: str | None,
+    ) -> tuple[str, str, csr_matrix]:
+        """Loads the symmetric graph of the cells that a trajectory is calculated for.
+
+        Returns:
+            The assay, the cell key of the cells and their graph, whose rows are in the order of that key.
+        """
+        from_assay, cell_key, feat_key = self._get_latest_keys(
+            from_assay, cell_key, feat_key
+        )
+        if subset_cell_key is None:
+            subset_cell_key = cell_key
+            cell_idx = self.cells.fetch(subset_cell_key, key=cell_key)
+        else:
+            cell_idx = self.cells.fetch(subset_cell_key, key=cell_key)
+            if cell_idx.sum() != self.cells.fetch_all(subset_cell_key).sum():
+                raise ValueError("subset_cell_key is not a complete subset of cell_key")
+
+        graph = self.load_graph(
+            from_assay=from_assay,
+            cell_key=cell_key,
+            feat_key=feat_key,
+            symmetric=True,
+            upper_only=False,
+        )
+        if cell_idx.shape[0] != cell_idx.sum():
+            graph = graph[cell_idx][:, cell_idx]
+        return from_assay, subset_cell_key, graph
+
     def run_pseudotime_scoring(
         self,
         from_assay: Optional[str] = None,
@@ -2100,26 +2134,9 @@ class GraphDataStore(BaseDataStore):
             )
             source_sink_key = sources = sinks = None
 
-        from_assay, cell_key, feat_key = self._get_latest_keys(
-            from_assay, cell_key, feat_key
+        from_assay, subset_cell_key, graph = self._graph_of_subset(
+            from_assay, cell_key, subset_cell_key, feat_key
         )
-        if subset_cell_key is None:
-            subset_cell_key = cell_key
-            cell_idx = self.cells.fetch(subset_cell_key, key=cell_key)
-        else:
-            cell_idx = self.cells.fetch(subset_cell_key, key=cell_key)
-            if cell_idx.sum() != self.cells.fetch_all(subset_cell_key).sum():
-                raise ValueError("subset_cell_key is not a complete subset of cell_key")
-
-        graph = self.load_graph(
-            from_assay=from_assay,
-            cell_key=cell_key,
-            feat_key=feat_key,
-            symmetric=True,
-            upper_only=False,
-        )
-        if cell_idx.shape[0] != cell_idx.sum():
-            graph = graph[cell_idx][:, cell_idx]
 
         with cytearc_output():
             ptime = compute_pseudotime(
@@ -2144,6 +2161,119 @@ class GraphDataStore(BaseDataStore):
             overwrite=True,
         )
         return None
+
+    def run_fate_probabilities(
+        self,
+        from_assay: str | None = None,
+        cell_key: str | None = None,
+        subset_cell_key: str | None = None,
+        feat_key: str | None = None,
+        pseudotime_key: str | None = None,
+        source_sink_key: str | None = None,
+        sinks: list | None = None,
+        beta: float = 10.0,
+        label: str = "fate",
+    ) -> None:
+        """
+        Calculate for each cell the probabilities to end in each of several terminal groups of cells, the sinks.
+
+        A random walk starts in the cell and follows the edges of the graph until it meets a sink cell. Its steps
+        prefer later cells: an edge to a cell of lower pseudotime keeps 2 / (1 + exp(beta * d)) of its weight, where
+        d is the drop in pseudotime, rescaled to between 0 and 1 over the cells that get probabilities. The
+        calculation is done by `compute_fate_probabilities` of CyteArc.
+
+        The probabilities are saved in one cell metadata column for each sink, `<assay>_<label>_<sink>`, or
+        `<assay>_<cell key>_<label>_<sink>` when the cells have a cell key other than 'I'. Those of a cell add up to
+        1. Cells without a pseudotime, and cells that no sink is connected to in the graph, get NaN, and a warning
+        reports their numbers. The columns of one `label` belong to one result: when the method is run again with
+        other sinks, the columns of the former sinks are dropped.
+
+        Args:
+            from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
+            cell_key: Cell key. Should be same as the one that was used in the desired graph. By default, the cell
+                      key of the latest graph of the assay is used.
+            subset_cell_key: Cell key for the subset of cells to calculate probabilities for. Should be same as the
+                             one that was used for the pseudotime.
+            feat_key: Feature key. Should be same as the one that was used in the desired graph. By default, the latest
+                        used feature for the given assay will be used.
+            pseudotime_key: Required parameter. Name of the column from cell attributes table that holds the
+                            pseudotime, such as 'RNA_pseudotime', which `run_pseudotime_scoring` saves.
+            source_sink_key: Required parameter. Name of the column from cell attributes table that holds the groups
+                             of cells. Usually this is a column of cell clusters.
+            sinks: Required parameter. A list of the groups from the `source_sink_key` column where the walk ends.
+                   Usually these are the terminally differentiated cell states.
+            beta: Strength of the preference for later cells. At 0, the walk ignores the pseudotime.
+                  (Default value: 10)
+            label: Base label for the columns. A slash in the name of a sink is replaced by '_'.
+                   (Default value: 'fate')
+
+        Returns:
+
+        Raises:
+            TypeError: If `sinks` is not a list.
+            ValueError: If `pseudotime_key`, `source_sink_key` or `sinks` is not provided. If two sinks would be
+                        saved in the same column, where upper and lower case count as the same. If no cell with a
+                        pseudotime has one of the sinks, or if only some cells of a connected part of the graph have
+                        a pseudotime.
+            RuntimeError: If the probabilities cannot be calculated accurately, as with a very large `beta`.
+        """
+        from cytearc.trajectory import compute_fate_probabilities
+
+        for name, value in (
+            ("pseudotime_key", pseudotime_key),
+            ("source_sink_key", source_sink_key),
+            ("sinks", sinks),
+        ):
+            if value is None:
+                raise ValueError(
+                    f"ERROR: Please provide a value for parameter `{name}`"
+                )
+        if not isinstance(sinks, list):
+            raise TypeError(
+                f"`sinks` must be a list of groups from `source_sink_key`, not {sinks!r}"
+            )
+        label = column_name(label, "label")
+        from_assay, subset_cell_key, graph = self._graph_of_subset(
+            from_assay, cell_key, subset_cell_key, feat_key
+        )
+        prefix = self._col_renamer(from_assay, subset_cell_key, label)
+        columns: dict[str, str] = {}
+        for sink in sinks:
+            column = f"{prefix}_{sink}".replace("/", "_").replace("\\", "_")
+            # Stores on macOS and Windows keep names that differ in case only in one folder
+            if column.casefold() in map(str.casefold, columns):
+                raise ValueError(
+                    f"Two of the sinks would be saved in the column '{column}'. Rename one of these groups in "
+                    f"'{source_sink_key}', or leave one out: {sinks}"
+                )
+            columns[column] = sink
+
+        with cytearc_output():
+            probabilities = compute_fate_probabilities(
+                graph,
+                pseudotime=self.cells.fetch(pseudotime_key, key=subset_cell_key),
+                sink_labels=self.cells.fetch(source_sink_key, key=subset_cell_key),
+                sinks=sinks,
+                beta=beta,
+            )
+        for column, values in zip(columns, probabilities.T):
+            self.cells.insert(column, values, key=subset_cell_key, overwrite=True)
+            # It tells the columns of one result from others with a similar name
+            set_attrs(
+                self.cells._get_array(column),
+                {"fate_probabilities": {"label": prefix, "sinks": sinks}},
+            )
+        former = []
+        for column in self.cells.columns:
+            if column.startswith(f"{prefix}_") and column not in columns:
+                record = self.cells._get_array(column).attrs.get("fate_probabilities")
+                if record is not None and record["label"] == prefix:
+                    self.cells.drop(column)
+                    former.append(column)
+        if former:
+            logger.info(
+                f"Dropped the columns of the former sinks of '{prefix}': {', '.join(former)}"
+            )
 
     def integrate_assays(
         self,
