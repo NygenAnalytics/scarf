@@ -217,8 +217,7 @@ class DataStore(MappingDatastore):
     ) -> None:
         if from_assay is None:
             from_assay = "HTO"
-        if cell_key is None:
-            cell_key = self._get_latest_cell_key(from_assay)
+        from_assay, cell_key, _ = self._get_latest_keys(from_assay, cell_key, "I")
         assay = self._get_assay(from_assay)
         counts = controlled_compute(
             assay.rawData[self.cells.fetch_all(cell_key)], self.nthreads
@@ -736,7 +735,7 @@ class DataStore(MappingDatastore):
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
             cell_key: To run the test on specific subset of cells, provide the name of a boolean column in
-                        the cell metadata table.
+                        the cell metadata table. By default, the cell key of the latest graph of the assay is used.
             group_key: Required parameter. This has to be a column name from cell metadata table.
                        Usually this would be a column denoting cell clusters. Please use the same value as used
                        when ran `run_marker_search`
@@ -759,7 +758,7 @@ class DataStore(MappingDatastore):
             raise ValueError(
                 "ERROR: Please provide a value for parameter `csv_filename`"
             )
-        from_assay, cell_key, _ = self._get_latest_keys(from_assay, cell_key, None)
+        from_assay, cell_key, _ = self._get_latest_keys(from_assay, cell_key, "I")
         clusters = self.cells.fetch(group_key, key=cell_key)
         markers_table = {}
         for group_id in sorted(set(clusters)):
@@ -1762,7 +1761,8 @@ class DataStore(MappingDatastore):
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
             cell_key: One of the columns from cell metadata table that indicates the cells to be used.
                       Should be same as the one that was used in one of the `run_clustering` calls for the given assay.
-                      The values in the chosen column should be boolean (Default value: 'I')
+                      The values in the chosen column should be boolean. By default, the cell key of the latest
+                      graph of the assay is used.
             feat_key: Feature key. Should be same as the one that was used in `run_clustering` calls for the
                       given assay. By default, the latest used feature for the given assay will be used.
             cluster_key: Should be one of the columns from cell metadata table that contains the output of

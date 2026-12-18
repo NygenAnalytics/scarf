@@ -608,6 +608,11 @@ class GraphDataStore(BaseDataStore):
             from_assay = self._defaultAssay
         if cell_key is None:
             cell_key = self._get_latest_cell_key(from_assay)
+            if cell_key != "I":
+                logger.info(
+                    f"Using cell key `{cell_key}` of the latest graph of {from_assay}. "
+                    f"Set `cell_key` to use other cells."
+                )
         if feat_key is None:
             feat_key = self._get_latest_feat_key(from_assay)
         return from_assay, cell_key, feat_key
@@ -711,15 +716,12 @@ class GraphDataStore(BaseDataStore):
         if from_assay not in self.assay_names:
             raise ValueError(f"ERROR: Assay {from_assay} does not exist")
 
-        latest_cell_key = self.zw[from_assay].attrs["latest_cell_key"]
-        latest_feat_key = self.zw[from_assay].attrs["latest_feat_key"]
-        normed_loc = f"{from_assay}/normed__{latest_cell_key}__{latest_feat_key}"
-        reduction_loc = self.zw[normed_loc].attrs["latest_reduction"]
-        latest_ann = self.zw[reduction_loc].attrs["latest_ann"]
-        ann_loc = self.zw[latest_ann]
-        latest_knn = ann_loc.attrs["latest_knn"]
-        self._check_cells_of_graph(latest_knn, latest_cell_key)
-        return latest_knn
+        graph_loc = self._get_latest_graph_loc(
+            from_assay,
+            self._get_latest_cell_key(from_assay),
+            self._get_latest_feat_key(from_assay),
+        )
+        return graph_loc.rsplit("/", 1)[0]
 
     @staticmethod
     def _knn_loc_levels(knn_loc: str) -> List[str]:
@@ -1388,7 +1390,7 @@ class GraphDataStore(BaseDataStore):
 
         Args:
             from_assay: Name of the assay. If None then the default assay is used.
-            cell_key: Cell key used to create the graph. If None then the latest feature key used for creating a
+            cell_key: Cell key used to create the graph. If None then the latest cell key used for creating a
                       KNN graph is used.
             feat_key: Feature key used to create the graph. If None then the latest feature key used for creating a
                       KNN graph is used.
@@ -1470,7 +1472,8 @@ class GraphDataStore(BaseDataStore):
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
-            cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')
+            cell_key: Cell key. Should be same as the one that was used in the desired graph. By default, the cell
+                      key of the latest graph of the assay is used.
             feat_key:  Feature key. Should be same as the one that was used in the desired graph. By default, the latest
                        used feature for the given assay will be used.
             symmetric_graph: This parameter is forwarded to `load_graph` and is same as there. (Default value: False)
@@ -1554,7 +1557,8 @@ class GraphDataStore(BaseDataStore):
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
-            cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')
+            cell_key: Cell key. Should be same as the one that was used in the desired graph. By default, the cell
+                      key of the latest graph of the assay is used.
             feat_key: Feature key. Should be same as the one that was used in the desired graph. By default, the latest
                       used feature for the given assay will be used.
             symmetric_graph: This parameter is forwarded to `load_graph` and is same as there. (Default value: False)
@@ -1707,7 +1711,8 @@ class GraphDataStore(BaseDataStore):
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
-            cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')
+            cell_key: Cell key. Should be same as the one that was used in the desired graph. By default, the cell
+                      key of the latest graph of the assay is used.
             feat_key:  Feature key. Should be same as the one that was used in the desired graph. By default, the latest
                        used feature for the given assay will be used.
             resolution: Resolution parameter for `RBConfigurationVertexPartition` configuration
@@ -1804,7 +1809,8 @@ class GraphDataStore(BaseDataStore):
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
-            cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')
+            cell_key: Cell key. Should be same as the one that was used in the desired graph. By default, the cell
+                      key of the latest graph of the assay is used.
             feat_key:  Feature key. Should be same as the one that was used in the desired graph. By default, the latest
                        used feature for the given assay will be used.
             n_clusters: Number of desired clusters (required if balanced_cut is False)
@@ -1937,7 +1943,8 @@ class GraphDataStore(BaseDataStore):
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
-            cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')
+            cell_key: Cell key. Should be same as the one that was used in the desired graph. By default, the cell
+                      key of the latest graph of the assay is used.
             feat_key: Feature key. Should be same as the one that was used in the desired graph. By default, the latest
                        used feature for the given assay will be used.
             cluster_key: Name of the column in cell metadata table where cluster information is stored.
@@ -2064,7 +2071,8 @@ class GraphDataStore(BaseDataStore):
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
-            cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')
+            cell_key: Cell key. Should be same as the one that was used in the desired graph. By default, the cell
+                      key of the latest graph of the assay is used.
             feature_name: Name of the feature to be imputed
             feat_key: Feature key. Should be same as the one that was used in the desired graph. By default, the latest
                        used feature for the given assay will be used.
@@ -2179,7 +2187,8 @@ class GraphDataStore(BaseDataStore):
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
-            cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')
+            cell_key: Cell key. Should be same as the one that was used in the desired graph. By default, the cell
+                      key of the latest graph of the assay is used.
             subset_cell_key: Cell key for the subset of cells for which pseudotime scoring is to be performed.
             feat_key: Feature key. Should be same as the one that was used in the desired graph. By default, the latest
                         used feature for the given assay will be used.

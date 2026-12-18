@@ -326,8 +326,7 @@ class BaseDataStore:
         Returns:
             Name of the latest feature that was used to run `save_normalized_data`
         """
-        assay = self._get_assay(from_assay)
-        return assay.attrs["latest_feat_key"]
+        return self._get_latest_key(from_assay, "feat_key")
 
     def _get_latest_cell_key(self, from_assay: str) -> str:
         """Looks up the value in assay level attributes for key
@@ -339,8 +338,16 @@ class BaseDataStore:
         Returns:
             Name of the latest feature that was used to run `save_normalized_data`
         """
-        assay = self._get_assay(from_assay)
-        return assay.attrs["latest_cell_key"]
+        return self._get_latest_key(from_assay, "cell_key")
+
+    def _get_latest_key(self, from_assay: str, name: str) -> str:
+        attrs = self._get_assay(from_assay).attrs
+        if f"latest_{name}" not in attrs:
+            raise KeyError(
+                f"`{name}` was not given, and assay '{from_assay}' has no graph to take it from. "
+                f"Run `make_graph` first, or set `{name}`"
+            )
+        return attrs[f"latest_{name}"]
 
     def _ini_cell_props(
         self,
