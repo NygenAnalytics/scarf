@@ -22,6 +22,7 @@ from scipy.sparse import csr_matrix, vstack
 
 from .metadata import MetaData
 from .utils import (
+    attrs_lock,
     controlled_compute,
     logger,
     member_name,
@@ -520,10 +521,9 @@ class Assay:
         Returns:
 
         """
-        set_attrs(
-            self.z,
-            {"percentFeatures": {**self.attrs["percentFeatures"], name: feat_pattern}},
-        )
+        with attrs_lock:
+            patterns = {**self.attrs["percentFeatures"], name: feat_pattern}
+            set_attrs(self.z, {"percentFeatures": patterns})
         if total is None:
             return
         if total.sum() == 0:

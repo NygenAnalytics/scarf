@@ -11,6 +11,7 @@
 import asyncio
 import os
 import sys
+import threading
 from contextlib import AbstractContextManager
 from functools import partial
 from typing import Any, List, Literal, Optional, TypeAlias, cast
@@ -414,6 +415,11 @@ def member_name(name: Any, argument: str) -> str:
     return name
 
 
+# Held while attributes are read and written back, as threads can share a store.
+# Code that calculates an attribute from its stored value holds it around both.
+attrs_lock = threading.RLock()
+
+
 def set_attrs(node: zarr.Group | zarr.Array, values: dict[str, Any]) -> None:
     """Stores `values` as attributes of `node`, beside those that it has on disk.
 
@@ -432,12 +438,16 @@ def set_attrs(node: zarr.Group | zarr.Array, values: dict[str, Any]) -> None:
         values: The attributes, by name.
     """
     checked = {key: _json_value(value, key) for key, value in values.items()}
-    stored = zarr.open(
-        node.store_path, mode="r+", zarr_format=2, use_consolidated=False
-    )
-    stored.update_attributes(checked)
-    node.metadata.attributes.clear()
-    node.metadata.attributes.update(stored.metadata.attributes)
+    with attrs_lock:
+        stored = zarr.open(
+            node.store_path, mode="r+", zarr_format=2, use_consolidated=False
+        )
+        stored.update_attributes(checked)
+        # In this order, so that another thread that reads `node` misses none
+        held = node.metadata.attributes
+        held.update(stored.metadata.attributes)
+        for key in set(held) - set(stored.metadata.attributes):
+            del held[key]
 
 
 def _json_value(value: Any, key: str) -> Any:

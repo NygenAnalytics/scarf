@@ -8,6 +8,8 @@ releases on Zarr 2 wrote and read.
 
 import json
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -514,3 +516,42 @@ def test_prenormed_batches_are_read_in_the_order_of_their_names():
     # Names sort as text, as Zarr 2 listed them: 0, 1, 10, 2
     assert [list(b.columns) for b in batches] == [[0, 1, 10], [2]]
     assert batches[0][10].tolist() == [10.0, 30.0]
+
+
+def test_attributes_that_threads_store_are_all_kept(tmp_path, monkeypatch):
+    group = load_zarr(tmp_path / "s.zarr", "w")
+    set_attrs(group, {"first": 0})
+    opened = zarr.open
+
+    def slowly(*args, **kwargs):
+        # The time between reading the attributes and writing them back
+        node = opened(*args, **kwargs)
+        time.sleep(0.005)
+        return node
+
+    monkeypatch.setattr(zarr, "open", slowly)
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda i: set_attrs(group, {f"k{i}": i}), range(20)))
+
+    expected = {"first": 0} | {f"k{i}": i for i in range(20)}
+    assert dict(load_zarr(tmp_path / "s.zarr", "r").attrs) == expected
+    assert dict(group.attrs) == expected
+
+
+def test_percentages_that_threads_add_are_all_recorded(write_store, load_datastore):
+    genes = [f"g{i}" for i in range(10)]
+    counts = np.ones((20, 10), dtype=np.uint32)
+    path = write_store(
+        "s.zarr", [f"c{i}" for i in range(20)], {"RNA": (counts, genes, genes)}
+    )
+    ds = load_datastore(path, default_assay="RNA")
+
+    with ThreadPoolExecutor(4) as pool:
+        list(
+            pool.map(
+                lambda i: ds.RNA.add_percent_feature(f"g{i}$", f"RNA_p{i}"), range(10)
+            )
+        )
+
+    recorded = load_datastore(path).RNA.attrs["percentFeatures"]
+    assert {f"RNA_p{i}" for i in range(10)} <= set(recorded)
