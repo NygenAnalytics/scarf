@@ -1936,6 +1936,7 @@ class GraphDataStore(BaseDataStore):
         """
 
         from cytearc.trajectory import compute_pseudotime
+        from threadpoolctl import threadpool_limits
 
         if source_sink_key is None:
             if sources is not None or sinks is not None:
@@ -1976,21 +1977,22 @@ class GraphDataStore(BaseDataStore):
         if cell_idx.shape[0] != cell_idx.sum():
             graph = graph[cell_idx][:, cell_idx]
 
-        ptime = compute_pseudotime(
-            graph,
-            method=method,
-            n_singular_vals=n_singular_vals,
-            source_sink=(
-                None
-                if source_sink_key is None
-                else self.cells.fetch(source_sink_key, key=subset_cell_key)
-            ),
-            sources=sources,
-            sinks=sinks,
-            ss_vec=ss_vec,
-            min_max_norm_ptime=min_max_norm_ptime,
-            random_seed=random_seed,
-        )
+        with threadpool_limits(limits=self.nthreads):
+            ptime = compute_pseudotime(
+                graph,
+                method=method,
+                n_singular_vals=n_singular_vals,
+                source_sink=(
+                    None
+                    if source_sink_key is None
+                    else self.cells.fetch(source_sink_key, key=subset_cell_key)
+                ),
+                sources=sources,
+                sinks=sinks,
+                ss_vec=ss_vec,
+                min_max_norm_ptime=min_max_norm_ptime,
+                random_seed=random_seed,
+            )
         self.cells.insert(
             self._col_renamer(from_assay, subset_cell_key, label),
             ptime,

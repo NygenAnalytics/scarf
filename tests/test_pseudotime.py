@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 from scipy.sparse import csr_matrix
 from scipy.stats import pearsonr
+from threadpoolctl import threadpool_info, threadpool_limits
 
 import scarf
 from scarf.utils import logger
@@ -453,6 +454,37 @@ def test_truncated_method_uses_30_singular_values_and_seed_4444_by_default(tmp_p
     # Another start changes the rounding of the scores and nothing else
     assert np.any(other_seed != default)
     np.testing.assert_allclose(other_seed, default, rtol=0, atol=1e-7)
+
+
+def blas_threads():
+    return {
+        library["num_threads"]
+        for library in threadpool_info()
+        if library["user_api"] == "blas"
+    }
+
+
+def test_scoring_holds_blas_to_the_threads_of_the_store(tmp_path, monkeypatch):
+    import cytearc.trajectory
+
+    ds, order = connected_store(tmp_path / "connected.zarr")
+    ds.nthreads = 2
+    compute_pseudotime = cytearc.trajectory.compute_pseudotime
+    used = []
+
+    def recorded(*args, **kwargs):
+        used.append(blas_threads())
+        return compute_pseudotime(*args, **kwargs)
+
+    monkeypatch.setattr(cytearc.trajectory, "compute_pseudotime", recorded)
+
+    # Three threads outside the scoring, on a machine of any size
+    with threadpool_limits(limits=3):
+        score(ds, ss_vec=connected_vector(order))
+        after = blas_threads()
+
+    assert used == [{2}]
+    assert after == {3}
 
 
 def test_custom_vector_is_used_instead_of_labels(tmp_path):
