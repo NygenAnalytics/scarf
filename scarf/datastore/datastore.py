@@ -1,3 +1,4 @@
+import hashlib
 from typing import Iterable, List, Literal, Optional, Tuple, Union
 
 import numpy as np
@@ -1836,9 +1837,17 @@ class DataStore(MappingDatastore):
         clusts = self.cells.fetch(cluster_key, key=cell_key)
         graph_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
         dendrogram_loc = self.zw[graph_loc].attrs["latest_dendrogram"]
-        n_clusts = len(set(clusts))
-        coalesced_loc = dendrogram_loc + f"_coalesced_{n_clusts}"
-        if self._is_finished(coalesced_loc):
+        dendrogram = self.zw[dendrogram_loc][:]
+        labels, label_of_cell = np.unique(clusts, return_inverse=True)
+        coalesced_loc = dendrogram_loc + f"_coalesced_{len(labels)}"
+        # Another clustering can have as many clusters. Scarf 0.36.0 and earlier stored no record.
+        made_from = hashlib.sha256(
+            dendrogram.tobytes() + label_of_cell.astype("i8").tobytes()
+        ).hexdigest()
+        if (
+            self._is_finished(coalesced_loc)
+            and self.zw[coalesced_loc].attrs.get("made_from") == made_from
+        ):
             subgraph = DiGraph()
             subgraph.add_edges_from(self.zw[coalesced_loc + "/edgelist"][:])
             for i, j in zip(
@@ -1848,9 +1857,9 @@ class DataStore(MappingDatastore):
                 node = int(i[0])
                 subgraph.nodes[node]["nleaves"] = int(i[1])
                 if j != "-1":
-                    subgraph.nodes[node]["partition_id"] = j
+                    subgraph.nodes[node]["partition_id"] = labels[int(j)]
         else:
-            subgraph = CoalesceTree(make_digraph(self.zw[dendrogram_loc][:]), clusts)
+            subgraph = CoalesceTree(make_digraph(dendrogram), clusts)
             edge_list = to_pandas_edgelist(subgraph).values
             self._new_result(coalesced_loc)
             store = create_zarr_dataset(
@@ -1861,7 +1870,12 @@ class DataStore(MappingDatastore):
             partition_id_list = []
             for i in subgraph.nodes():
                 d = subgraph.nodes[i]
-                p = d["partition_id"] if "partition_id" in d else -1
+                # The place of the label, as text would not give back its type
+                p = (
+                    np.searchsorted(labels, d["partition_id"])
+                    if "partition_id" in d
+                    else -1
+                )
                 node_list.append((i, d["nleaves"]))
                 partition_id_list.append(str(p))
 
@@ -1883,6 +1897,7 @@ class DataStore(MappingDatastore):
                 (len(partition_id_list),),
             )
             store[:] = partition_id_list
+            set_attrs(self.zw[coalesced_loc], {"made_from": made_from})
             self._finish_result(coalesced_loc)
 
         if fill_by_value is not None:
