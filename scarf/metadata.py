@@ -10,7 +10,8 @@ import polars as pl
 import zarr
 
 from .feat_utils import fit_lowess
-from .utils import group_members, logger, member_name, member_names
+from .utils import column_name as checked_column_name
+from .utils import group_members, logger, member_name
 from .writers import create_zarr_obj_array
 
 zarrGroup = zarr.Group
@@ -63,11 +64,18 @@ class MetaData:
         Returns:
 
         """
-        sizes = [
-            node.shape[0]
-            for _, node in group_members(zgrp)
-            if isinstance(node, zarr.Array)
-        ]
+        sizes, groups = [], []
+        for name, node in group_members(zgrp):
+            if isinstance(node, zarr.Array):
+                sizes.append(node.shape[0])
+            else:
+                groups.append(name)
+        if groups:
+            logger.warning(
+                f"{zgrp.path} holds groups beside its columns, which are left out: {', '.join(groups)}. A column name "
+                f"with a slash makes one. Such a column can still be fetched by its whole name, and "
+                f"`drop('{groups[0]}')` deletes the group."
+            )
         if len(sizes) > 0:
             if len(set(sizes)) != 1:
                 raise ValueError(
@@ -79,6 +87,11 @@ class MetaData:
                 raise ValueError("Attempted to get size of empty zarr group")
             else:
                 return self.N
+
+    @staticmethod
+    def _names(zgrp: zarrGroup) -> List[str]:
+        """Returns the names of the columns in a location."""
+        return [x for x, node in group_members(zgrp) if isinstance(node, zarr.Array)]
 
     @staticmethod
     def _col_renamer(loc: str, col: str) -> str:
@@ -106,7 +119,7 @@ class MetaData:
             x: "primary" for x in reserved_cols
         }
         for loc, zgrp in self.locations.items():
-            for i in member_names(zgrp):
+            for i in self._names(zgrp):
                 j = self._col_renamer(loc, i)
                 if j in col_map and j not in reserved_cols:
                     logger.warning(
@@ -208,7 +221,7 @@ class MetaData:
             raise ValueError(
                 f"ERROR: The index size of the mount location ({size}) is not same as primary ({self.N})"
             )
-        new_cols = [self._col_renamer(identifier, x) for x in member_names(zgrp)]
+        new_cols = [self._col_renamer(identifier, x) for x in self._names(zgrp)]
         cols = self.columns
         conflict_names = [x for x in new_cols if x in cols]
         if len(conflict_names) > 0:
@@ -441,7 +454,7 @@ class MetaData:
         """Insert a column into the table.
 
         Args:
-            column_name (str): Name of column to modify.
+            column_name (str): Name of column to modify. It must not hold a slash.
             values (np.array): Values the column should contain.
             fill_value (Any = np.nan): Value to fill unassigned slots with. By default, these are NaN, 'nan' in a
                         column of text, False in a boolean one and 0 in one of integers, unless 0 is one of the values.
@@ -453,7 +466,7 @@ class MetaData:
         Returns:
             None
         """
-        column_name = member_name(column_name, "column_name")
+        column_name = checked_column_name(column_name, "column_name")
         col = self._col_renamer(location, column_name)
         if col in ["I", "ids"] and force is False:
             raise ValueError(

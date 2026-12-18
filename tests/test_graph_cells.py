@@ -194,3 +194,6 @@ def test_a_label_that_ends_in_a_slash_names_the_same_graph(ds):
         after = ds.load_graph(graph_loc="integratedGraphs/both").toarray()
         np.testing.assert_array_equal(after, before)
         ds.run_clustering(n_clusters=2, integrated_graph="both/")
+        ds.run_umap(n_epochs=10, integrated_graph="both/")
+    made = {"both_chosen_cluster", "both_chosen_UMAP1", "both_chosen_UMAP2"}
+    assert made <= set(ds.cells.columns)

@@ -19,6 +19,7 @@ from ..stored_results import (
 )
 from ..utils import (
     clean_array,
+    column_name,
     cytearc_output,
     logger,
     member_name,
@@ -1526,7 +1527,7 @@ class GraphDataStore(BaseDataStore):
         )
 
         if integrated_graph is not None:
-            from_assay = integrated_graph
+            from_assay = member_name(integrated_graph, "integrated_graph")
         for i in range(umap_dims):
             self.cells.insert(
                 self._col_renamer(from_assay, cell_key, f"{label}{i + 1}"),
@@ -1615,7 +1616,7 @@ class GraphDataStore(BaseDataStore):
         )
 
         if integrated_graph is not None:
-            from_assay = integrated_graph
+            from_assay = member_name(integrated_graph, "integrated_graph")
         self.cells.insert(
             self._col_renamer(from_assay, cell_key, label),
             np.array(part.membership) + 1,
@@ -1747,7 +1748,7 @@ class GraphDataStore(BaseDataStore):
             labels = skn.hierarchy.cut_straight(dendrogram, n_clusters=n_clusters) + 1
 
         if integrated_graph is not None:
-            from_assay = integrated_graph
+            from_assay = member_name(integrated_graph, "integrated_graph")
         self.cells.insert(
             self._col_renamer(from_assay, cell_key, label),
             labels,
@@ -2168,7 +2169,8 @@ class GraphDataStore(BaseDataStore):
         """
         from ..knn_utils import merge_graphs, wnn_integration
 
-        label = member_name(label, "label")
+        # It becomes a part of the columns that are made from the graph
+        label = column_name(label, "label")
 
         def load_pca_knn(assay_name):
             g = self.load_graph(

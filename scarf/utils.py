@@ -418,6 +418,21 @@ def member_name(name: Any, argument: str) -> str:
     return stripped
 
 
+def column_name(name: Any, argument: str) -> str:
+    """Returns `name` as `member_name` does, and refuses one with a slash inside.
+
+    Zarr would store such a column as an array in a group, which no table can hold. Labels that become a part of
+    column names are checked with it too.
+    """
+    name = member_name(name, argument)
+    if "/" in name or "\\" in name:
+        raise ValueError(
+            f"`{argument}` must not hold a slash, as {name!r} does: Zarr would store a group of that name instead "
+            f"of a column. Use another character, such as '_'."
+        )
+    return name
+
+
 # Held while attributes are read and written back, as threads can share a store.
 # Code that calculates an attribute from its stored value holds it around both.
 attrs_lock = threading.RLock()

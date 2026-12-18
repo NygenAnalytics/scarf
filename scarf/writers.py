@@ -34,13 +34,13 @@ from .readers import CrReader, H5adReader, NaboH5Reader, LoomReader, CSVReader
 from .readers import SeuratReader
 from .utils import (
     controlled_compute,
+    group_members,
     logger,
     tqdmbar,
     show_dask_progress,
     load_zarr,
     location_in_use,
     member_name,
-    member_names,
     set_attrs,
     ZARRLOC,
 )
@@ -565,6 +565,50 @@ def _rename_reserved_columns(
         yield new_name, values
 
 
+def _store_columns(
+    g: zarr.Group,
+    columns: Iterable[tuple[str, np.ndarray]],
+    reserved: Collection[str],
+    table: str,
+) -> None:
+    """Stores imported columns, each as one array under a name that is free.
+
+    A column whose name Scarf writes itself is renamed by
+    `_rename_reserved_columns`. A `/` or `\\` in a name would nest the column in groups of the
+    store, and the names `.` and `..` are steps of a path, so each of
+    these characters is stored as `_`. Of columns that share a name the
+    first keeps it. A column whose name is changed or taken is stored
+    last, as `<name>_imported` when another column has its name.
+    """
+    stored = set()
+    stored_last = []
+    for name, values in _rename_reserved_columns(columns, reserved, table):
+        key = name.replace("/", "_").replace("\\", "_")
+        if key in (".", ".."):
+            key = "_" * len(key)
+        if key != name or key in stored:
+            stored_last.append((name, key, values))
+            continue
+        stored.add(key)
+        create_zarr_obj_array(g, key, values, values.dtype)
+    for name, key, values in stored_last:
+        new_name = key
+        n = 1
+        while new_name in stored or new_name in reserved:
+            new_name = f"{key}_imported" if n == 1 else f"{key}_imported_{n}"
+            n += 1
+        stored.add(new_name)
+        if key != name:
+            reason = f"'{name}' does not name one array of a store"
+        else:
+            reason = f"another imported column is stored as '{name}'"
+        logger.warning(
+            f"The imported {table} column '{name}' is stored as '{new_name}', "
+            f"because {reason}."
+        )
+        create_zarr_obj_array(g, new_name, values, values.dtype)
+
+
 class H5adToZarr:
     """A class for converting data in anndata's H5ad format to Zarr hierarchy.
 
@@ -623,22 +667,21 @@ class H5adToZarr:
             ids=ids,
             names=ids,
         )
-        for i, j in _rename_reserved_columns(
+        _store_columns(
+            g,
             self.h5ad.get_cell_columns(),
             _reserved_cell_columns(self.assayName),
             "cell",
-        ):
-            create_zarr_obj_array(g, i, j, j.dtype)
+        )
 
     def _ini_feature_data(self):
         if self.workspace is None:
             g: zarr.Group = self.z[f"{self.assayName}/featureData"]  # type: ignore
         else:
             g: zarr.Group = self.z[f"{self.workspace}/{self.assayName}/featureData"]  # type: ignore
-        for i, j in _rename_reserved_columns(
-            self.h5ad.get_feat_columns(), _RESERVED_FEATURE_COLUMNS, "feature"
-        ):
-            create_zarr_obj_array(g, i, j, j.dtype)
+        _store_columns(
+            g, self.h5ad.get_feat_columns(), _RESERVED_FEATURE_COLUMNS, "feature"
+        )
 
     def dump(self, batch_size: int | None = None) -> None:
         """Writes the count values into the Zarr matrix.
@@ -810,62 +853,18 @@ class SeuratToZarr:
                 )
         return names
 
-    def _store_columns(
-        self,
-        g: zarr.Group,
-        columns: Iterable[tuple[str, np.ndarray]],
-        reserved: Collection[str],
-        table: str,
-    ) -> None:
-        """Stores imported columns, each as one array under a name that is free.
-
-        A column whose name Scarf writes itself is renamed as for H5AD
-        imports. A `/` or `\\` in a name would nest the column in groups of the
-        store, and the names `.` and `..` are steps of a path, so each of
-        these characters is stored as `_`. Of columns that share a name the
-        first keeps it. A column whose name is changed or taken is stored
-        last, as `<name>_imported` when another column has its name.
-        """
-        stored = set()
-        stored_last = []
-        for name, values in _rename_reserved_columns(columns, reserved, table):
-            key = name.replace("/", "_").replace("\\", "_")
-            if key in (".", ".."):
-                key = "_" * len(key)
-            if key != name or key in stored:
-                stored_last.append((name, key, values))
-                continue
-            stored.add(key)
-            create_zarr_obj_array(g, key, values, values.dtype)
-        for name, key, values in stored_last:
-            new_name = key
-            n = 1
-            while new_name in stored or new_name in reserved:
-                new_name = f"{key}_imported" if n == 1 else f"{key}_imported_{n}"
-                n += 1
-            stored.add(new_name)
-            if key != name:
-                reason = f"'{name}' does not name one array of a store"
-            else:
-                reason = f"another imported column is stored as '{name}'"
-            logger.warning(
-                f"The imported {table} column '{name}' is stored as '{new_name}', "
-                f"because {reason}."
-            )
-            create_zarr_obj_array(g, new_name, values, values.dtype)
-
     def _ini_cell_data(self):
         ids = self.reader.cell_ids()
         g = create_cell_data(z=self.z, workspace=self.workspace, ids=ids, names=ids)
         reserved = [y for x in self.assayNames for y in _reserved_cell_columns(x)]
-        self._store_columns(g, self.reader.get_cell_columns(), reserved, "cell")
+        _store_columns(g, self.reader.get_cell_columns(), reserved, "cell")
 
     def _ini_feature_data(self, assay_name: str):
         if self.workspace is None:
             g: zarr.Group = self.z[f"{assay_name}/featureData"]  # type: ignore
         else:
             g: zarr.Group = self.z[f"{self.workspace}/{assay_name}/featureData"]  # type: ignore
-        self._store_columns(
+        _store_columns(
             g,
             self.reader.get_feat_columns(assay_name),
             _RESERVED_FEATURE_COLUMNS,
@@ -1066,25 +1065,26 @@ class LoomToZarr:
             ids=ids,
             names=ids,
         )
-        for i, j in _rename_reserved_columns(
-            self.loom.get_cell_attrs(),
-            _reserved_cell_columns(self.assayName),
-            "cell",
-        ):
-            try:
-                create_zarr_obj_array(g, i, j, j.dtype)
-            except UnicodeDecodeError:
-                logger.warning(f"Could not import {i} cell(column) attribute")
+
+        def decodable() -> Iterator[tuple[str, np.ndarray]]:
+            for name, values in self.loom.get_cell_attrs():
+                try:
+                    dtype_fix(values.dtype, values)
+                except UnicodeDecodeError:
+                    logger.warning(f"Could not import {name} cell(column) attribute")
+                else:
+                    yield name, values
+
+        _store_columns(g, decodable(), _reserved_cell_columns(self.assayName), "cell")
 
     def _ini_feature_data(self):
         if self.workspace is None:
             g: zarr.Group = self.z[f"{self.assayName}/featureData"]  # type: ignore
         else:
             g: zarr.Group = self.z[f"{self.workspace}/{self.assayName}/featureData"]  # type: ignore
-        for i, j in _rename_reserved_columns(
-            self.loom.get_feature_attrs(), _RESERVED_FEATURE_COLUMNS, "feature"
-        ):
-            create_zarr_obj_array(g, i, j, j.dtype)
+        _store_columns(
+            g, self.loom.get_feature_attrs(), _RESERVED_FEATURE_COLUMNS, "feature"
+        )
 
     def dump(self, batch_size: int | None = None) -> None:
         """Writes the count values into the Zarr matrix.
@@ -1343,14 +1343,12 @@ class CSVtoZarr:
                 "ERROR: This is a bug in CSVtoZarr. All cells might not have been successfully "
                 "written into the zarr file. Please report this issue"
             )
-        # A column that carries the name of one of Scarf's own columns is
-        # stored under another name.
-        for name, values in _rename_reserved_columns(
+        _store_columns(
+            cell_data_grp,
             ((x, np.concatenate(batches)) for x, batches in cell_data.items()),
             _reserved_cell_columns(self.assayName),
             "cell",
-        ):
-            create_zarr_obj_array(cell_data_grp, name, values, values.dtype)
+        )
 
 
 def subset_assay_zarr(
@@ -1535,13 +1533,16 @@ class SubsetZarr:
             cell_data = self.assays[0].root[f"{self.inWorkspace}/cellData"]
 
         n_cells = len(self.cellIdx)
-        for i in member_names(cell_data):
+        for i, column in group_members(cell_data):
+            if not isinstance(column, zarr.Array):
+                # `MetaData` warned about it when the source was opened
+                continue
             if i in g and self.overCells is False:
                 continue
             if i in ["I"] and self.resetCells:
                 create_zarr_obj_array(g, "I", [True for _ in range(n_cells)], "bool")
                 continue
-            v = cell_data[i][:][self.cellIdx]
+            v = column[:][self.cellIdx]
             create_zarr_obj_array(g, i, v, dtype=v.dtype)
 
     def _prep_counts(self):

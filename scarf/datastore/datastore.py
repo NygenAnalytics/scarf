@@ -16,6 +16,7 @@ from ..stored_results import (
 )
 from ..utils import (
     ZARRLOC,
+    column_name,
     controlled_compute,
     group_members,
     logger,
@@ -927,7 +928,7 @@ class DataStore(MappingDatastore):
             )
 
         assay = self._get_assay(from_assay)
-        assay_label = member_name(assay_label, "assay_label")
+        assay_label = column_name(assay_label, "assay_label")
         if assay_label in self.zw:
             # The ids of a grouped assay's features tell it from the others.
             # They are read from the store, as another DataStore object can have added it.
@@ -1029,7 +1030,7 @@ class DataStore(MappingDatastore):
             )
 
         assay = self._get_assay(from_assay)
-        assay_label = member_name(assay_label, "assay_label")
+        assay_label = column_name(assay_label, "assay_label")
         if assay_label in self.zw and (
             "melded_from" not in self.zw[assay_label].attrs or assay_label == assay.name
         ):
