@@ -1772,12 +1772,19 @@ class CSVReader:
             self.cellIds,
             self.featureIds,
             self.keepCols,
-            self.cellDataDtypes,
             self.cellDataIdx,
         ) = self._consistency_check()
 
     def _get_streamer(self) -> Generator:
         return pd.read_csv(self._fn, **self.pandas_kwargs)
+
+    def _read_columns(self, columns: list, **kwargs) -> pd.DataFrame:
+        """Reads all of some columns at once, so that each gets one type that fits all of its values."""
+        kwargs = {**self.pandas_kwargs, "index_col": None, "usecols": columns, **kwargs}
+        del kwargs["chunksize"]
+        if kwargs.get("engine", "c") == "c" and len(kwargs["sep"] or "") == 1:
+            kwargs.setdefault("low_memory", False)
+        return pd.read_csv(self._fn, **kwargs)
 
     def _consistency_check(
         self,
@@ -1787,19 +1794,15 @@ class CSVReader:
         Optional[np.ndarray],
         Optional[np.ndarray],
         Optional[List[int]],
-        Optional[List[np.dtype]],
         Optional[List[int]],
     ]:
         stream = self._get_streamer()
         n_cells = 0
         n_features = 0
         feature_ids = None
-        cell_data_dtypes = None
+        keep_cols = None
         cell_data_idx = None
-        if self.pandas_kwargs["index_col"] is None:
-            cell_ids = None
-        else:
-            cell_ids = []
+        not_counts: set = set()
         for df in tqdmbar(stream, desc="Performing CSV file consistency check"):
             n_cells += df.shape[0]
             if n_features == 0:
@@ -1811,12 +1814,18 @@ class CSVReader:
                             "Header length not same as number of features. This can happen if you did not"
                             " skip the right number of rows."
                         )
+                    missing = [x for x in self.cellDataCols if x not in feature_ids]
+                    if missing:
+                        raise ValueError(
+                            f"`cell_data_cols` names columns that {self._fn} does not have: {missing}"
+                        )
                     if len(self.cellDataCols) > 0:
-                        cell_data_dtypes = list(df[self.cellDataCols].dtypes.values)
-                        cell_data_idx = [
-                            n
-                            for n, x in enumerate(feature_ids)
-                            if x in self.cellDataCols
+                        names = list(feature_ids)
+                        cell_data_idx = [names.index(x) for x in self.cellDataCols]
+                    skip_names = set(self.skipCols).union(self.cellDataCols)
+                    if len(skip_names) > 0:
+                        keep_cols = [
+                            n for n, x in enumerate(feature_ids) if x not in skip_names
                         ]
             else:
                 if n_features != df.shape[1]:
@@ -1824,26 +1833,41 @@ class CSVReader:
                         "Number of columns changed in the CSV during consistency check."
                         " Maybe a problem with the delimiter."
                     )
-        if cell_ids is not None:
-            cell_ids = np.ndarray(cell_ids)
-        keep_cols = None
-        if feature_ids is not None:
-            skip_names = list(set(self.skipCols).union(self.cellDataCols))
-            if len(skip_names) > 0:
-                keep_cols = [
-                    n for n, x in enumerate(feature_ids) if x not in skip_names
-                ]
-                feature_ids = feature_ids[keep_cols]
-                n_features = len(keep_cols)
+            counts = df if keep_cols is None else df.iloc[:, keep_cols]
+            not_counts.update(counts.columns[counts.dtypes == object])
+        if not_counts:
+            names = [x for x in df.columns if x in not_counts]
+            raise ValueError(
+                f"These columns of {self._fn} hold values that are not numbers: {names[:10]}. Give the column of "
+                f"cell names as `id_column`, and name others in `cell_data_cols` or `skip_cols`."
+            )
+        cell_ids = None
+        if self.pandas_kwargs["index_col"] is not None:
+            cell_ids = self._read_columns(
+                [self.pandas_kwargs["index_col"]], dtype=str, keep_default_na=False
+            ).values[:, 0]
+            cell_ids = cell_ids.astype(str)
+        if keep_cols is not None:
+            feature_ids = feature_ids[keep_cols]
+            n_features = len(keep_cols)
         return (
             n_cells,
             n_features,
             cell_ids,
             feature_ids,
             keep_cols,
-            cell_data_dtypes,
             cell_data_idx,
         )
+
+    def cell_data(self) -> dict[str, np.ndarray]:
+        """Returns the values of each column of `cell_data_cols`. A missing value is 'nan' in a column of text."""
+        if self.cellDataIdx is None:
+            return {}
+        table = self._read_columns(self.cellDataCols)
+        columns = {x: table[x].to_numpy() for x in self.cellDataCols}
+        return {
+            x: v.astype(str) if v.dtype == object else v for x, v in columns.items()
+        }
 
     def _n_features(self):
         return np.array([f"feature_{x}" for x in range(self.nFeatures)])
@@ -1864,14 +1888,11 @@ class CSVReader:
 
     def consume(self) -> Generator[Tuple[np.ndarray, Optional[np.ndarray]], None, None]:
         """Returns a generator that yield chunks of data."""
-        stream = self._get_streamer()
-        if self.keepCols is None:
-            for df in stream:
-                yield df.values, None
-        else:
-            if self.cellDataIdx is not None:
-                for df in stream:
-                    yield df.values[:, self.keepCols], df.values[:, self.cellDataIdx]
+        for df in self._get_streamer():
+            # Values are taken from the columns of counts alone, as text in
+            # another column would turn all of them into Python objects.
+            counts = df if self.keepCols is None else df.iloc[:, self.keepCols]
+            if self.cellDataIdx is None:
+                yield counts.values, None
             else:
-                for df in stream:
-                    yield df.values[:, self.keepCols], None
+                yield counts.values, df.iloc[:, self.cellDataIdx].values
