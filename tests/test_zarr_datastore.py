@@ -138,6 +138,42 @@ def test_ann_index_is_saved_in_the_store_and_used_again(
     assert not any("could not be found" in m for m in messages)
 
 
+def test_the_arrays_of_a_graph_have_the_chunks_that_0_36_0_gave_them(
+    store, load_datastore
+):
+    ds = load_datastore(store)
+
+    ds.make_graph(feat_key="I", k=5, dims=4, n_centroids=6)
+
+    normed = "RNA/normed__I__I"
+    reduction = f"{normed}/reduction__pca__4__I"
+    knn = f"{reduction}/ann__l2__50__50__48__4466/knn__5"
+    # Read from the store that 0.36.0 makes of the same counts. More features
+    # than cells in a chunk tell a size for each axis from one for the first.
+    assert {
+        name: (ds.z[name].shape, ds.z[name].chunks)
+        for name in (
+            f"{normed}/data",
+            f"{normed}/mu",
+            f"{reduction}/reduction",
+            f"{reduction}/kmeans__6__4466/cluster_centers",
+            f"{reduction}/kmeans__6__4466/cluster_labels",
+            f"{knn}/indices",
+            f"{knn}/graph__1.0__1.5/edges",
+            f"{knn}/graph__1.0__1.5/weights",
+        )
+    } == {
+        f"{normed}/data": ((40, 12), (5, 5)),
+        f"{normed}/mu": ((12,), (100000,)),
+        f"{reduction}/reduction": ((12, 4), (5, 5)),
+        f"{reduction}/kmeans__6__4466/cluster_centers": ((5, 4), (1000, 1000)),
+        f"{reduction}/kmeans__6__4466/cluster_labels": ((40,), (100000,)),
+        f"{knn}/indices": ((40, 5), (5, 5)),
+        f"{knn}/graph__1.0__1.5/edges": ((200, 2), (25, 2)),
+        f"{knn}/graph__1.0__1.5/weights": ((200,), (25,)),
+    }
+
+
 def test_ann_index_of_a_store_in_memory_is_not_saved(load_datastore, messages):
     root = load_zarr(zarr.storage.MemoryStore(), "w")
     ids = np.array([f"cell{i}" for i in range(N_CELLS)])

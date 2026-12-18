@@ -78,15 +78,16 @@ def create_zarr_dataset(
 ) -> zarr.Array:
     """Creates and returns a Zarr array, in Zarr format 2 like its group.
 
-    `chunks` gives the chunk size along the first axes, as Zarr 2 took it: an
-    axis that it leaves out, or gives as None, is one chunk. A chunk is at
-    least one element long, since Zarr 3 refuses chunks of zero.
+    `chunks` is read as Zarr 2 read it. One number is the chunk size of every
+    axis. A tuple gives the sizes along the first axes, and an axis that it
+    leaves out, or gives as None or -1, is one chunk. A chunk is at least one
+    element long, since Zarr 3 refuses chunks of zero.
 
     Args:
         g: The group that gets the array.
         name: The array's name, which may be a path below `g`.
-        chunks: The chunk sizes along the first axes, one size for the first
-                axis, or None for one chunk.
+        chunks: The chunk size of every axis, the chunk sizes along the first
+                axes, or None to let Zarr choose them.
         dtype: The array's dtype.
         shape: The array's shape, or its length for a one-dimensional array.
         overwrite: Whether an array of the same name is replaced.
@@ -104,20 +105,20 @@ def create_zarr_dataset(
         dims = tuple(int(n) for n in shape)
     else:
         dims = (int(shape),)
-    if chunks is None:
-        given: tuple = ()
-    elif isinstance(chunks, (tuple, list)):
+    if isinstance(chunks, (tuple, list)):
         given = tuple(chunks)
     else:
-        given = (chunks,)
+        given = (chunks,) * len(dims)
     if len(given) > len(dims):
         raise ValueError(f"chunks {given} has more axes than shape {dims}")
     given += (None,) * (len(dims) - len(given))
-    chunk_shape = tuple(max(1, n if c is None else int(c)) for c, n in zip(given, dims))
+    chunk_shape = tuple(
+        max(1, n if not c or c == -1 else int(c)) for c, n in zip(given, dims)
+    )
     return g.create_array(
         name,
         shape=dims,
-        chunks=chunk_shape,
+        chunks="auto" if chunks is None else chunk_shape,
         dtype=dtype,
         compressors=COMPRESSOR,
         overwrite=overwrite,
@@ -163,7 +164,7 @@ def create_zarr_obj_array(
     Returns:
         A Zarr Array.
     """
-    chunks = None if chunk_size is None or chunk_size is False else (chunk_size,)
+    chunks = (chunk_size,)
     if data is None:
         if shape is None:
             raise ValueError("create_zarr_obj_array needs `shape` when `data` is None")

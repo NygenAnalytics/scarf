@@ -1,8 +1,9 @@
 """How Scarf opens Zarr stores and writes arrays, attributes and members in them.
 
-Scarf writes Zarr format 2 with Zarr 3. The expected metadata is what Scarf
-wrote with Zarr 2, field by field, so that a store written now is the store
-that releases on Zarr 2 wrote and read.
+Scarf writes Zarr format 2 with Zarr 3. The expected metadata of arrays and
+columns was read from the `.zarray` files that Scarf 0.36.0 wrote with Zarr
+2.18.7 for the same calls, so that a store written now is the store that
+releases on Zarr 2 wrote and read.
 """
 
 import json
@@ -56,14 +57,29 @@ def expected_zarray(shape, chunks, dtype, fill_value) -> dict:
     ("chunks", "dtype", "shape", "stored_chunks", "stored_dtype", "fill_value"),
     [
         ((2000, 1000), "uint32", (4500, 2500), (2000, 1000), "<u4", 0),
-        # Zarr 2 completed a chunk shape that names only the first axes.
+        ([10, 20], "float64", (50, 40), (10, 20), "<f8", 0.0),
+        ((100, 100), "float64", (5, 4), (100, 100), "<f8", 0.0),
+        # An axis that the chunks leave out is one chunk.
         ((1000,), "float64", (2500, 2), (1000, 2), "<f8", 0.0),
         ((1000,), "int64", (2500,), (1000,), "<i8", 0),
         ((1000,), bool, (2500,), (1000,), "|b1", False),
-        (1000, "float32", (2500, 3), (1000, 3), "<f4", 0.0),
-        # None makes one chunk of the axis, and an axis of length 0 a chunk of 1.
-        (None, "uint16", (7, 3), (7, 3), "<u2", 0),
+        ((1000,), "float64", (0, 3), (1000, 3), "<f8", 0.0),
+        ((10,), "S4", (5,), (10,), "|S4", ""),
+        # One number is the chunk size of every axis.
+        (1000, "float32", (2500, 3), (1000, 1000), "<f4", 0.0),
+        (1000, "float32", (2500, 3000), (1000, 1000), "<f4", 0.0),
+        (np.int64(1000), "float32", (500, 3), (1000, 1000), "<f4", 0.0),
+        (1000, "float64", (0, 3), (1000, 1000), "<f8", 0.0),
+        # None and -1 stand for all of an axis.
         ((None, 2), "float64", (5, 4), (5, 2), "<f8", 0.0),
+        ((50, -1), "uint32", (100, 400), (50, 400), "<u4", 0),
+        ((-1,), "uint32", (100, 400), (100, 400), "<u4", 0),
+        (-1, "uint32", (100, 400), (100, 400), "<u4", 0),
+        (False, "float64", (3000, 2000), (3000, 2000), "<f8", 0.0),
+        # Without chunks, Zarr chooses them.
+        (None, "uint16", (7, 3), (7, 3), "<u2", 0),
+        (None, "float64", (3000, 2000), (375, 250), "<f8", 0.0),
+        (None, "float64", (100000,), (25000,), "<f8", 0.0),
         (None, "float64", (0, 3), (1, 3), "<f8", 0.0),
     ],
 )
@@ -91,6 +107,9 @@ def test_arrays_are_written_as_scarf_wrote_them_with_zarr_2(
     [
         (np.array(["a", "bcd", ""]), None, 100000, (100000,), "<U3", ""),
         (np.array(["a", "bcd", ""]), None, None, (3,), "<U3", ""),
+        (np.array(["a", "bcd", ""]), None, False, (3,), "<U3", ""),
+        (np.arange(25) * 1.5, np.float64, 10, (10,), "<f8", 0.0),
+        (np.arange(6).reshape(3, 2), "i8", 100000, (100000, 2), "<i8", 0),
         (np.array([1.5, 2.5]), np.float64, 100000, (100000,), "<f8", 0.0),
         (np.array([True, False]), bool, 100000, (100000,), "|b1", False),
     ],
@@ -109,6 +128,16 @@ def test_columns_are_written_as_scarf_wrote_them_with_zarr_2(
     assert zarr.open(str(tmp_path / "s.zarr"), mode="r")["column"][:].tolist() == (
         values.tolist()
     )
+
+
+def test_a_chunk_is_at_least_one_element_long(tmp_path):
+    # Zarr 2 stored chunks of 0, which Zarr 3 refuses.
+    root = load_zarr(str(tmp_path / "s.zarr"), "w")
+
+    create_zarr_dataset(root, "empty", (0,), "uint64", (0,))
+
+    assert zarray(tmp_path / "s.zarr" / "empty")["chunks"] == [1]
+    assert root["empty"][:].shape == (0,)
 
 
 def test_a_column_is_written_one_chunk_at_a_time(tmp_path):
