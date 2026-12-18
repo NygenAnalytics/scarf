@@ -1773,6 +1773,7 @@ class CSVReader:
             self.featureIds,
             self.keepCols,
             self.cellDataIdx,
+            self.countDtype,
         ) = self._consistency_check()
 
     def _get_streamer(self) -> Generator:
@@ -1795,6 +1796,7 @@ class CSVReader:
         Optional[np.ndarray],
         Optional[List[int]],
         Optional[List[int]],
+        np.dtype,
     ]:
         stream = self._get_streamer()
         n_cells = 0
@@ -1803,6 +1805,7 @@ class CSVReader:
         keep_cols = None
         cell_data_idx = None
         not_counts: set = set()
+        count_dtypes: set = set()
         for df in tqdmbar(stream, desc="Performing CSV file consistency check"):
             n_cells += df.shape[0]
             if n_features == 0:
@@ -1835,6 +1838,9 @@ class CSVReader:
                     )
             counts = df if keep_cols is None else df.iloc[:, keep_cols]
             not_counts.update(counts.columns[counts.dtypes == object])
+            count_dtypes.update(counts.dtypes)
+        if n_cells == 0 or not count_dtypes:
+            raise ValueError(f"{self._fn} holds no counts")
         if not_counts:
             names = [x for x in df.columns if x in not_counts]
             raise ValueError(
@@ -1857,6 +1863,7 @@ class CSVReader:
             feature_ids,
             keep_cols,
             cell_data_idx,
+            np.result_type(*count_dtypes),
         )
 
     def cell_data(self) -> dict[str, np.ndarray]:

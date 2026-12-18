@@ -106,3 +106,26 @@ def test_a_file_that_changes_meanwhile_fails_in_the_name_of_csvtozarr(tmp_path):
 
     with pytest.raises(AssertionError, match="bug in CSVtoZarr"):
         writer.dump()
+
+
+@pytest.mark.parametrize("batch_size", [1, 2, 100])
+def test_fractions_after_whole_numbers_are_kept(import_csv, batch_size):
+    ds = import_csv("g1,g2", "1,2", "3,4", "0.5,", batch_size=batch_size)
+
+    counts = ds.RNA.rawData.compute()
+    np.testing.assert_array_equal(counts, [[1, 2], [3, 4], [0.5, np.nan]])
+
+
+def test_import_into_a_workspace(import_csv):
+    ds = import_csv(
+        "g1,g2,batch", "1,2,x", "3,4,y", cell_data_cols=["batch"], workspace="w"
+    )
+
+    assert ds.cells.fetch_all("batch").tolist() == ["x", "y"]
+    np.testing.assert_array_equal(ds.RNA.rawData.compute(), [[1, 2], [3, 4]])
+
+
+@pytest.mark.parametrize("lines", [["g1,g2"], ["batch", "1"]])
+def test_a_file_without_counts_is_refused(import_csv, lines):
+    with pytest.raises(ValueError, match="holds no counts"):
+        import_csv(*lines, cell_data_cols=["batch"] if lines[0] == "batch" else None)

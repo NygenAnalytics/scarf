@@ -1280,7 +1280,7 @@ class CSVtoZarr:
         if dtype is not None:
             self.dtype = dtype
         else:
-            self.dtype = next(self.csvr.consume())[0].dtype
+            self.dtype = self.csvr.countDtype
         cell_ids = self.csvr.cell_ids()
         _ = create_cell_data(
             z=self.z,
@@ -1312,7 +1312,8 @@ class CSVtoZarr:
         """
 
         store = load_count_store(self.z, self.assayName, self.workspace)
-        cell_data_grp: zarr.Group = self.z["cellData"]  # type: ignore
+        parent = "" if self.workspace is None else f"{self.workspace}/"
+        cell_data_grp: zarr.Group = self.z[f"{parent}cellData"]  # type: ignore
         # A column that carries the name of one of Scarf's own columns is
         # stored under another name.
         for name, values in _rename_reserved_columns(
