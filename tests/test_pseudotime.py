@@ -21,7 +21,7 @@ from scipy.sparse import csr_matrix
 from scipy.stats import pearsonr
 
 import scarf
-from scarf.utils import logger
+from scarf.utils import logger, set_attrs
 
 GRAPH_LABEL = "handmade"
 
@@ -868,14 +868,39 @@ def test_more_bins_than_ordered_cells_are_refused(trajectory, smoothen):
     assert np.isfinite(data[valid]).all()
 
 
-def test_without_smoothing_the_window_does_not_limit_the_cells(trajectory):
-    ds, _, _ = trajectory
+def test_bins_without_smoothing_hold_the_cells_in_order_of_pseudotime(trajectory):
+    ds, counts, ptime = trajectory
+    # Along the path the cells are stored in order, which would hide a missing sort.
+    shuffled = np.random.default_rng(5).permutation(len(SCORED))
+    ptime[SCORED] = ptime[SCORED][shuffled]
+    ds.cells.insert(TRAJECTORY_PTIME, ptime[SELECTED], key="trajectory", overwrite=True)
 
-    data, _, valid = aggregate(
-        ds, "trajectory", "modules", smoothen=False, window_size=200
-    )
+    # A window wider than the cells is no limit without smoothing.
+    settings = dict(smoothen=False, window_size=200)
+    data, _, valid = aggregate(ds, "trajectory", "modules", z_scale=False, **settings)
 
-    # Each of the 6 bins holds 4 cells of the path, along which `up` rises and `down` falls
-    assert np.all(np.diff(data[GENES.index("up")]) > 0)
-    assert np.all(np.diff(data[GENES.index("down")]) < 0)
+    # Each of the 6 bins holds the mean of 4 cells, of the share of their counts
+    # times the size factor of the assay.
+    normed = 1000 * counts[SCORED] / COUNTS_PER_CELL
+    by_pseudotime = normed[np.argsort(ptime[SCORED])]
+    expected = by_pseudotime.reshape(6, 4, len(GENES)).mean(axis=1).T
+    np.testing.assert_allclose(data, expected, rtol=1e-6)
+    assert not np.allclose(data, normed.reshape(6, 4, len(GENES)).mean(axis=1).T)
+    aggregate(ds, "trajectory", "modules", **settings)
     assert set(ds.RNA.feats.fetch_all("modules")[valid]) == {1, 2}
+
+
+@pytest.mark.parametrize("smoothen", [True, False])
+def test_unsmoothed_bins_of_an_older_release_are_made_again(trajectory, smoothen):
+    ds, _, _ = trajectory
+    made, _, _ = aggregate(ds, "trajectory", "modules", smoothen=smoothen)
+    group = ds.RNA.z[f"aggregated_trajectory_I_{TRAJECTORY_PTIME}"]
+    params = dict(group.attrs["params"])
+    # What 0.36.0 recorded, with values of its own
+    params.pop("cells_ordered", None)
+    set_attrs(group, {"params": params})
+    group["data"][:] = made + 1
+
+    again, _, _ = aggregate(ds, "trajectory", "modules", smoothen=smoothen)
+
+    np.testing.assert_allclose(again, made + 1 if smoothen else made)

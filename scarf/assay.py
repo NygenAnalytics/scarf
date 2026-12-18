@@ -962,6 +962,10 @@ class Assay:
             "z_scale": z_scale,
             "norm_params": norm_params,
         }
+        if not smoothen:
+            # Scarf 0.36.0 and earlier stored these bins in the order of the store.
+            # This entry, which their records lack, has them calculated again.
+            params["cells_ordered"] = True
         location = f"aggregated_{cell_key}_{feat_key}_{ordering_key}"
         if (
             location in self.z
@@ -1001,8 +1005,9 @@ class Assay:
                     df = df[ordered]
                 valid_feats.extend(list((df.mean() > min_exp).values))
                 feat_idx.extend(list(df.columns))
+                df = df.reindex(ordering_idx)
                 if smoothen:
-                    df = rolling_window(df.reindex(ordering_idx).values, window_size)
+                    df = rolling_window(df.values, window_size)
                 if z_scale:
                     df = (df - df.mean(axis=0)) / df.std(axis=0)
                 df_mean = np.array(
