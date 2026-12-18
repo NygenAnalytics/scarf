@@ -11,7 +11,7 @@
 import asyncio
 import os
 import sys
-from contextlib import contextmanager
+from contextlib import AbstractContextManager
 from functools import partial
 from typing import Any, List, Literal, Optional, TypeAlias, cast
 
@@ -179,8 +179,7 @@ def set_verbosity(level: Optional[str] = None, filepath: Optional[str] = None):
     _install_handler(level, _print_on_stdout if filepath is None else filepath)
 
 
-@contextmanager
-def cytearc_output():
+def cytearc_output() -> AbstractContextManager[None]:
     """Shows the messages and progress bars of CyteArc as Scarf's own.
 
     Wrap each call into CyteArc with it. `set_verbosity` then decides about
@@ -188,8 +187,7 @@ def cytearc_output():
     """
     from cytearc.utils import host_output
 
-    with host_output("scarf", progress=get_log_level() <= 20):
-        yield
+    return host_output("scarf", progress=get_log_level() <= 20)
 
 
 def rescale_array(a: np.ndarray, frac: float = 0.9) -> np.ndarray:
