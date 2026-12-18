@@ -15,8 +15,18 @@ import zarr
 from zarr.storage import LocalStore, MemoryStore
 
 import scarf
-from scarf.utils import group_members, load_zarr, member_names, set_attrs
-from scarf.writers import create_zarr_dataset, create_zarr_obj_array
+from scarf.utils import (
+    group_members,
+    load_zarr,
+    member_name,
+    member_names,
+    set_attrs,
+)
+from scarf.writers import (
+    create_zarr_count_assay,
+    create_zarr_dataset,
+    create_zarr_obj_array,
+)
 from tests.recording_store import RecordingStore
 
 # The compressor of every array that Scarf wrote with Zarr 2, as `.zarray` holds it.
@@ -115,14 +125,49 @@ def test_a_column_is_written_one_chunk_at_a_time(tmp_path):
     assert root["column"][:].tolist() == values.tolist()
 
 
-def test_an_array_is_named_with_text_only(tmp_path):
+@pytest.mark.parametrize("name", [3, np.int64(3), np.uint8(3), "3", np.str_("3")])
+def test_an_integer_names_the_member_of_its_digits(tmp_path, name):
     root = load_zarr(str(tmp_path / "s.zarr"), "w")
 
-    with pytest.raises(TypeError, match="name must be text, not int64"):
-        create_zarr_dataset(root, np.int64(3), (10,), "float64", (10,))
-    with pytest.raises(TypeError, match="name must be text, not int"):
-        create_zarr_obj_array(root, 3, np.arange(3))
+    create_zarr_obj_array(root, name, np.arange(3), np.int64)
+
+    assert member_name(name, "name") == "3"
+    assert member_names(root) == ["3"]
+
+
+@pytest.mark.parametrize(
+    "name", [None, True, np.bool_(True), 1.5, b"x", ("a", "b")], ids=repr
+)
+def test_a_name_of_another_type_is_refused(tmp_path, name):
+    root = load_zarr(str(tmp_path / "s.zarr"), "w")
+
+    with pytest.raises(TypeError, match="`name` must be text or an integer, not"):
+        create_zarr_dataset(root, name, (10,), "float64", (10,))
+    with pytest.raises(TypeError, match="`label` must be text or an integer, not"):
+        member_name(name, "label")
     assert member_names(root) == []
+
+
+# Names that Zarr reads as the group itself
+NAMES_OF_THE_GROUP = ["", "/", "\\", "//", "/\\/"]
+
+
+@pytest.mark.parametrize("name", NAMES_OF_THE_GROUP)
+def test_a_name_of_the_group_itself_is_refused_and_the_group_kept(tmp_path, name):
+    root = load_zarr(str(tmp_path / "s.zarr"), "w")
+    cells = scarf.writers.create_cell_data(root, None, np.array(["c"]), np.array(["c"]))
+
+    with pytest.raises(ValueError, match="`name` must be a name, not"):
+        create_zarr_obj_array(cells, name, np.arange(1))
+    with pytest.raises(ValueError, match="`assay_name` must be a name, not"):
+        create_zarr_count_assay(root, name, None, (1, 1), 1, ["g"], ["g"])
+    with pytest.raises(ValueError, match="`workspace` must be a name, not"):
+        create_zarr_count_assay(root, "RNA", name, (1, 1), 1, ["g"], ["g"])
+    with pytest.raises(ValueError, match="`workspace` must be a name, not"):
+        scarf.writers.create_cell_data(root, name, np.array(["c"]), np.array(["c"]))
+
+    assert member_names(root) == ["cellData"]
+    assert member_names(cells) == ["I", "ids", "names"]
 
 
 def test_an_array_is_written_only_in_a_zarr_format_2_group(tmp_path):
@@ -290,6 +335,34 @@ def test_a_value_json_cannot_hold_is_refused_and_the_node_stays_writable(
     }
 
 
+def test_attributes_stored_by_another_session_are_kept(tmp_path):
+    path = str(tmp_path / "s.zarr")
+    create_zarr_obj_array(load_zarr(path, "w"), "x", np.arange(3))
+    first, second = load_zarr(path, "r+"), load_zarr(path, "r+")
+    for a, b in ((first, second), (first["x"], second["x"])):
+        set_attrs(a, {"shared": 1, "of_a": 1})
+        set_attrs(b, {"shared": 2, "of_b": 2})
+        # Zarr 2 gave the open group what it found on disk too.
+        assert dict(b.attrs) == {"shared": 2, "of_a": 1, "of_b": 2}
+        set_attrs(a, {"later": 3})
+
+        expected = {"shared": 2, "of_a": 1, "of_b": 2, "later": 3}
+        assert dict(a.attrs) == expected
+        stored = json.loads((tmp_path / "s.zarr" / a.path / ".zattrs").read_text())
+        assert stored == expected
+
+
+def test_attributes_that_could_not_be_stored_are_not_shown(tmp_path):
+    path = str(tmp_path / "s.zarr")
+    set_attrs(load_zarr(path, "w"), {"kept": 1})
+    root = load_zarr(path, "r")
+
+    with pytest.raises(ValueError, match="read-only"):
+        set_attrs(root, {"refused": 2})
+
+    assert dict(root.attrs) == {"kept": 1}
+
+
 # Members
 
 
@@ -320,6 +393,47 @@ def test_members_are_listed_sorted_whatever_order_the_store_lists(tmp_path):
         ("c", "Group"),
         ("d", "Array"),
     ]
+
+
+def test_files_beside_the_members_are_left_out(tmp_path, recwarn):
+    root = load_zarr(str(tmp_path / "s.zarr"), "w")
+    create_zarr_obj_array(root, "x", np.arange(3))
+    root.create_group("sub")
+    (tmp_path / "s.zarr" / ".DS_Store").write_text("x")
+    (tmp_path / "s.zarr" / "notes.txt").write_text("x")
+    (tmp_path / "s.zarr" / "folder").mkdir()
+
+    assert member_names(root) == ["sub", "x"]
+    assert [str(w.message) for w in recwarn] == []
+
+
+@pytest.mark.parametrize(
+    ("zarray", "reason"),
+    [
+        ('{"chunks": [3', "JSONDecodeError: Expecting"),
+        ("", "JSONDecodeError: Expecting value"),
+        # Zarr's own listing takes this one for a file that is no member.
+        ('{"shape": [3], "zarr_format": 2}', "KeyError: 'dtype'"),
+    ],
+    ids=["cut", "empty", "without a dtype"],
+)
+def test_a_member_that_cannot_be_read_is_named(tmp_path, zarray, reason):
+    root = load_zarr(str(tmp_path / "s.zarr"), "w")
+    for name in ("a", "broken", "c"):
+        create_zarr_obj_array(root, f"cellData/{name}", np.arange(3))
+    (tmp_path / "s.zarr" / "cellData" / "broken" / ".zarray").write_text(zarray)
+
+    with pytest.raises(ValueError) as error:
+        group_members(root["cellData"])
+
+    message = str(error.value)
+    assert message.startswith(
+        f"Cannot read 'broken' in file://{tmp_path}/s.zarr/cellData: {reason}"
+    )
+    assert "move the folder out of the store to open the rest" in message
+    # What the message says to do works.
+    (tmp_path / "s.zarr" / "cellData" / "broken").rename(tmp_path / "broken")
+    assert member_names(root["cellData"]) == ["a", "c"]
 
 
 def test_a_store_listed_in_reverse_gives_sorted_assays_columns_and_markers():

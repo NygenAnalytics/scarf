@@ -12,6 +12,7 @@ from ..utils import (
     controlled_compute,
     group_members,
     logger,
+    member_name,
     member_names,
     set_attrs,
     tqdmbar,
@@ -437,7 +438,7 @@ class DataStore(MappingDatastore):
             return markers
         else:
             for i in markers:
-                g = group.create_group(str(i))
+                g = group.create_group(member_name(str(i), "group id"))
                 vals = markers[i]
                 if len(vals) != 0:
                     for j in vals.columns:
@@ -679,8 +680,9 @@ class DataStore(MappingDatastore):
 
         dfs = []
         for gid in gids:
-            if str(gid) in g:
-                cols = [g[str(gid)][x][:] for x in out_cols]  # type: ignore
+            name = member_name(str(gid), "group id")
+            if name in g:
+                cols = [g[name][x][:] for x in out_cols]  # type: ignore
                 df = pd.DataFrame(
                     cols,
                     index=out_cols,

@@ -7,7 +7,7 @@ from dask.array import from_zarr  # type: ignore
 from scipy.sparse import coo_matrix, csr_matrix
 
 from ..assay import Assay
-from ..utils import clean_array, logger, set_attrs, show_dask_progress
+from ..utils import clean_array, logger, member_name, set_attrs, show_dask_progress
 from ..writers import create_zarr_dataset
 from .base_datastore import BaseDataStore
 
@@ -2024,6 +2024,8 @@ class GraphDataStore(BaseDataStore):
         Returns: None
         """
         from ..knn_utils import merge_graphs, wnn_integration
+
+        label = member_name(label, "label")
 
         def load_pca_knn(assay_name):
             g = self.load_graph(

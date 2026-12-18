@@ -13,6 +13,7 @@ from ..utils import (
     tqdmbar,
     controlled_compute,
     logger,
+    member_name,
     set_attrs,
 )
 from ..writers import create_zarr_dataset
@@ -85,6 +86,7 @@ class MappingDatastore(GraphDataStore):
         """
         from ..mapping_utils import align_features
 
+        target_name = member_name(target_name, "target_name")
         from_assay, cell_key, feat_key = self._get_latest_keys(
             from_assay, cell_key, feat_key
         )
@@ -426,8 +428,11 @@ class MappingDatastore(GraphDataStore):
         weights = self.zw[graph_loc]["weights"][:]
         ref_n_cells = self.cells.fetch_all(cell_key).sum()
         store = self.zw[from_assay]["projections"]
-        pidx = np.vstack([store[x]["indices"][:, :use_k] for x in target_names])
-        n_cells = [ref_n_cells] + [store[x]["indices"].shape[0] for x in target_names]
+        indices = [
+            store[member_name(x, "target_names")]["indices"] for x in target_names
+        ]
+        pidx = np.vstack([x[:, :use_k] for x in indices])
+        n_cells = [ref_n_cells] + [x.shape[0] for x in indices]
         ne = []
         nw = []
         for n, i in enumerate(pidx):
@@ -795,6 +800,7 @@ class MappingDatastore(GraphDataStore):
                 "that for either `run_unified_umap` or `run_unified_tsne`. Please see the default values "
                 "for `label` parameter in those functions if unsure."
             )
+        layout_key = member_name(layout_key, "layout_key")
         t = self.zw[from_assay]["projections"][layout_key][:]
         attrs = dict(self.zw[from_assay]["projections"][layout_key].attrs)
         t_names = attrs["target_names"]

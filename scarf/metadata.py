@@ -10,7 +10,7 @@ import polars as pl
 import zarr
 
 from .feat_utils import fit_lowess
-from .utils import group_members, logger, member_names
+from .utils import group_members, logger, member_name, member_names
 from .writers import create_zarr_obj_array
 
 zarrGroup = zarr.Group
@@ -127,11 +127,13 @@ class MetaData:
         Args:
             column: Name of the column, with the prefix of its location.
         """
+        column = member_name(column, "column")
         for loc in reversed(self.locations):
+            prefix = f"{loc}_"
             if loc == "primary":
                 name = column
-            elif column.startswith(f"{loc}_"):
-                name = column[len(loc) + 1 :]
+            elif column.startswith(prefix) and column.rstrip("/\\") != prefix:
+                name = column[len(prefix) :]
             else:
                 continue
             if name in self.locations[loc]:
@@ -436,6 +438,7 @@ class MetaData:
         Returns:
             None
         """
+        column_name = member_name(column_name, "column_name")
         col = self._col_renamer(location, column_name)
         if col in ["I", "ids"] and force is False:
             raise ValueError(

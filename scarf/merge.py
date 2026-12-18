@@ -3,7 +3,6 @@ Methods and classes for merging datasets
 
 """
 
-import os
 from collections import Counter
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -22,6 +21,7 @@ from .utils import (
     ZARRLOC,
     controlled_compute,
     load_zarr,
+    location_in_use,
     logger,
     permute_into_chunks,
     tqdmbar,
@@ -542,7 +542,7 @@ class AssayMerge:
             return load_zarr(zarr_loc, mode="r+")
         except FileNotFoundError:
             # So no zarr file with same name exists. Check if a non zarr folder with the same name exists
-            if isinstance(zarr_loc, str) and os.path.exists(zarr_loc):
+            if location_in_use(zarr_loc):
                 raise ValueError(
                     f"ERROR: Directory/file with name `{zarr_loc}`exists. "
                     f"Either delete it or use another name"

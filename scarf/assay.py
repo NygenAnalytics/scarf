@@ -21,7 +21,13 @@ from dask.base import tokenize
 from scipy.sparse import csr_matrix, vstack
 
 from .metadata import MetaData
-from .utils import controlled_compute, logger, set_attrs, show_dask_progress
+from .utils import (
+    controlled_compute,
+    logger,
+    member_name,
+    set_attrs,
+    show_dask_progress,
+)
 
 __all__ = ["Assay", "RNAassay", "ATACassay", "ADTassay"]
 
@@ -458,6 +464,7 @@ class Assay:
         Returns:
 
         """
+        name = member_name(name, "name")
         feat_idx = self._percent_feature_index(feat_pattern, name)
         if feat_idx is None:
             return

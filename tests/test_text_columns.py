@@ -6,6 +6,7 @@ could not read the array back. New columns are at least one character wide,
 and a zero-width column of an older store reads as empty strings.
 """
 
+import gc
 import json
 from pathlib import Path
 
@@ -16,8 +17,9 @@ import scipy.sparse as sp
 import zarr
 
 import scarf
+from scarf import _zero_width_text
 from scarf.metadata import MetaData
-from scarf.utils import load_zarr
+from scarf.utils import load_zarr, member_names
 from scarf.writers import create_cell_data, create_zarr_obj_array
 
 N_CELLS = 12
@@ -193,6 +195,42 @@ def test_read_only_store_with_a_zero_width_column_is_not_written(tmp_path, write
     assert json.loads((column / ".zarray").read_text())["dtype"] == "<U0"
 
 
+def test_a_column_that_another_process_repaired_first_is_listed(tmp_path, monkeypatch):
+    root = load_zarr(str(tmp_path / "table.zarr"), "w")
+    ids = np.array([f"cell{i}" for i in range(N_CELLS)])
+    group = create_cell_data(root, None, ids, ids)
+    add_zero_width_column(group, "note")
+    repair = _zero_width_text.repair_zero_width_text
+    repaired = []
+
+    def repair_after_another_process(group):
+        repaired.append(repair(group))
+        repaired.append(repair(group))
+        return repaired[-1]
+
+    monkeypatch.setattr(
+        _zero_width_text, "repair_zero_width_text", repair_after_another_process
+    )
+
+    assert member_names(group) == ["I", "ids", "names", "note"]
+    # The repair that this process tried found nothing left to repair.
+    assert repaired == [["note"], []]
+
+
+def test_a_repair_of_several_columns_leaves_no_error_behind(tmp_path, caplog):
+    root = load_zarr(str(tmp_path / "table.zarr"), "w")
+    ids = np.array([f"cell{i}" for i in range(N_CELLS)])
+    group = create_cell_data(root, None, ids, ids)
+    for name in ("note", "treatment", "comment"):
+        add_zero_width_column(group, name)
+
+    assert len(member_names(group)) == 6
+
+    # asyncio logs an error that nobody looked at once its task is collected.
+    gc.collect()
+    assert [r.message for r in caplog.records if r.name == "asyncio"] == []
+
+
 @pytest.mark.parametrize(
     "broken",
     [json.dumps({**ZERO_WIDTH_ZARRAY, "dtype": "<X9"}), "{not json"],
@@ -212,12 +250,12 @@ def test_other_broken_metadata_is_not_repaired(tmp_path, write_store, broken):
     with pytest.raises(ValueError) as from_scarf:
         scarf.DataStore(str(path), nthreads=1)
 
-    # The zero-width column was repaired, the listing was tried once more, and
-    # Zarr's own error for the other column was raised unchanged.
+    # The zero-width column was repaired and the other one is named, with the
+    # reason that Zarr gives.
     with pytest.raises(ValueError) as from_zarr:
-        zarr.open(str(path), mode="r")["cellData"].members()
-    assert type(from_scarf.value) is type(from_zarr.value)
-    assert str(from_scarf.value) == str(from_zarr.value)
+        zarr.open(str(path), mode="r")["cellData/other"]
+    assert "Cannot read 'other' in" in str(from_scarf.value)
+    assert str(from_zarr.value) in str(from_scarf.value)
     assert json.loads((zero_width / ".zarray").read_text())["dtype"] == "<U1"
     changed = {p for p in files if not p.exists() or p.read_bytes() != files[p]}
     assert changed == {zero_width / ".zarray", zero_width / "0"}
@@ -362,7 +400,7 @@ def test_a_long_text_column_is_written_without_a_copy():
     assert group["label"][:].tolist() == values.tolist()
 
 
-def test_broken_metadata_of_a_store_without_zero_width_columns_is_raised_unchanged(
+def test_broken_metadata_of_a_store_without_zero_width_columns_changes_nothing(
     write_store,
 ):
     path = write_store(
@@ -374,12 +412,8 @@ def test_broken_metadata_of_a_store_without_zero_width_columns_is_raised_unchang
     column.mkdir()
     (column / ".zarray").write_text(json.dumps({**ZERO_WIDTH_ZARRAY, "dtype": "<X9"}))
     files = {p: p.read_bytes() for p in Path(path).rglob("*") if p.is_file()}
-    with pytest.raises(ValueError) as from_zarr:
-        zarr.open(str(path), mode="r")["cellData"].members()
 
-    with pytest.raises(ValueError) as from_scarf:
+    with pytest.raises(ValueError, match="Cannot read 'broken' in .*<X9"):
         scarf.DataStore(str(path), nthreads=1)
 
-    assert type(from_scarf.value) is type(from_zarr.value)
-    assert str(from_scarf.value) == str(from_zarr.value)
     assert {p: p.read_bytes() for p in Path(path).rglob("*") if p.is_file()} == files

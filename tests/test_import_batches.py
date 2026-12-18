@@ -487,3 +487,23 @@ def test_values_are_cast_to_the_dtype_of_the_array_as_a_write_by_coordinates_cas
     assert array.dtype == np.uint8
     np.testing.assert_array_equal(array[:], reference[:])
     assert array[:][rows, cols].tolist() == [1, 2, 200]
+
+
+def test_more_cells_than_the_file_declares_are_reported(tmp_path):
+    # Zarr 2 refused rows past the end of an array, and Zarr 3 leaves them out,
+    # so the count of the cells after the import is what reports them.
+    x = make_counts(23, 5, seed=4).astype(np.int64)
+    write_nabo_h5(tmp_path / "nabo.h5", x)
+    reader = scarf.NaboH5Reader(str(tmp_path / "nabo.h5"))
+    try:
+        writer = scarf.NaboH5ToZarr(reader, RecordingStore(), chunk_size=(6, 5))
+
+        def consume(batch_size, original=reader.consume):
+            yield from original(batch_size)
+            yield x[:2]
+
+        reader.consume = consume
+        with pytest.raises(AssertionError, match="bug in NaboH5ToZarr"):
+            writer.dump()
+    finally:
+        reader.h5.close()

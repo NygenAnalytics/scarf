@@ -8,6 +8,7 @@
     - rolling_window: applies rolling window mean over a vector
 """
 
+import asyncio
 import os
 import sys
 from typing import Any, List, Literal, Optional, TypeAlias, cast
@@ -16,10 +17,14 @@ import numpy as np
 import zarr
 import zarr.errors
 from dask.array.core import Array
+from fsspec.implementations.local import LocalFileSystem
+from fsspec.mapping import FSMap
 from loguru import logger as _loguru_logger
 from numba import jit
 from tqdm.dask import TqdmCallback
 from zarr.abc.store import Store
+from zarr.core.sync import sync
+from zarr.storage import FsspecStore, LocalStore, ZipStore
 
 __all__ = [
     "logger",
@@ -112,7 +117,7 @@ tqdm_params = {
     "colour": "#34abeb",
 }
 
-ZARRLOC: TypeAlias = str | Store
+ZARRLOC: TypeAlias = str | os.PathLike | Store
 
 
 def get_log_level() -> int:
@@ -215,18 +220,96 @@ type ZarrMode = Literal["r", "r+", "a", "w", "w-"]
 ZARR_MODES = ("r", "r+", "a", "w", "w-")
 
 
+class _LocalFolder(LocalStore):
+    """A local folder that is written without hard links.
+
+    Zarr's class puts the metadata of parent groups in place with a hard link.
+    Drives without them, such as exFAT disks and many network and cloud mounts,
+    refuse that when the array to replace is already deleted. The method of the
+    base class looks for the file and then writes it, as Zarr 2 did.
+    """
+
+    set_if_not_exists = Store.set_if_not_exists
+
+
+class _FsspecFolder(FsspecStore):
+    """A place that fsspec reaches, whose folders are made when a file needs them.
+
+    Zarr's class leaves that to the file system, and SFTP, for example, refuses
+    a file whose folder does not exist. Zarr 2 made the folders too.
+    """
+
+    async def set(self, key, value, byte_range=None):
+        try:
+            await super().set(key, value, byte_range)
+        except FileNotFoundError:
+            path = f"{self.path.rstrip('/')}/{key}"
+            await self.fs._makedirs(path.rsplit("/", 1)[0], exist_ok=True)
+            await super().set(key, value, byte_range)
+
+
+def local_path(zarr_loc: ZARRLOC) -> str | None:
+    """Returns the absolute path of `zarr_loc`, or None when it is not on the local file system.
+
+    Text without "://" is a path as it stands, so `#`, `?` and `%` are
+    characters of a name. The path is absolute, so a store stays where it was
+    opened when the working directory changes.
+    """
+    if type(zarr_loc) is LocalStore or (
+        isinstance(zarr_loc, FSMap) and isinstance(zarr_loc.fs, LocalFileSystem)
+    ):
+        path = zarr_loc.root
+    elif isinstance(zarr_loc, (str, os.PathLike)):
+        path = os.fspath(zarr_loc)
+        if path == "":
+            raise ValueError("The location of a Zarr store must not be empty text")
+        if path.startswith(("file://", "local://")):
+            path = LocalFileSystem._strip_protocol(path)
+        elif "://" in path:
+            return None
+    else:
+        return None
+    return os.path.abspath(path)
+
+
+def _store_at(zarr_loc: ZARRLOC, mode: str) -> Any:
+    """Returns the store at `zarr_loc`, to be opened with `mode`."""
+    path = local_path(zarr_loc)
+    if path is None:
+        if isinstance(zarr_loc, str):
+            return _FsspecFolder.from_url(zarr_loc)
+        if isinstance(zarr_loc, FSMap):
+            return _FsspecFolder.from_mapper(zarr_loc)
+        return zarr_loc
+    if path.endswith(".zip"):
+        if mode not in ("r", "w"):
+            raise ValueError(
+                f"{path} is a zipped store, which can be read with mode 'r' or written "
+                f"anew with mode 'w', not opened with mode {mode!r}. Unpack it to change it."
+            )
+        return ZipStore(path, mode=cast(Literal["r", "w"], mode))
+    # Zarr would make the folder before it looks for the group.
+    if mode in ("r", "r+") and not os.path.isdir(path):
+        raise FileNotFoundError(path)
+    read_only = isinstance(zarr_loc, LocalStore) and zarr_loc.read_only
+    return _LocalFolder(path, read_only=read_only)
+
+
 def load_zarr(zarr_loc: ZARRLOC, mode: str, synchronizer: None = None) -> zarr.Group:
-    """Opens or creates the Zarr group at `zarr_loc`, a path or a Zarr store.
+    """Opens or creates the Zarr group at `zarr_loc`, a path, an address or a Zarr store.
 
     The modes are Zarr's: "r" and "r+" open an existing group, read-only or
     for writing; "a" opens a group or creates one; "w" creates a group and
     replaces what is there; "w-" creates a group and fails if something is
     there. A mode means the same for a store as for a path. Scarf creates
-    groups in Zarr format 2 and opens no other format.
+    groups in Zarr format 2 and opens no other format. Consolidated metadata
+    is not used, because it does not follow what Scarf writes.
 
     Args:
-        zarr_loc: Path of the group, or a Zarr store that holds it at its root.
-        mode: One of "r", "r+", "a", "w" and "w-".
+        zarr_loc: Path of a folder, or of a zipped store that ends in ".zip"; an address
+                  that fsspec opens, such as "s3://bucket/store.zarr"; or a Zarr store
+                  that holds the group at its root.
+        mode: One of "r", "r+", "a", "w" and "w-". A zipped store takes "r" and "w".
         synchronizer: Must be None. Zarr 3 has no synchronizers; every write
                       that Scarf makes to a chunk comes from one thread.
 
@@ -245,14 +328,20 @@ def load_zarr(zarr_loc: ZARRLOC, mode: str, synchronizer: None = None) -> zarr.G
     if mode not in ZARR_MODES:
         raise ValueError(f"mode must be one of {', '.join(ZARR_MODES)}, not {mode!r}")
     if mode in ("w", "w-"):
-        return zarr.open_group(zarr_loc, mode=cast(ZarrMode, mode), zarr_format=2)
+        return zarr.open_group(
+            _store_at(zarr_loc, mode), mode=cast(ZarrMode, mode), zarr_format=2
+        )
     try:
         # Opened without a format, so that a group of another format is found
         # rather than shadowed by a new format 2 group at the same location.
-        group = zarr.open_group(zarr_loc, mode="r" if mode == "r" else "r+")
+        group = zarr.open_group(
+            _store_at(zarr_loc, mode),
+            mode="r" if mode == "r" else "r+",
+            use_consolidated=False,
+        )
     except (FileNotFoundError, zarr.errors.GroupNotFoundError) as error:
         if mode == "a":
-            return zarr.open_group(zarr_loc, mode="w-", zarr_format=2)
+            return load_zarr(zarr_loc, "w-")
         raise FileNotFoundError(f"There is no Zarr group at {zarr_loc}") from error
     if group.metadata.zarr_format != 2:
         raise ValueError(
@@ -262,8 +351,51 @@ def load_zarr(zarr_loc: ZARRLOC, mode: str, synchronizer: None = None) -> zarr.G
     return group
 
 
+def location_in_use(zarr_loc: ZARRLOC) -> bool:
+    """Returns whether there is a file, a folder or a Zarr group at `zarr_loc`."""
+    path = local_path(zarr_loc)
+    if path is not None:
+        return os.path.exists(path)
+    try:
+        load_zarr(zarr_loc, "r")
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def member_name(name: Any, argument: str) -> str:
+    """Returns `name` as the text that names a member of a Zarr group.
+
+    An integer names the member of the same digits. Zarr reads text that is
+    empty or holds only slashes as the group itself, which would then be
+    replaced or deleted with all that it holds, so such text is refused.
+
+    Args:
+        name: The name, as a caller gave it.
+        argument: What the name is, for the error.
+
+    Raises:
+        TypeError: If `name` is neither text nor an integer.
+        ValueError: If `name` names no member.
+    """
+    if isinstance(name, (int, np.integer)) and not isinstance(name, bool):
+        return str(name)
+    if not isinstance(name, str):
+        raise TypeError(
+            f"`{argument}` must be text or an integer, not {name!r} of type "
+            f"{type(name).__name__}"
+        )
+    if not name.strip("/\\"):
+        raise ValueError(f"`{argument}` must be a name, not {name!r}")
+    return name
+
+
 def set_attrs(node: zarr.Group | zarr.Array, values: dict[str, Any]) -> None:
-    """Stores `values` as attributes of `node`.
+    """Stores `values` as attributes of `node`, beside those that it has on disk.
+
+    Zarr 3 keeps the attributes as they were when `node` was opened and writes
+    all of them back. They are read again here, so what another session stored
+    in the meantime is kept, and `node` then holds it too.
 
     NumPy scalars and arrays, also inside dicts, lists and tuples, are stored
     as the Python numbers, booleans, strings and lists they hold, and tuples as
@@ -275,7 +407,13 @@ def set_attrs(node: zarr.Group | zarr.Array, values: dict[str, Any]) -> None:
         node: The group or array.
         values: The attributes, by name.
     """
-    node.attrs.update({key: _json_value(value, key) for key, value in values.items()})
+    checked = {key: _json_value(value, key) for key, value in values.items()}
+    stored = zarr.open(
+        node.store_path, mode="r+", zarr_format=2, use_consolidated=False
+    )
+    stored.update_attributes(checked)
+    node.metadata.attributes.clear()
+    node.metadata.attributes.update(stored.metadata.attributes)
 
 
 def _json_value(value: Any, key: str) -> Any:
@@ -299,24 +437,62 @@ def _json_value(value: Any, key: str) -> Any:
     )
 
 
+def _read_members(
+    group: zarr.Group,
+) -> dict[str, zarr.Array | zarr.Group | Exception]:
+    """Reads the members of `group`, with the error in place of each that cannot be read."""
+    nodes = zarr.AsyncGroup(metadata=group.metadata, store_path=group.store_path)
+    limit = asyncio.Semaphore(zarr.config.get("async.concurrency"))
+
+    async def read(name: str) -> Any:
+        async with limit:
+            return await nodes.getitem(name)
+
+    async def read_all() -> dict[str, Any]:
+        names = sorted([name async for name in group.store.list_dir(group.path)])
+        found = await asyncio.gather(*map(read, names), return_exceptions=True)
+        return dict(zip(names, found))
+
+    members: dict[str, zarr.Array | zarr.Group | Exception] = {}
+    for name, node in sync(read_all()).items():
+        if isinstance(node, zarr.AsyncArray):
+            members[name] = zarr.Array(node)
+        elif isinstance(node, zarr.AsyncGroup):
+            members[name] = zarr.Group(node)
+        elif not isinstance(node.__cause__, FileNotFoundError):
+            # A file or folder without Zarr's metadata is no member.
+            members[name] = node
+    return members
+
+
 def group_members(group: zarr.Group) -> list[tuple[str, zarr.Array | zarr.Group]]:
     """Returns the arrays and groups in `group`, by name, sorted by name.
 
-    Zarr 3 lists members in the order of the store's listing, which can change
-    from one call to the next. A text column that Scarf 0.32.5 or older stored
-    with zero width makes the listing fail; such columns are repaired, and the
-    group is listed again.
+    Text columns that Scarf 0.32.5 or older stored with zero width cannot be
+    read. They are repaired, and the group is read again, also when another
+    process repaired them first.
+
+    Raises:
+        ValueError: When a member cannot be read. The message names it.
     """
-    try:
-        members = group.members()
-    except ValueError:
+    members = _read_members(group)
+    if any(isinstance(node, Exception) for node in members.values()):
         # Imported here: the repair logs through this module's logger.
         from ._zero_width_text import repair_zero_width_text
 
-        if not repair_zero_width_text(group):
-            raise
-        members = group.members()
-    return sorted(members, key=lambda member: member[0])
+        repair_zero_width_text(group)
+        members = _read_members(group)
+    listed = []
+    for name, node in members.items():
+        if isinstance(node, Exception):
+            raise ValueError(
+                f"Cannot read {name!r} in {group.store_path}: {type(node).__name__}: {node}. "
+                "Restore its folder from a copy of the store, or move the folder out of "
+                "the store to open the rest. If Zarr 3 does not support its type, Scarf "
+                "0.36.0 can save it with another one."
+            ) from node
+        listed.append((name, node))
+    return listed
 
 
 def member_names(group: zarr.Group) -> list[str]:

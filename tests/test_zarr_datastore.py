@@ -1,5 +1,8 @@
 """A DataStore on Zarr 3: members named by ids, the hierarchy it prints, the
-root group of its assays, the file of its ANN index and its metadata columns."""
+root group of its assays, the file of its ANN index, its metadata columns, the
+names that callers give and stores that are open twice."""
+
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -297,3 +300,189 @@ def test_a_subset_of_a_workspace_takes_the_cell_data_of_that_workspace(tmp_path)
     subset = load_zarr(str(tmp_path / "subset.zarr"), "r")
     assert subset["second/cellData/ids"][:].tolist() == ["cell0", "cell3", "cell7"]
     np.testing.assert_array_equal(subset["matrices/RNA/counts"][:], x[[0, 3, 7]])
+
+
+# Names that callers give
+
+
+@pytest.fixture
+def two_assays(write_store, load_datastore):
+    """A store with a graph for each of two assays."""
+    x = make_counts()
+    path = write_store(
+        "two.zarr",
+        [f"cell{i}" for i in range(N_CELLS)],
+        {"RNA": (x, GENES, GENES), "ADT": (x[:, :6], GENES[:6], GENES[:6])},
+    )
+    ds = load_datastore(path, default_assay="RNA", assay_types={"ADT": "ADT"})
+    ds.RNA.feats.insert("I__chosen", np.ones(len(GENES), dtype=bool))
+    for assay, feat_key in (("ADT", "I"), ("RNA", "chosen")):
+        ds.make_graph(from_assay=assay, feat_key=feat_key, k=5, dims=3, n_centroids=6)
+    return ds
+
+
+def stored_files(folder):
+    return {p: p.read_bytes() for p in Path(folder).rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("name", ["", "/", "\\", "//"])
+def test_a_column_name_that_names_the_whole_table_touches_nothing(
+    store, load_datastore, name
+):
+    ds = load_datastore(store)
+    before = stored_files(store)
+    values = np.arange(N_CELLS)
+
+    for call in (
+        lambda: ds.cells.drop(name),
+        lambda: ds.cells.fetch_all(name),
+        lambda: ds.cells.get_dtype(name),
+        lambda: ds.cells.insert(name, values),
+        lambda: ds.cells.insert(name, values, overwrite=True),
+        lambda: ds.cells.reset_key(name),
+        lambda: ds.RNA.feats.drop(name),
+        lambda: ds.RNA.add_percent_feature("G1", name),
+        lambda: ds.add_grouped_assay(group_key="I", assay_label=name),
+    ):
+        with pytest.raises(ValueError, match="must be a name, not"):
+            call()
+
+    assert stored_files(store) == before
+
+
+def test_the_prefix_of_a_mounted_table_is_no_column(store):
+    root = load_zarr(str(store), "r+")
+    cells = MetaData(root["cellData"])
+    first = root.create_group("first")
+    create_zarr_obj_array(first, "score", np.ones(N_CELLS), np.float64)
+    cells.mount_location(first, "first")
+
+    for name in ("first_", "first_/", "first_\\"):
+        with pytest.raises(KeyError, match="does not exist"):
+            cells.drop(name)
+        with pytest.raises(KeyError, match="does not exist"):
+            cells.fetch_all(name)
+
+    assert member_names(first) == ["score"]
+    # The name is free for a column of the primary table.
+    cells.insert("first_", np.arange(N_CELLS))
+    assert cells.fetch_all("first_").tolist() == list(range(N_CELLS))
+
+
+def test_an_integer_names_the_column_of_its_digits(store, load_datastore):
+    ds = load_datastore(store)
+
+    ds.cells.insert(1, np.arange(N_CELLS))
+    ds.cells.insert(np.int64(2), np.arange(N_CELLS) + 1)
+    ds.RNA.feats.insert(7, np.arange(len(GENES)))
+    ds.RNA.add_percent_feature("G1$", 5)
+
+    again = load_datastore(store)
+    assert {"1", "2", "5"} <= set(again.cells.columns)
+    assert again.cells.fetch_all("1").tolist() == list(range(N_CELLS))
+    assert again.cells.fetch_all(1).tolist() == list(range(N_CELLS))
+    assert again.cells.fetch_all(np.int64(2))[0] == 1
+    assert again.RNA.feats.fetch_all("7").tolist() == list(range(len(GENES)))
+    x = make_counts()
+    np.testing.assert_allclose(
+        again.cells.fetch_all("5"), 100 * x[:, 1] / x.sum(axis=1)
+    )
+    with pytest.raises(ValueError, match="1 already exists"):
+        again.cells.insert(1, np.arange(N_CELLS))
+    again.cells.drop(1)
+    assert "1" not in again.cells.columns
+
+
+def test_a_column_name_of_another_type_is_refused_by_name(store, load_datastore):
+    ds = load_datastore(store)
+
+    for name in (None, 1.5, True, ("a", "b")):
+        with pytest.raises(TypeError, match="`column_name` must be text or an integer"):
+            ds.cells.insert(name, np.arange(N_CELLS))
+        with pytest.raises(TypeError, match="`column` must be text or an integer"):
+            ds.cells.fetch_all(name)
+
+
+def test_values_of_a_gene_come_from_the_prenormed_values(store, load_datastore):
+    ds = load_datastore(store)
+    x = make_counts()
+    # The share of each cell's counts, times the size factor of the assay
+    expected = 1000 * x[:, 3] / x.sum(axis=1)
+    ds.RNA.save_normed_for_query(feat_key=None, batch_size=5)
+
+    values = ds.get_cell_vals(from_assay="RNA", cell_key="I", k="G3")
+
+    np.testing.assert_allclose(values, expected, rtol=1e-6)
+    # The values are read, not computed again: changed ones come back changed.
+    ds.RNA.z["prenormed/3"][:] = expected + 1
+    np.testing.assert_allclose(
+        ds.get_cell_vals(from_assay="RNA", cell_key="I", k="G3"), expected + 1
+    )
+
+
+def test_results_are_kept_under_integer_names(two_assays):
+    ds = two_assays
+
+    ds.integrate_assays(["RNA", "ADT"], label=7)
+    ds.run_mapping(target_assay=ds.RNA, target_name=3, target_feat_key="self", save_k=2)
+    n_cells, graph = ds.load_unified_graph("RNA", "I", "chosen", [3], 2, 0.1)
+
+    assert member_names(ds.z["integratedGraphs"]) == ["7"]
+    assert member_names(ds.RNA.z["projections"]) == ["3"]
+    assert n_cells == [N_CELLS, N_CELLS]
+    assert graph.shape == (2 * N_CELLS, 2 * N_CELLS)
+    ds.run_unified_umap([3], feat_key="chosen", use_k=2, n_epochs=10, label=5)
+    assert member_names(ds.RNA.z["projections"]) == ["3", "5"]
+    assert ds.RNA.z["projections/5"].shape == (2 * N_CELLS, 2)
+    ds.plot_unified_layout(layout_key=5, show_fig=False)
+
+
+def test_a_label_that_names_all_results_removes_none(two_assays):
+    ds = two_assays
+    ds.integrate_assays(["RNA", "ADT"], label="both")
+    ds.run_mapping(
+        target_assay=ds.RNA, target_name="self", target_feat_key="self", save_k=2
+    )
+
+    with pytest.raises(ValueError, match="`label` must be a name, not ''"):
+        ds.integrate_assays(["RNA", "ADT"], label="")
+    with pytest.raises(ValueError, match="`target_name` must be a name, not '/'"):
+        ds.run_mapping(
+            target_assay=ds.RNA, target_name="/", target_feat_key="self", save_k=2
+        )
+
+    assert member_names(ds.z["integratedGraphs"]) == ["both"]
+    assert member_names(ds.RNA.z["projections"]) == ["self"]
+
+
+def test_a_workspace_without_a_name_is_refused(store, load_datastore):
+    for name in ("", "/"):
+        with pytest.raises(ValueError, match="`workspace` must be a name, not"):
+            load_datastore(store, workspace=name)
+
+
+def test_a_group_without_a_name_is_named_in_the_error(store, load_datastore):
+    ds = load_datastore(store)
+    ds.cells.insert("type", np.array(["", "a", "b"])[np.arange(N_CELLS) % 3])
+
+    with pytest.raises(ValueError, match="`group id` must be a name, not ''"):
+        ds.run_marker_search(group_key="type", gene_batch_size=4)
+
+
+# Stores that are open twice
+
+
+def test_two_open_sessions_keep_what_the_other_records(store, load_datastore):
+    first, second = load_datastore(store), load_datastore(store)
+
+    second.make_graph(feat_key="I", k=5, dims=4, n_centroids=6)
+    first.RNA.add_percent_feature("G1", "RNA_percentG1")
+    second.RNA.feats.insert("module", np.arange(len(GENES)) % 4)
+    second.add_grouped_assay(group_key="module", assay_label="Modules")
+    load_datastore(store, assay_types={"Modules": "RNA"})
+    first.set_default_assay("RNA")
+
+    third = load_datastore(store)
+    assert third.load_graph(symmetric=False, upper_only=False).shape == (40, 40)
+    assert "RNA_percentG1" in third.RNA.attrs["percentFeatures"]
+    assert type(third.Modules).__name__ == "RNAassay"

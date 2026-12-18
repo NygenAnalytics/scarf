@@ -38,6 +38,8 @@ from .utils import (
     tqdmbar,
     show_dask_progress,
     load_zarr,
+    location_in_use,
+    member_name,
     member_names,
     set_attrs,
     ZARRLOC,
@@ -92,8 +94,7 @@ def create_zarr_dataset(
     Returns:
         A Zarr Array.
     """
-    if not isinstance(name, str):
-        raise TypeError(f"An array's name must be text, not {type(name).__name__}")
+    name = member_name(name, "name")
     if g.metadata.zarr_format != 2:
         raise ValueError(
             f"Scarf writes Zarr format 2, and the group {g.name} is Zarr format "
@@ -241,9 +242,11 @@ def create_zarr_count_assay(
     Returns:
         A Zarr array.
     """
+    assay_name = member_name(assay_name, "assay_name")
     if workspace is None:
         g = z.create_group(assay_name, overwrite=True)
     else:
+        workspace = member_name(workspace, "workspace")
         g = z.create_group(f"{workspace}/{assay_name}", overwrite=True)
     set_attrs(g, {"is_assay": True, "misc": {}})
     # Ids that repeat break merges, which match features by id.
@@ -275,7 +278,7 @@ def create_cell_data(
     if workspace is None:
         g = z.create_group("cellData")
     else:
-        g = z.create_group(f"{workspace}/cellData")
+        g = z.create_group(f"{member_name(workspace, 'workspace')}/cellData")
     create_zarr_obj_array(g, "ids", ids, ids.dtype)
     create_zarr_obj_array(g, "names", names, names.dtype)
     create_zarr_obj_array(g, "I", [True for _ in range(len(ids))], "bool")
@@ -1458,11 +1461,7 @@ class SubsetZarr:
         self.cellIdx = self._check_idx(cell_key, cell_idx)
 
     def _check_files(self, zarr_loc: ZARRLOC):
-        if (
-            isinstance(zarr_loc, str)
-            and os.path.isdir(zarr_loc)
-            and self.overFn is False
-        ):
+        if self.overFn is False and location_in_use(zarr_loc):
             raise ValueError(
                 f"Zarr file with name: {zarr_loc} already exists.\n"
                 f"If you want to overwrite it then please set  overwrite_existing_file to True. "

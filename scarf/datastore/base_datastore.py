@@ -11,6 +11,7 @@ from ..utils import (
     group_members,
     load_zarr,
     logger,
+    member_name,
     set_attrs,
     show_dask_progress,
 )
@@ -100,6 +101,8 @@ class BaseDataStore:
         synchronizer,
     ):
         self.z = load_zarr(zarr_loc=zarr_loc, mode=zarr_mode, synchronizer=synchronizer)
+        if workspace is not None:
+            workspace = member_name(workspace, "workspace")
         self.workspace = workspace
         self.nthreads = nthreads
         # The order is critical here:
@@ -132,7 +135,9 @@ class BaseDataStore:
         try:
             cell_data: zarr.Group = self.zw["cellData"]  # type: ignore
         except KeyError as e:
-            raise KeyError(f"cellData not found in zarr file at {self.z.path}") from e
+            raise KeyError(
+                f"cellData not found in zarr file at {self.zw.store_path}"
+            ) from e
         return MetaData(cell_data)
 
     @property
@@ -547,8 +552,9 @@ class BaseDataStore:
                 vals = np.zeros(assay.cells.N)
                 n_feats = 0
                 for i in feat_idx:
-                    if i in g:
-                        vals += assay.z[cache_key][i][:]
+                    name = member_name(i, "feature index")
+                    if name in g:
+                        vals += g[name][:]
                         n_feats += 1
                 if n_feats == 0:
                     logger.debug(f"Could not find prenormed values for feat: {k}")
