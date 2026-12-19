@@ -8,6 +8,7 @@
   "scarf/tests/test_misc.py": 0.7,
   "scarf/tests/test_readers.py": 9.3,
   "scarf/tests/test_writers.py": 3.9,
+  "tests/test_ann_index_callbacks.py": 26.7,
   "tests/test_assay_names.py": 0.0,
   "tests/test_blas_thread_limits.py": 9.5,
   "tests/test_cell_filtering.py": 4.0,
