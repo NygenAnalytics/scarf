@@ -29,7 +29,7 @@ uv run pytest
 
 Tests that download a dataset from OSF skip when the network is unreachable, and the run then ends with a warning that names them.
 
-The tests run on Python 3.12, 3.13 and 3.14 for each pull request, in three shards for each version. A shard is a third of the test files, balanced by the duration recorded for each file in `tests/shard_durations.json`. To run one shard:
+The tests run on Python 3.13 and 3.14 for each pull request, in three shards for each version. A shard is a third of the test files, balanced by the duration recorded for each file in `tests/shard_durations.json`. To run one shard:
 
 ```bash
 uv run pytest --shard 1/3

@@ -126,7 +126,10 @@ def marker_search(datastore):
 @pytest.fixture(scope="class")
 def pseudotime_scoring(datastore, leiden_clustering):
     datastore.run_pseudotime_scoring(
-        source_sink_key="RNA_leiden_cluster", sources=[6], sinks=[3]
+        source_sink_key="RNA_leiden_cluster",
+        sources=[6],
+        sinks=[3],
+        method="truncated",
     )
     yield datastore.cells.fetch("RNA_pseudotime")
 

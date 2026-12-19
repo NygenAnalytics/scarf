@@ -1,25 +1,33 @@
 import os
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Callable, List, Literal, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
+import zarr
 from dask.array import from_zarr  # type: ignore
-from loguru import logger
 from scipy.sparse import coo_matrix, csr_matrix
 
 from ..assay import Assay
-from ..utils import clean_array, show_dask_progress, tqdmbar
+from ..stored_results import (
+    REDUCTION_PARAM_DEFAULTS,
+    digest,
+    find_result,
+    latest_result,
+    made_from,
+    new_result,
+    reusable_result,
+)
+from ..utils import (
+    clean_array,
+    column_name,
+    cytearc_output,
+    logger,
+    member_name,
+    set_attrs,
+    show_dask_progress,
+)
 from ..writers import create_zarr_dataset
 from .base_datastore import BaseDataStore
-
-# The `make_graph` settings that the stored result of each reduction method
-# depends on, with their defaults. A PCA does not use `lsi_skip_first`, and an
-# LSI does not scale features.
-REDUCTION_PARAM_DEFAULTS: dict[str, dict[str, bool]] = {
-    "pca": {"feat_scaling": True},
-    "lsi": {"lsi_skip_first": True},
-    "custom": {},
-}
 
 
 class GraphDataStore(BaseDataStore):
@@ -37,6 +45,147 @@ class GraphDataStore(BaseDataStore):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+
+    def _ann_index_path(self, ann_loc: str) -> str | None:
+        """Returns the path of the file that holds the ANN index of `ann_loc`.
+
+        The file is kept below the directory of a local store, at `ann_loc`
+        from the store's root. A store that is not a local directory has no
+        such path, and None is returned.
+        """
+        root = getattr(self.zw.store, "root", None)
+        return None if root is None else os.path.join(root, ann_loc, "ann_idx")
+
+    def _results_at(self, loc: str) -> list[zarr.Group]:
+        """Opens the results on the way to a KNN graph, a graph below it or an integrated graph.
+
+        Returns:
+            The results from the normalized data down, or the integrated graph alone.
+
+        Raises:
+            ValueError: When one of them does not exist or is not finished.
+        """
+        first, *names = loc.split("/")
+        nodes: list = [self.zw[first]]
+        for name in names:
+            nodes.append(find_result(nodes[-1], name))
+            if nodes[-1] is None:
+                raise ValueError(
+                    f"{nodes[-2].path}/{name} does not exist or was left unfinished by an interrupted run. "
+                    f"Run `{'integrate_assays' if first == self._integratedGraphsLoc else 'make_graph'}` again."
+                )
+        return nodes[1:]
+
+    @staticmethod
+    def _corrected_values(
+        reduction: zarr.Group, ann: zarr.Group
+    ) -> Optional[zarr.Array]:
+        """Returns the values that Harmony corrected for an index, or None when the index holds others."""
+        record = made_from(ann, reduction)
+        if record.get("batch_columns", []) == []:
+            return None
+        corrected = reusable_result(reduction, "harmonizedData", record)
+        if corrected is None:
+            raise ValueError(
+                f"The values that Harmony corrected for {ann.path} are no longer stored. Run `make_graph` again."
+            )
+        return corrected
+
+    def _load_ann_index(
+        self,
+        ann_loc: str,
+        ann_metric: str,
+        dims: int,
+        ann_index_fetcher: Optional[Callable] = None,
+    ):
+        """Returns the ANN index saved for `ann_loc`, or None with a warning when its file is not found."""
+        if ann_index_fetcher is None:
+            ann_index_fn = self._ann_index_path(ann_loc)
+            if ann_index_fn is None:
+                logger.warning(
+                    f"No custom `ann_index_fetcher` provided and zarr path is not local"
+                )
+        else:
+            # noinspection PyBroadException
+            try:
+                ann_index_fn = ann_index_fetcher(ann_loc)
+            except:
+                ann_index_fn = None
+                logger.warning(f"Custom `ann_index_fetcher` failed")
+        if ann_index_fn is None or os.path.exists(ann_index_fn) is False:
+            logger.warning(f"Ann index file expected but could not be found")
+            return None
+        import hnswlib
+
+        ann_idx = hnswlib.Index(space=ann_metric, dim=dims)
+        try:
+            ann_idx.load_index(ann_index_fn)
+        except RuntimeError:
+            logger.warning("The ANN index file was left unfinished and is not used")
+            return None
+        # TODO: check if ANN is index is trained with expected number of cells.
+        logger.info(f"Using existing ANN index")
+        return ann_idx
+
+    def _stored_ann_stream(
+        self,
+        knn_loc: str,
+        corrected: bool = True,
+        ann_index_fetcher: Optional[Callable] = None,
+    ):
+        """Returns an `AnnStream` with the reduction and the ANN index of a KNN graph as they are stored, and stores nothing.
+
+        Args:
+            knn_loc: Location of the KNN graph.
+            corrected: Whether the index holds the values that Harmony corrected, when the graph was made from them.
+                       If False, an index of the uncorrected values is made in memory instead, for cells that Harmony
+                       did not correct.
+            ann_index_fetcher: Same as in `make_graph`.
+        """
+        from ..ann import AnnStream
+
+        levels = self._knn_loc_levels(knn_loc)
+        normed, reduction, ann, _ = self._results_at(knn_loc)
+        method, dims = levels[2].split("__")[1:3]
+        ann_metric, ann_efc, ann_ef, ann_m, rand_state = levels[3].split("__")[1:]
+        data = from_zarr(normed["data"], inline_array=True)
+        values = self._corrected_values(reduction, ann)
+        ann_idx = None
+        if corrected or values is None:
+            ann_idx = self._load_ann_index(
+                "/".join(levels[:4]),
+                ann_metric,
+                int(dims) if int(dims) > 0 else data.shape[1],
+                ann_index_fetcher,
+            )
+        harmonized = corrected and values is not None
+        return AnnStream(
+            data=data,
+            k=int(levels[4].split("__")[1]),
+            n_cluster=2,
+            reduction_method=method,
+            dims=int(dims),
+            loadings=reduction["reduction"][:] if "reduction" in reduction else None,
+            use_for_pca=np.ones(data.shape[0], dtype=bool),
+            mu=normed["mu"][:] if method == "pca" else None,
+            sigma=normed["sigma"][:] if method == "pca" else None,
+            ann_metric=ann_metric,
+            ann_efc=int(ann_efc),
+            ann_ef=int(ann_ef),
+            ann_m=int(ann_m),
+            nthreads=self.nthreads,
+            ann_parallel=False,
+            rand_state=int(rand_state),
+            do_kmeans_fit=False,
+            disable_scaling=made_from(reduction).get("feat_scaling") is False,
+            ann_idx=ann_idx,
+            lsi_skip_first=False,
+            lsi_params={},
+            harmonize=harmonized,
+            harmonized_data=(
+                from_zarr(values, inline_array=True) if harmonized else None
+            ),
+        )
 
     @staticmethod
     def _choose_reduction_method(assay: Assay, reduction_method: str) -> str:
@@ -68,19 +217,6 @@ class GraphDataStore(BaseDataStore):
                 logger.debug("Using PCA for dimension reduction")
                 reduction_method = "pca"
         return reduction_method
-
-    def _stored_reduction_params(
-        self, reduction_loc: str, reduction_method: str
-    ) -> dict[str, bool] | None:
-        """Returns the settings that the reduction stored at `reduction_loc` was fitted with.
-
-        Returns None when no reduction is stored there. A reduction that Scarf 0.34.0 or an earlier release stored has no record of its settings, and is taken to be fitted with the defaults.
-        """
-        if reduction_loc not in self.zw:
-            return None
-        return self.zw[reduction_loc].attrs.get(
-            "reduction_params", REDUCTION_PARAM_DEFAULTS[reduction_method]
-        )
 
     def _set_graph_params(
         self,
@@ -170,17 +306,11 @@ class GraphDataStore(BaseDataStore):
             "bandwidth": 1.5,
         }
 
-        normed_loc = f"{from_assay}/normed__{cell_key}__{feat_key}"
+        normed = find_result(self.zw[from_assay], f"normed__{cell_key}__{feat_key}")
         if log_transform is None or renormalize_subset is None:
-            if normed_loc in self.zw and "subset_params" in self.zw[normed_loc].attrs:
-                # This works in coordination with save_normalized_data
-                subset_params = self.zw[normed_loc].attrs["subset_params"]
-                c_log_transform, c_renormalize_subset = (
-                    subset_params["log_transform"],
-                    subset_params["renormalize_subset"],
-                )
-            else:
-                c_log_transform, c_renormalize_subset = None, None
+            known = {} if normed is None else made_from(normed)
+            c_log_transform = known.get("log_transform")
+            c_renormalize_subset = known.get("renormalize_subset")
             if log_transform is None:
                 if c_log_transform is not None:
                     log_transform = bool(c_log_transform)
@@ -199,14 +329,10 @@ class GraphDataStore(BaseDataStore):
         renormalize_subset = bool(renormalize_subset)
 
         if dims is None or pca_cell_key is None:
-            if (
-                normed_loc in self.zw
-                and "latest_reduction" in self.zw[normed_loc].attrs
-            ):
-                reduction_loc = self.zw[normed_loc].attrs["latest_reduction"]
-                c_dims, c_pca_cell_key = reduction_loc.rsplit("__", 2)[1:]
-            else:
-                c_dims, c_pca_cell_key = None, None
+            latest = latest_result(normed, "reduction")
+            c_dims, c_pca_cell_key = None, None
+            if latest is not None:
+                c_dims, c_pca_cell_key = latest.basename.split("__", 3)[2:]
             if dims is None:
                 if c_dims is not None:
                     dims = int(c_dims)
@@ -234,9 +360,10 @@ class GraphDataStore(BaseDataStore):
         reduction_method = self._choose_reduction_method(
             self._get_assay(from_assay), reduction_method
         )
-        reduction_loc = (
-            f"{normed_loc}/reduction__{reduction_method}__{dims}__{pca_cell_key}"
+        reduction = find_result(
+            normed, f"reduction__{reduction_method}__{dims}__{pca_cell_key}"
         )
+        ann = latest_result(reduction, "ann")
 
         if (
             ann_metric is None
@@ -245,26 +372,9 @@ class GraphDataStore(BaseDataStore):
             or ann_m is None
             or rand_state is None
         ):
-            if (
-                reduction_loc in self.zw
-                and "latest_ann" in self.zw[reduction_loc].attrs
-            ):
-                ann_loc = self.zw[reduction_loc].attrs["latest_ann"]
-                (
-                    c_ann_metric,
-                    c_ann_efc,
-                    c_ann_ef,
-                    c_ann_m,
-                    c_rand_state,
-                ) = ann_loc.rsplit("/", 1)[1].split("__")[1:]
-            else:
-                c_ann_metric, c_ann_efc, c_ann_ef, c_ann_m, c_rand_state = (
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
+            c_ann_metric, c_ann_efc, c_ann_ef, c_ann_m, c_rand_state = (
+                [None] * 5 if ann is None else ann.basename.split("__")[1:]
+            )
             if ann_metric is None:
                 if c_ann_metric is not None:
                     ann_metric = c_ann_metric
@@ -305,13 +415,9 @@ class GraphDataStore(BaseDataStore):
         rand_state = int(rand_state)
 
         if k is None:
-            if (
-                reduction_loc in self.zw
-                and "latest_ann" in self.zw[reduction_loc].attrs
-            ):
-                ann_loc = self.zw[reduction_loc].attrs["latest_ann"]
-                knn_loc = self.zw[ann_loc].attrs["latest_knn"]
-                k = int(knn_loc.rsplit("__", 1)[1])
+            latest = latest_result(ann, "knn")
+            if latest is not None:
+                k = int(latest.basename.split("__")[1])
                 log_message("cached", "k", k)
             else:
                 k = default_values["k"]
@@ -323,18 +429,11 @@ class GraphDataStore(BaseDataStore):
         if ann_efc is None:
             ann_efc = min(100, max(k * 3, 50))
         ann_efc = int(ann_efc)
-        ann_loc = f"{reduction_loc}/ann__{ann_metric}__{ann_efc}__{ann_ef}__{ann_m}__{rand_state}"
-        knn_loc = f"{ann_loc}/knn__{k}"
 
         if n_centroids is None:
-            if (
-                reduction_loc in self.zw
-                and "latest_kmeans" in self.zw[reduction_loc].attrs
-            ):
-                kmeans_loc = self.zw[reduction_loc].attrs["latest_kmeans"]
-                n_centroids = int(
-                    kmeans_loc.split("/")[-1].split("__")[1]
-                )  # depends on param_joiner
+            latest = latest_result(reduction, "kmeans")
+            if latest is not None:
+                n_centroids = int(latest.basename.split("__")[1])
                 log_message("default", "n_centroids", n_centroids)
             else:
                 # n_centroids = min(data.shape[0]/10, max(500, data.shape[0]/100))
@@ -343,13 +442,16 @@ class GraphDataStore(BaseDataStore):
         n_centroids = int(n_centroids)
 
         if local_connectivity is None or bandwidth is None:
-            if knn_loc in self.zw and "latest_graph" in self.zw[knn_loc].attrs:
-                graph_loc = self.zw[knn_loc].attrs["latest_graph"]
+            ann = find_result(
+                reduction,
+                f"ann__{ann_metric}__{ann_efc}__{ann_ef}__{ann_m}__{rand_state}",
+            )
+            latest = latest_result(find_result(ann, f"knn__{k}"), "graph")
+            c_local_connectivity, c_bandwidth = None, None
+            if latest is not None:
                 c_local_connectivity, c_bandwidth = map(
-                    float, graph_loc.rsplit("/")[-1].split("__")[1:]
+                    float, latest.basename.split("__")[1:]
                 )
-            else:
-                c_local_connectivity, c_bandwidth = None, None
             if local_connectivity is None:
                 if c_local_connectivity is not None:
                     local_connectivity = c_local_connectivity
@@ -394,6 +496,11 @@ class GraphDataStore(BaseDataStore):
             from_assay = self._defaultAssay
         if cell_key is None:
             cell_key = self._get_latest_cell_key(from_assay)
+            if cell_key != "I":
+                logger.info(
+                    f"Using cell key `{cell_key}` of the latest graph of {from_assay}. "
+                    f"Set `cell_key` to use other cells."
+                )
         if feat_key is None:
             feat_key = self._get_latest_feat_key(from_assay)
         return from_assay, cell_key, feat_key
@@ -412,11 +519,78 @@ class GraphDataStore(BaseDataStore):
         Returns:
             Path of graph in the Zarr hierarchy
         """
-        normed_loc = f"{from_assay}/normed__{cell_key}__{feat_key}"
-        reduction_loc = self.zw[normed_loc].attrs["latest_reduction"]
-        ann_loc = self.zw[reduction_loc].attrs["latest_ann"]
-        knn_loc = self.zw[ann_loc].attrs["latest_knn"]
-        return self.zw[knn_loc].attrs["latest_graph"]
+        nodes = [find_result(self.zw[from_assay], f"normed__{cell_key}__{feat_key}")]
+        for kind in ("reduction", "ann", "knn", "graph"):
+            nodes.append(latest_result(nodes[-1], kind))
+        if nodes[-1] is None:
+            raise KeyError(
+                f"There is no finished graph of assay '{from_assay}' for cell key '{cell_key}' and feature key "
+                f"'{feat_key}'. Run `make_graph` first"
+            )
+        self._check_inputs_of_graph(nodes[0], cell_key)
+        return "/".join([from_assay, *(x.basename for x in nodes)])
+
+    def _check_inputs_of_graph(
+        self, result: zarr.Group, cell_key: str, features: bool = False
+    ) -> None:
+        """Raises ValueError when a graph was made from other cells than `cell_key` selects now.
+
+        Scarf 0.36.0 and earlier recorded the cells together with the features. When that record no longer fits and
+        the number of cells does, either can have changed, and a warning says so.
+
+        Args:
+            result: The normalized data that the graph was made from, or an integrated graph.
+            cell_key: Cell key whose cells the graph is used for.
+            features: Whether the graph must also be made from the features that its feature key selects now.
+        """
+        cell_idx = self.cells.active_index(cell_key)
+        record = made_from(result)
+        integrated = not result.basename.startswith("normed__")
+        if "n_cells" in record:
+            n_cells = record["n_cells"]
+        else:
+            n_cells = result.attrs["n_cells"] if integrated else result["data"].shape[0]
+        cells = digest(cell_idx)
+        if n_cells != len(cell_idx) or record.get("cells", cells) != cells:
+            now = len(cell_idx) if n_cells != len(cell_idx) else "other cells"
+            remake = "integrate_assays" if integrated else "make_graph"
+            raise ValueError(
+                f"The graph was made from {n_cells} cells, and `{cell_key}` now selects {now}. "
+                f"Run `{remake}` again for these cells."
+            )
+        if integrated or ("features" in record and not features):
+            return
+        assay = self._get_assay(result.path.split("/")[-2])
+        feat_key = result.basename.removeprefix(f"normed__{cell_key}__")
+        feat_key = feat_key if feat_key == "I" else f"{cell_key}__{feat_key}"
+        feat_idx = None
+        if feat_key in assay.feats.columns:
+            feat_idx = assay.feats.active_index(feat_key)
+        if "features" in record:
+            if feat_idx is None or record["features"] != digest(feat_idx):
+                raise ValueError(
+                    f"The graph was made from other features than `{feat_key}` selects now. "
+                    f"Run `make_graph` again for these features."
+                )
+        elif feat_idx is None or record["subset_hash"] != assay._create_subset_hash(
+            cell_idx, feat_idx
+        ):
+            message = (
+                f"The cells of `{cell_key}` or the features of `{feat_key}` have changed since the graph was made. "
+                f"Run `make_graph` again"
+            )
+            if features:
+                raise ValueError(f"{message}.")
+            logger.warning(f"{message} if the cells have.")
+
+    def _integrated_graph_loc(self, label: str) -> str:
+        """Returns the location of the graph that `integrate_assays` stored under `label`."""
+        loc = f"{self._integratedGraphsLoc}/{member_name(label, 'integrated_graph')}"
+        if loc not in self.zw:
+            raise KeyError(
+                f"ERROR: An integrated graph with label: {label} does not exist"
+            )
+        return loc
 
     def _get_latest_knn_loc(self, from_assay: str = None) -> str:
         """Convenience function to identify location of the latest KNN graph in
@@ -430,19 +604,17 @@ class GraphDataStore(BaseDataStore):
         """
         if from_assay is None:
             logger.info("Using default assay for KNN graph.")
-            from_assay = self._load_default_assay()
+            from_assay = self._defaultAssay
 
         if from_assay not in self.assay_names:
             raise ValueError(f"ERROR: Assay {from_assay} does not exist")
 
-        latest_cell_key = self.zw[from_assay].attrs["latest_cell_key"]
-        latest_feat_key = self.zw[from_assay].attrs["latest_feat_key"]
-        normed_loc = f"{from_assay}/normed__{latest_cell_key}__{latest_feat_key}"
-        reduction_loc = self.zw[normed_loc].attrs["latest_reduction"]
-        latest_ann = self.zw[reduction_loc].attrs["latest_ann"]
-        ann_loc = self.zw[latest_ann]
-        latest_knn = ann_loc.attrs["latest_knn"]
-        return latest_knn
+        graph_loc = self._get_latest_graph_loc(
+            from_assay,
+            self._get_latest_cell_key(from_assay),
+            self._get_latest_feat_key(from_assay),
+        )
+        return graph_loc.rsplit("/", 1)[0]
 
     @staticmethod
     def _knn_loc_levels(knn_loc: str) -> List[str]:
@@ -493,15 +665,17 @@ class GraphDataStore(BaseDataStore):
 
         from ..utils import rescale_array
 
-        normed_loc = f"{from_assay}/normed__{cell_key}__{feat_key}"
-        reduction_loc = self.zw[normed_loc].attrs["latest_reduction"]
-        kmeans_loc = self.zw[reduction_loc].attrs["latest_kmeans"]
-        pc = PCA(n_components=n_comps).fit_transform(
-            self.zw[kmeans_loc]["cluster_centers"][:]
-        )
+        normed = find_result(self.zw[from_assay], f"normed__{cell_key}__{feat_key}")
+        kmeans = latest_result(latest_result(normed, "reduction"), "kmeans")
+        if kmeans is None:
+            raise ValueError(
+                f"The k-means clusters of the latest graph of {from_assay} do not exist or were left unfinished by "
+                f"an interrupted run. Run `make_graph` again."
+            )
+        pc = PCA(n_components=n_comps).fit_transform(kmeans["cluster_centers"][:])
         for i in range(n_comps):
             pc[:, i] = rescale_array(pc[:, i])
-        clusters = self.zw[kmeans_loc]["cluster_labels"][:].astype(np.uint32)
+        clusters = kmeans["cluster_labels"][:].astype(np.uint32)
         return np.array([pc[x] for x in clusters]).astype(np.float32, order="C")
 
     def _get_graph_ncells_k(self, graph_loc: str) -> Tuple[int, int]:
@@ -809,154 +983,83 @@ class GraphDataStore(BaseDataStore):
                 f"Provided custom loadings has {custom_loadings.shape[0]} features while the data "
                 f"has {data.shape[1]} features."
             )
-        loadings = None
-        fit_kmeans = True
-        mu, sigma = np.ndarray([]), np.ndarray([])
         use_for_pca = self.cells.fetch(pca_cell_key, key=cell_key)
-        harmonized_data = None
 
+        # What each level is made from. The other settings are in the names of the levels.
+        (normed,) = self._results_at(normed_loc)
+        asked = made_from(normed)
+        mu, sigma = np.ndarray([]), np.ndarray([])
         if reduction_method in ["pca", "manual"]:
-            if "mu" in self.zw[normed_loc]:
-                mu = self.zw[normed_loc]["mu"][:]
-            else:
-                mu = clean_array(
-                    show_dask_progress(
-                        data.mean(axis=0),
-                        "Calculating mean of norm. data",
-                        self.nthreads,
-                    )
-                )
-                g = create_zarr_dataset(
-                    self.zw[normed_loc], "mu", (100000,), "f8", mu.shape
-                )
-                g[:] = mu
-            if "sigma" in self.zw[normed_loc]:
-                sigma = self.zw[normed_loc]["sigma"][:]
-            else:
-                sigma = clean_array(
-                    show_dask_progress(
-                        data.std(axis=0),
-                        "Calculating std. dev. of norm. data",
-                        self.nthreads,
-                    ),
-                    1,
-                )
-                g = create_zarr_dataset(
-                    self.zw[normed_loc], "sigma", (100000,), "f8", sigma.shape
-                )
-                g[:] = sigma
-        stored_params = self._stored_reduction_params(reduction_loc, reduction_method)
+            mu = self._feature_statistic(
+                normed, "mu", data.mean(axis=0), "Calculating mean of norm. data", 0
+            )
+            sigma = self._feature_statistic(
+                normed,
+                "sigma",
+                data.std(axis=0),
+                "Calculating std. dev. of norm. data",
+                1,
+            )
+
+        reduction_name, ann_name, knn_name, graph_name = graph_loc.split("/")[2:]
+        stored = find_result(normed, reduction_name)
+        known = {} if stored is None else made_from(stored)
         requested_params = {
             "feat_scaling": feat_scaling,
             "lsi_skip_first": lsi_skip_first,
         }
         reduction_params = {}
         for name, default in REDUCTION_PARAM_DEFAULTS[reduction_method].items():
-            if requested_params[name] is not None:
-                reduction_params[name] = bool(requested_params[name])
-            elif stored_params is not None:
-                reduction_params[name] = stored_params[name]
-            else:
-                reduction_params[name] = default
-        if stored_params is not None and stored_params != reduction_params:
-            logger.info(
-                f"The stored {reduction_method} reduction was fitted with {stored_params}. "
-                f"Replacing it and the graphs made from it with a fit that uses {reduction_params}."
+            requested = requested_params[name]
+            reduction_params[name] = bool(
+                known.get(name, default) if requested is None else requested
             )
-            del self.zw[reduction_loc]
-        if reduction_loc in self.zw:
-            if "reduction" in self.zw[reduction_loc]:
-                loadings = self.zw[reduction_loc]["reduction"][:]
-                if data.shape[1] != loadings.shape[0]:
-                    logger.warning(
-                        "Consistency breached in loading pre-cached loadings. Will perform fresh reduction."
-                    )
-                    loadings = None
-                    del self.zw[reduction_loc]
-            if harmonize and "harmonizedData" in self.zw[reduction_loc]:
-                if "batches" in self.zw[reduction_loc]["harmonizedData"].attrs:
-                    if (
-                        self.zw[reduction_loc]["harmonizedData"].attrs["batches"]
-                        == batch_columns
-                    ):
-                        harmonized_data = from_zarr(
-                            self.zw[reduction_loc]["harmonizedData"], inline_array=True
-                        )
+        asked |= {"pca_cells": digest(use_for_pca), **reduction_params}
+        if custom_loadings is not None:
+            asked["loadings"] = digest(custom_loadings)
+        reduction = reusable_result(normed, reduction_name, asked)
+        reduction_asked = dict(asked)
+        loadings = custom_loadings
+        if reduction is not None and "reduction" in reduction:
+            loadings = reduction["reduction"][:]
+            logger.info(
+                f"Using existing loadings for {reduction_method} with {dims} dims"
+            )
+        elif custom_loadings is not None:
+            logger.info(f"Using custom loadings with {dims} dims")
 
-        if custom_loadings is None:
-            if loadings is not None:
-                logger.info(
-                    f"Using existing loadings for {reduction_method} with {dims} dims"
-                )
-        else:
-            if loadings is not None and np.array_equal(loadings, custom_loadings):
-                logger.info("Custom loadings same as used before. Loading from cache")
-            else:
-                loadings = custom_loadings
-                logger.info(
-                    f"Using custom loadings with {dims} dims. Will overwrite any "
-                    f"previously used custom loadings"
-                )
-                if reduction_loc in self.zw:
-                    del self.zw[reduction_loc]
-        if harmonized_data is not None:
-            # Moved this statement here to print after the status of dim loadings
-            logger.info(f"Using existing harmonized data with {dims} dims")
-        elif harmonize:
+        asked["batch_columns"] = batch_columns if harmonize else []
+        harmonized_data = None
+        if harmonize:
             from ..harmony import import_harmonypy
 
-            # Without harmonypy, fail now rather than after transforming the data
-            import_harmonypy()
+            asked["batches"] = digest(batches)
+            stored = reusable_result(reduction, "harmonizedData", asked)
+            if stored is not None:
+                harmonized_data = from_zarr(stored, inline_array=True)
+                logger.info(f"Using existing harmonized data with {dims} dims")
+            else:
+                # Without harmonypy, fail now rather than after transforming the data
+                import_harmonypy()
 
+        ann = None
+        if not harmonize or harmonized_data is not None:
+            # An index that is there would keep Harmony from correcting the values again
+            ann = reusable_result(reduction, ann_name, asked)
+        knn = reusable_result(ann, knn_name, asked)
+        graph = reusable_result(knn, graph_name, asked)
         ann_idx = None
-        if ann_loc in self.zw:
-            reset_ann = False
-            if "isHarmonized" in self.zw[ann_loc].attrs:
-                if self.zw[ann_loc].attrs["isHarmonized"]:
-                    if harmonize is False:
-                        reset_ann = True
-                    if harmonized_data is None:
-                        reset_ann = True
-                else:
-                    if harmonize:
-                        reset_ann = True
-            else:
-                if harmonize:  # Mostly for backward compatibility
-                    reset_ann = True
-
-            if reset_ann:
-                del self.zw[ann_loc]
-            else:
-                if ann_index_fetcher is None:
-                    if hasattr(self.zw.chunk_store, "path"):
-                        ann_index_fn = os.path.join(
-                            self.zw.chunk_store.path, ann_loc, "ann_idx"
-                        )
-                    else:
-                        ann_index_fn = None
-                        logger.warning(
-                            f"No custom `ann_index_fetcher` provided and zarr path is not local"
-                        )
-                else:
-                    # noinspection PyBroadException
-                    try:
-                        ann_index_fn = ann_index_fetcher(ann_loc)
-                    except:
-                        ann_index_fn = None
-                        logger.warning(f"Custom `ann_index_fetcher` failed")
-                if ann_index_fn is None or os.path.exists(ann_index_fn) is False:
-                    logger.warning(f"Ann index file expected but could not be found")
-                else:
-                    import hnswlib
-
-                    temp = dims if dims > 0 else data.shape[1]
-                    ann_idx = hnswlib.Index(space=ann_metric, dim=temp)
-                    ann_idx.load_index(ann_index_fn)
-                    # TODO: check if ANN is index is trained with expected number of cells.
-                    logger.info(f"Using existing ANN index")
-
-        if kmeans_loc in self.zw:
-            fit_kmeans = False
+        if ann is not None:
+            ann_idx = self._load_ann_index(
+                ann_loc,
+                ann_metric,
+                dims if dims > 0 else data.shape[1],
+                ann_index_fetcher,
+            )
+        kmeans_name = kmeans_loc.rsplit("/", 1)[1]
+        # Clusters are fitted on the values that Harmony did not correct
+        kmeans = reusable_result(reduction, kmeans_name, reduction_asked)
+        if kmeans is not None:
             logger.info(f"using existing kmeans cluster centers")
         disable_scaling = reduction_params.get("feat_scaling") is False
 
@@ -978,7 +1081,7 @@ class GraphDataStore(BaseDataStore):
             nthreads=self.nthreads,
             ann_parallel=ann_parallel,
             rand_state=rand_state,
-            do_kmeans_fit=fit_kmeans,
+            do_kmeans_fit=kmeans is None,
             disable_scaling=disable_scaling,
             ann_idx=ann_idx,
             lsi_skip_first=reduction_params.get("lsi_skip_first", False),
@@ -988,100 +1091,96 @@ class GraphDataStore(BaseDataStore):
             batches=batches,
         )
 
-        if reduction_loc not in self.zw:
+        if reduction is None:
             logger.debug(f"Saving loadings to {reduction_loc}")
-            self.zw.create_group(reduction_loc, overwrite=True)
-            self.zw[reduction_loc].attrs["reduction_params"] = reduction_params
-            if ann_obj.loadings is not None:
-                # can be None when no dimred is performed
-                g = create_zarr_dataset(
-                    self.zw[reduction_loc],
-                    "reduction",
+            with new_result(normed, reduction_name, reduction_asked) as reduction:
+                # Scarf 0.36.0 reads the settings here
+                set_attrs(reduction, {"reduction_params": reduction_params})
+                if ann_obj.loadings is not None:
+                    # can be None when no dimred is performed
+                    g = create_zarr_dataset(
+                        reduction,
+                        "reduction",
+                        data.chunksize,
+                        "f8",
+                        ann_obj.loadings.shape,
+                    )
+                    g[:, :] = ann_obj.loadings
+        if harmonize and harmonized_data is None and ann_obj.harmonizedData is not None:
+            with new_result(
+                reduction,
+                "harmonizedData",
+                asked,
+                lambda: create_zarr_dataset(
+                    reduction,
+                    "harmonizedData",
                     data.chunksize,
                     "f8",
-                    ann_obj.loadings.shape,
-                )
-                g[:, :] = ann_obj.loadings
-        if harmonize and harmonized_data is None and ann_obj.harmonizedData is not None:
-            g = create_zarr_dataset(
-                self.zw[reduction_loc],
-                "harmonizedData",
-                data.chunksize,
-                "f8",
-                ann_obj.harmonizedData.shape,
-            )
-            g[:] = ann_obj.harmonizedData
-            g.attrs["batches"] = batch_columns
-        if ann_loc not in self.zw:
+                    ann_obj.harmonizedData.shape,
+                ),
+            ) as g:
+                g[:] = ann_obj.harmonizedData
+        if ann is None:
             logger.debug(f"Saving ANN index to {ann_loc}")
-            self.zw.create_group(ann_loc, overwrite=True)
-        if ann_idx is None:
-            if ann_index_saver is None:
-                if hasattr(self.zw.chunk_store, "path"):
-                    ann_obj.annIdx.save_index(
-                        os.path.join(self.zw.chunk_store.path, ann_loc, "ann_idx")
-                    )
-                else:
-                    logger.warning(
-                        "No custom `ann_index_saver` provided and local path is unknown"
-                    )
-            if ann_index_saver is not None:
-                try:
-                    ann_index_saver(ann_obj.annIdx, ann_loc)
-                except:
-                    logger.warning("Custom `ann_index_saver` failed")
+            with new_result(reduction, ann_name, asked) as ann:
+                # Scarf 0.36.0 reads it
+                set_attrs(ann, {"isHarmonized": harmonize})
+                self._save_ann_index(ann_obj.annIdx, ann_loc, ann_index_saver)
+        elif ann_idx is None:
+            self._save_ann_index(ann_obj.annIdx, ann_loc, ann_index_saver)
 
-        if fit_kmeans:
+        if kmeans is None:
             logger.debug(f"Saving kmeans clusters to {kmeans_loc}")
-            self.zw.create_group(kmeans_loc, overwrite=True)
-            g = create_zarr_dataset(
-                self.zw[kmeans_loc],
-                "cluster_centers",
-                (1000, 1000),
-                "f8",
-                ann_obj.kmeans.cluster_centers_.shape,
-            )
-            g[:, :] = ann_obj.kmeans.cluster_centers_
-            g = create_zarr_dataset(
-                self.zw[kmeans_loc],
-                "cluster_labels",
-                (100000,),
-                "f8",
-                ann_obj.clusterLabels.shape,
-            )
-            g[:] = ann_obj.clusterLabels
-        if knn_loc in self.zw and graph_loc in self.zw:
+            with new_result(reduction, kmeans_name, reduction_asked) as kmeans:
+                g = create_zarr_dataset(
+                    kmeans,
+                    "cluster_centers",
+                    (1000, 1000),
+                    "f8",
+                    ann_obj.kmeans.cluster_centers_.shape,
+                )
+                g[:, :] = ann_obj.kmeans.cluster_centers_
+                g = create_zarr_dataset(
+                    kmeans,
+                    "cluster_labels",
+                    (100000,),
+                    "f8",
+                    ann_obj.clusterLabels.shape,
+                )
+                g[:] = ann_obj.clusterLabels
+        if graph is not None:
             logger.info(f"KNN graph already exists will not recompute.")
         else:
             from ..knn_utils import self_query_knn, smoothen_dists
 
             recall = None
-            if knn_loc not in self.zw:
-                recall = self_query_knn(
-                    ann_obj=ann_obj,
-                    store=self.zw.create_group(knn_loc, overwrite=True),
-                    chunk_size=batch_size,
-                    nthreads=self.nthreads,
-                )
+            if knn is None:
+                with new_result(ann, knn_name, asked) as knn:
+                    recall = self_query_knn(
+                        ann_obj=ann_obj,
+                        store=knn,
+                        chunk_size=batch_size,
+                        nthreads=self.nthreads,
+                    )
                 recall = "%.2f" % recall
 
-            smoothen_dists(
-                self.zw.create_group(graph_loc, overwrite=True),
-                self.zw[knn_loc]["indices"],
-                self.zw[knn_loc]["distances"],
-                local_connectivity,
-                bandwidth,
-                batch_size,
-            )
+            with new_result(knn, graph_name, asked) as graph:
+                smoothen_dists(
+                    graph,
+                    knn["indices"],
+                    knn["distances"],
+                    local_connectivity,
+                    bandwidth,
+                    batch_size,
+                )
             if recall is not None:
                 logger.info(f"ANN recall: {recall}%")
 
-        self.zw[normed_loc].attrs["latest_reduction"] = reduction_loc
-        self.zw[reduction_loc].attrs["latest_ann"] = ann_loc
-        self.zw[reduction_loc].attrs["latest_kmeans"] = kmeans_loc
-        self.zw[ann_loc].attrs["isHarmonized"] = harmonize
-        self.zw[ann_loc].attrs["latest_knn"] = knn_loc
-        self.zw[knn_loc].attrs["latest_graph"] = graph_loc
+        # From the graph upwards, so that each record leads to a whole graph when it is written
+        set_attrs(knn, {"latest_graph": graph_loc})
+        set_attrs(ann, {"latest_knn": knn_loc})
+        set_attrs(reduction, {"latest_ann": ann_loc, "latest_kmeans": kmeans_loc})
+        set_attrs(normed, {"latest_reduction": reduction_loc})
         if return_ann_object:
             return ann_obj
         if show_elbow_plot:
@@ -1094,6 +1193,44 @@ class GraphDataStore(BaseDataStore):
             else:
                 plot_elbow(var_exp)
         return None
+
+    def _feature_statistic(
+        self, normed: zarr.Group, name: str, values, message: str, zero: int
+    ) -> np.ndarray:
+        """Returns a statistic of each feature of normalized data, which is stored beside the data."""
+        asked = made_from(normed)
+        stored = reusable_result(normed, name, asked)
+        if stored is None:
+            computed = clean_array(
+                show_dask_progress(values, message, self.nthreads), zero
+            )
+            with new_result(
+                normed,
+                name,
+                asked,
+                lambda: create_zarr_dataset(
+                    normed, name, (100000,), "f8", computed.shape
+                ),
+            ) as stored:
+                stored[:] = computed
+        return stored[:]
+
+    def _save_ann_index(
+        self, ann_idx, ann_loc: str, ann_index_saver: Optional[Callable]
+    ) -> None:
+        if ann_index_saver is not None:
+            try:
+                ann_index_saver(ann_idx, ann_loc)
+            except:
+                logger.warning("Custom `ann_index_saver` failed")
+            return
+        ann_index_fn = self._ann_index_path(ann_loc)
+        if ann_index_fn is None:
+            logger.warning(
+                "No custom `ann_index_saver` provided and local path is unknown"
+            )
+        else:
+            ann_idx.save_index(ann_index_fn)
 
     def load_graph(
         self,
@@ -1109,7 +1246,7 @@ class GraphDataStore(BaseDataStore):
 
         Args:
             from_assay: Name of the assay. If None then the default assay is used.
-            cell_key: Cell key used to create the graph. If None then the latest feature key used for creating a
+            cell_key: Cell key used to create the graph. If None then the latest cell key used for creating a
                       KNN graph is used.
             feat_key: Feature key used to create the graph. If None then the latest feature key used for creating a
                       KNN graph is used.
@@ -1119,7 +1256,8 @@ class GraphDataStore(BaseDataStore):
             use_k: Number of top k-nearest neighbours to keep in the graph. This value must be greater than 0 and less
                    the parameter k used. By default, all neighbours are used. (Default value: None)
             graph_loc: Zarr hierarchy where the graph is stored. If no value is provided then graph location is
-                       obtained from `_get_latest_graph_loc` method.
+                       obtained from `_get_latest_graph_loc` method. The cells of the graph are compared with those
+                       of `cell_key` if that is given too.
 
         Returns:
             A scipy sparse matrix representing cell neighbourhood graph.
@@ -1132,17 +1270,14 @@ class GraphDataStore(BaseDataStore):
 
         from scipy.sparse import triu
 
-        from_assay, cell_key, feat_key = self._get_latest_keys(
-            from_assay, cell_key, feat_key
-        )
-
         if graph_loc is None:
-            graph_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
-        if graph_loc not in self.zw:
-            raise ValueError(
-                f"{graph_loc} not found in zarr location. "
-                f"Run `make_graph` for assay {from_assay}"
+            graph_loc = self._get_latest_graph_loc(
+                *self._get_latest_keys(from_assay, cell_key, feat_key)
             )
+        elif cell_key is None:
+            self._results_at(graph_loc)
+        else:
+            self._check_inputs_of_graph(self._results_at(graph_loc)[0], cell_key)
         n_cells, graph = self._store_to_sparse(graph_loc, "csr", use_k)
         if symmetric is True:
             graph = symmetrize(graph)
@@ -1189,7 +1324,8 @@ class GraphDataStore(BaseDataStore):
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
-            cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')
+            cell_key: Cell key. Should be same as the one that was used in the desired graph. By default, the cell
+                      key of the latest graph of the assay is used.
             feat_key:  Feature key. Should be same as the one that was used in the desired graph. By default, the latest
                        used feature for the given assay will be used.
             symmetric_graph: This parameter is forwarded to `load_graph` and is same as there. (Default value: False)
@@ -1273,7 +1409,8 @@ class GraphDataStore(BaseDataStore):
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
-            cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')
+            cell_key: Cell key. Should be same as the one that was used in the desired graph. By default, the cell
+                      key of the latest graph of the assay is used.
             feat_key: Feature key. Should be same as the one that was used in the desired graph. By default, the latest
                       used feature for the given assay will be used.
             symmetric_graph: This parameter is forwarded to `load_graph` and is same as there. (Default value: False)
@@ -1323,11 +1460,7 @@ class GraphDataStore(BaseDataStore):
         )
         graph_loc = None
         if integrated_graph is not None:
-            graph_loc = f"{self._integratedGraphsLoc}/{integrated_graph}"
-            if graph_loc not in self.zw:
-                raise KeyError(
-                    f"ERROR: An integrated graph with label: {integrated_graph} does not exist"
-                )
+            graph_loc = self._integrated_graph_loc(integrated_graph)
         graph = self.load_graph(
             from_assay=from_assay,
             cell_key=cell_key,
@@ -1353,8 +1486,8 @@ class GraphDataStore(BaseDataStore):
             graph_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
             knn_loc = graph_loc.rsplit("/", 1)[0]
             logger.trace(f"Loading KNN dists and indices from {knn_loc}")
-            dists = self.zw[knn_loc].distances[:]
-            indices = self.zw[knn_loc].indices[:]
+            dists = self.zw[knn_loc]["distances"][:]
+            indices = self.zw[knn_loc]["indices"][:]
             dmat = csr_matrix(
                 (
                     dists.flatten(),
@@ -1394,7 +1527,7 @@ class GraphDataStore(BaseDataStore):
         )
 
         if integrated_graph is not None:
-            from_assay = integrated_graph
+            from_assay = member_name(integrated_graph, "integrated_graph")
         for i in range(umap_dims):
             self.cells.insert(
                 self._col_renamer(from_assay, cell_key, f"{label}{i + 1}"),
@@ -1426,7 +1559,8 @@ class GraphDataStore(BaseDataStore):
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
-            cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')
+            cell_key: Cell key. Should be same as the one that was used in the desired graph. By default, the cell
+                      key of the latest graph of the assay is used.
             feat_key:  Feature key. Should be same as the one that was used in the desired graph. By default, the latest
                        used feature for the given assay will be used.
             resolution: Resolution parameter for `RBConfigurationVertexPartition` configuration
@@ -1456,11 +1590,7 @@ class GraphDataStore(BaseDataStore):
         )
         graph_loc = None
         if integrated_graph is not None:
-            graph_loc = f"{self._integratedGraphsLoc}/{integrated_graph}"
-            if graph_loc not in self.zw:
-                raise KeyError(
-                    f"ERROR: An integrated graph with label: {integrated_graph} does not exist"
-                )
+            graph_loc = self._integrated_graph_loc(integrated_graph)
         graph = self.load_graph(
             from_assay=from_assay,
             cell_key=cell_key,
@@ -1486,7 +1616,7 @@ class GraphDataStore(BaseDataStore):
         )
 
         if integrated_graph is not None:
-            from_assay = integrated_graph
+            from_assay = member_name(integrated_graph, "integrated_graph")
         self.cells.insert(
             self._col_renamer(from_assay, cell_key, label),
             np.array(part.membership) + 1,
@@ -1523,7 +1653,8 @@ class GraphDataStore(BaseDataStore):
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
-            cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')
+            cell_key: Cell key. Should be same as the one that was used in the desired graph. By default, the cell
+                      key of the latest graph of the assay is used.
             feat_key:  Feature key. Should be same as the one that was used in the desired graph. By default, the latest
                        used feature for the given assay will be used.
             n_clusters: Number of desired clusters (required if balanced_cut is False)
@@ -1568,16 +1699,20 @@ class GraphDataStore(BaseDataStore):
 
         graph_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
         if integrated_graph is not None:
-            graph_loc = f"{self._integratedGraphsLoc}/{integrated_graph}"
-            if graph_loc not in self.zw:
-                raise KeyError(
-                    f"ERROR: An integrated graph with label: {integrated_graph} does not exist"
-                )
+            graph_loc = self._integrated_graph_loc(integrated_graph)
+            self._check_inputs_of_graph(self._results_at(graph_loc)[0], cell_key)
 
-        dendrogram_loc = f"{graph_loc}/dendrogram"
-        # tuple are changed to list when saved as zarr attrs
-        if dendrogram_loc in self.zw and force_recalc is False:
-            dendrogram = self.zw[dendrogram_loc][:]
+        stored_graph = self.zw[graph_loc]
+        asked = {
+            **made_from(stored_graph),
+            "symmetric_graph": bool(symmetric_graph),
+            "graph_upper_only": bool(graph_upper_only),
+        }
+        stored = None
+        if force_recalc is False:
+            stored = reusable_result(stored_graph, "dendrogram", asked)
+        if stored is not None:
+            dendrogram = stored[:]
             logger.info("Using existing dendrogram")
         else:
             paris = skn.hierarchy.Paris(reorder=False)
@@ -1591,15 +1726,16 @@ class GraphDataStore(BaseDataStore):
             )
             dendrogram = paris.fit_transform(graph)
             dendrogram[dendrogram == np.inf] = 0
-            g = create_zarr_dataset(
-                self.zw[graph_loc],
-                dendrogram_loc.rsplit("/", 1)[1],
-                (5000,),
-                "f8",
-                (graph.shape[0] - 1, 4),
-            )
-            g[:] = dendrogram
-        self.zw[graph_loc].attrs["latest_dendrogram"] = dendrogram_loc
+            with new_result(
+                stored_graph,
+                "dendrogram",
+                asked,
+                lambda: create_zarr_dataset(
+                    stored_graph, "dendrogram", (5000,), "f8", dendrogram.shape
+                ),
+            ) as g:
+                g[:] = dendrogram
+        set_attrs(stored_graph, {"latest_dendrogram": f"{graph_loc}/dendrogram"})
 
         if balanced_cut:
             from ..dendrogram import BalancedCut
@@ -1612,7 +1748,7 @@ class GraphDataStore(BaseDataStore):
             labels = skn.hierarchy.cut_straight(dendrogram, n_clusters=n_clusters) + 1
 
         if integrated_graph is not None:
-            from_assay = integrated_graph
+            from_assay = member_name(integrated_graph, "integrated_graph")
         self.cells.insert(
             self._col_renamer(from_assay, cell_key, label),
             labels,
@@ -1653,7 +1789,8 @@ class GraphDataStore(BaseDataStore):
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
-            cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')
+            cell_key: Cell key. Should be same as the one that was used in the desired graph. By default, the cell
+                      key of the latest graph of the assay is used.
             feat_key: Feature key. Should be same as the one that was used in the desired graph. By default, the latest
                        used feature for the given assay will be used.
             cluster_key: Name of the column in cell metadata table where cluster information is stored.
@@ -1714,9 +1851,10 @@ class GraphDataStore(BaseDataStore):
             use_k=use_k,
         )
         graph_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
-        try:
-            dendrogram = self.zw[f"{graph_loc}/dendrogram"][:]
-        except KeyError:
+        stored = find_result(self.zw[graph_loc], "dendrogram")
+        if stored is not None:
+            dendrogram = stored[:]
+        else:
             raise KeyError(
                 "ERROR: Couldn't find the dendrogram for clustering. Please note that "
                 "TopACeDo requires a dendrogram from Paris clustering."
@@ -1780,7 +1918,8 @@ class GraphDataStore(BaseDataStore):
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
-            cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')
+            cell_key: Cell key. Should be same as the one that was used in the desired graph. By default, the cell
+                      key of the latest graph of the assay is used.
             feature_name: Name of the feature to be imputed
             feat_key: Feature key. Should be same as the one that was used in the desired graph. By default, the latest
                        used feature for the given assay will be used.
@@ -1816,20 +1955,24 @@ class GraphDataStore(BaseDataStore):
 
         graph_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
         magic_loc = f"{graph_loc}/magic_{t}"
-        if magic_loc in self.zw:
+        stored_graph = self.zw[graph_loc]
+        asked = made_from(stored_graph)
+        store = reusable_result(stored_graph, f"magic_{t}", asked)
+        if store is not None:
             logger.info("Using existing MAGIC diffusion operator")
-            if self._cachedMagicOperatorLoc == magic_loc:
+            # Another run can have made it again at the same location
+            cached = (magic_loc, store.attrs.get("run"))
+            if self._cachedMagicOperatorLoc == cached:
                 diff_op = self._cachedMagicOperator
             else:
                 n_cells, _ = self._get_graph_ncells_k(graph_loc)
-                store = self.zw[magic_loc]
                 diff_op = coo_matrix(
                     (store["data"][:], (store["row"][:], store["col"][:])),
                     shape=(n_cells, n_cells),
                 )
                 if cache_operator:
                     self._cachedMagicOperator = diff_op
-                    self._cachedMagicOperatorLoc = magic_loc
+                    self._cachedMagicOperatorLoc = cached
                 else:
                     self._cachedMagicOperator = None
                     self._cachedMagicOperatorLoc = None
@@ -1843,179 +1986,33 @@ class GraphDataStore(BaseDataStore):
             )
             diff_op = calc_diff_operator(graph, t)
             shape = diff_op.data.shape
-            store = self.zw.create_group(magic_loc, overwrite=True)
-            for i, j in zip(["row", "col", "data"], ["uint32", "uint32", "float32"]):
-                zg = create_zarr_dataset(store, i, (1000000,), j, shape)
-                zg[:] = diff_op.__getattribute__(i)
-            self.zw[graph_loc].attrs["latest_magic"] = magic_loc
+            with new_result(stored_graph, f"magic_{t}", asked) as store:
+                for i, j in zip(
+                    ["row", "col", "data"], ["uint32", "uint32", "float32"]
+                ):
+                    zg = create_zarr_dataset(store, i, (1000000,), j, shape)
+                    zg[:] = diff_op.__getattribute__(i)
+            set_attrs(stored_graph, {"latest_magic": magic_loc})
             if cache_operator:
                 self._cachedMagicOperator = diff_op
-                self._cachedMagicOperatorLoc = magic_loc
+                self._cachedMagicOperatorLoc = (magic_loc, store.attrs.get("run"))
             else:
                 self._cachedMagicOperator = None
                 self._cachedMagicOperatorLoc = None
         return diff_op.dot(data)
 
-    def run_pseudotime_scoring(
+    def _graph_of_subset(
         self,
-        from_assay: Optional[str] = None,
-        cell_key: Optional[str] = None,
-        subset_cell_key: Optional[str] = None,
-        feat_key: Optional[str] = None,
-        n_singular_vals: int = 30,
-        source_sink_key: Optional[str] = None,
-        sources: Optional[List] = None,
-        sinks: Optional[List] = None,
-        ss_vec: Optional[np.ndarray] = None,
-        min_max_norm_ptime: bool = True,
-        random_seed: int = 4444,
-        label: str = "pseudotime",
-    ) -> None:
-        """
-        Calculate differentiation potential of cells. This function is a reimplementation of population balance
-        analysis (PBA) approach published in Weinreb et al. 2017, PNAS. This function computes the random walk
-        normalized Laplacian matrix of the reference graph, L_rw = I-A/D and then calculates a Moore-Penrose
-        pseudoinverse of L_rw.
-
-        Pseudotime is defined within one connected component of the graph. When the selected cells form several
-        components, only the largest one is scored and a warning reports the sizes. With equal sizes, the
-        component that holds the lowest cell index is scored. The other selected cells get NaN, like the cells
-        outside the selection, and the source and sink values are taken from the scored cells only.
-
-        The scores are saved in the cell metadata column `<assay>_<label>`, or `<assay>_<cell key>_<label>` when
-        the scored cells have a cell key other than 'I'. The number of scored cells is the number of values in
-        that column that are not NaN. `run_pseudotime_aggregation` needs at least twice its `window_size` of them.
-
-        Args:
-            from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
-            cell_key: Cell key. Should be same as the one that was used in the desired graph. (Default value: 'I')
-            subset_cell_key: Cell key for the subset of cells for which pseudotime scoring is to be performed.
-            feat_key: Feature key. Should be same as the one that was used in the desired graph. By default, the latest
-                        used feature for the given assay will be used.
-            n_singular_vals: Number of the smallest singular values to save. The value is reduced, with a warning,
-                             when fewer cells are scored than it needs.
-            source_sink_key: Name of a column from cell attributes table that shall be used for fetching source and
-                             sink groups. Usually this will a column containing cell cluster/group identities.
-            sources: A list of group/clusters ids from `source_sink_key` column to be treated as sources. Sources are
-                     usually progenitor/precursor or other actively dividing cell states.
-            sinks: A list of group/clusters ids from `source_sink_key` column to be treated as sinks. Sinks are usually
-                   more differentiated (or terminally differentiated) cell states.
-            ss_vec: A vector that contains source sink values for each cell. If not provided then, this vector is
-                    internally computed using the `sources` and `sinks` parameter. This vector should add up to 0 and
-                    should have negative values for source cells and positive values for sink cells. A vector
-                    that does not add up to 0 raises a ValueError.
-            min_max_norm_ptime: Whether to perform min-max normalization on the final pseudotime values so that values
-                                are in 0 to 1 range. (Default: True)
-            random_seed: A random seed for svds (Default: 4444)
-            label: label: Base label for pseudotime in the cell metadata column (Default value: 'pseudotime')
+        from_assay: str | None,
+        cell_key: str | None,
+        subset_cell_key: str | None,
+        feat_key: str | None,
+    ) -> tuple[str, str, csr_matrix]:
+        """Loads the symmetric graph of the cells that a trajectory is calculated for.
 
         Returns:
-
+            The assay, the cell key of the cells and their graph, whose rows are in the order of that key.
         """
-
-        from scipy.sparse.csgraph import connected_components
-        from scipy.sparse.linalg import svds
-
-        def inverse_degree(g):
-            d = np.ravel(g.sum(axis=1))
-            n = g.shape[0]
-            d[d != 0] = 1 / d[d != 0]
-            return csr_matrix((d, (range(n), range(n))), shape=[n, n])
-
-        def laplacian(g, inv_deg):
-            n = g.shape[0]
-            identity = csr_matrix((np.ones(n), (range(n), range(n))), shape=[n, n])
-            return identity - g.dot(inv_deg)
-
-        def largest_component(g):
-            n_components, component = connected_components(g, directed=False)
-            sizes = np.bincount(component, minlength=n_components)
-            if n_components <= 1:
-                return np.ones(g.shape[0], dtype=bool), sizes
-            # Of the components that share the largest size, keep the one that holds the lowest cell index
-            _, first_cell = np.unique(component, return_index=True)
-            largest = np.flatnonzero(sizes == sizes.max())
-            return component == largest[np.argmin(first_cell[largest])], sizes
-
-        def describe_sizes(sizes, limit=10):
-            counts = pd.Series(sizes).value_counts().sort_index(ascending=False)
-            parts = [
-                str(size) if n == 1 else f"{size} ({n} times)"
-                for size, n in counts.iloc[:limit].items()
-            ]
-            return ", ".join(parts) + (" and smaller" if len(counts) > limit else "")
-
-        def make_source_sink_vector(c, source, sink, cells):
-            ss = list(source) + list(sink)
-
-            r = np.zeros(c.shape[0])
-            r[c.isin(sink)] = 1
-            r[c.isin(source)] = -1
-
-            n = c.isin(ss).sum()
-            if n == 0:
-                raise ValueError(
-                    f"No source cell and no sink cell is among the {cells}. `sources` and `sinks` should name "
-                    f"values that these cells have in the `source_sink_key` column."
-                )
-            if n == r.shape[0]:
-                if r.sum() != 0:
-                    raise ValueError(
-                        f"Each of the {cells} is a source or a sink ({int((r == -1).sum())} sources and "
-                        f"{int((r == 1).sum())} sinks), so no unlabelled cell is left to balance the source "
-                        f"and sink vector. Leave some cells unlabelled, or use as many source cells as sink cells."
-                    )
-                return r
-            v = (0 - r.sum()) / (r.shape[0] - n)
-            r[~c.isin(ss)] = v
-            return r
-
-        def balance_tolerance(r):
-            return 1e-10 * max(1.0, float(np.abs(r).sum()))
-
-        def pseudo_inverse(lap, k, rseed, r):
-            random_state = np.random.RandomState(rseed)
-            # noinspection PyArgumentList
-            v0 = random_state.rand(lap.shape[0])
-            # TODO: add thread management here
-            logger.info(
-                "Calculating SVD of graph laplacian. This might take a while...",
-            )
-            u, s, vt = svds(lap, k=k, which="SM", v0=v0)
-            # Because the order of singular values is not guaranteed
-            idx = np.argsort(s)
-            # The Laplacian of connected cells has exactly one zero singular value, and that one is left out
-            # below. The decomposition can return it as large as 1e-8. A second value at the level of
-            # rounding error would be divided by, and a smallest value above zero means that the zero one
-            # was not found. Both would give meaningless scores.
-            rounding_error = (
-                max(lap.shape) * np.finfo(s.dtype).eps * max(1.0, float(s.max()))
-            )
-            if s[idx[0]] > max(1e-8, rounding_error):
-                raise ValueError(
-                    f"The smallest singular value of the graph Laplacian is {s[idx[0]]:.3g}, but a value near "
-                    f"zero was expected. The decomposition did not find the smallest singular values, so "
-                    f"pseudotime cannot be calculated. Try another value of `n_singular_vals`."
-                )
-            if np.any(s[idx[1:]] <= rounding_error):
-                raise ValueError(
-                    f"{int((s <= rounding_error).sum())} singular values of the graph Laplacian are near "
-                    f"zero, but exactly one was expected for connected cells. Pseudotime cannot be calculated "
-                    f"from this graph."
-                )
-            # Extracting the second smallest values
-            s = s[idx][1:].T
-            s = 1 / s
-            u = u[:, idx][:, 1:]
-            vt = vt[idx, :][1:, :].T
-            # Computing matmul in an iterative way to save memory
-            n = u.shape[0]
-            # TODO: Use numba for this part
-            ilap = np.zeros(n)
-            for i in tqdmbar(range(n), desc="Calculating pseudotime"):
-                ilap[i] = (vt * u[i, :] * s * r).sum()
-            return ilap
-
         from_assay, cell_key, feat_key = self._get_latest_keys(
             from_assay, cell_key, feat_key
         )
@@ -2036,116 +2033,127 @@ class GraphDataStore(BaseDataStore):
         )
         if cell_idx.shape[0] != cell_idx.sum():
             graph = graph[cell_idx][:, cell_idx]
+        return from_assay, subset_cell_key, graph
 
-        # Pseudotime is scored within one connected component: `scored` marks its cells among the selected ones
-        n_selected = graph.shape[0]
-        scored, component_sizes = largest_component(graph)
-        n_scored = int(scored.sum())
-        if n_scored == n_selected:
-            scored_cells = f"{n_scored} selected cells"
-        else:
-            scored_cells = f"{n_scored} cells in the largest connected component of the selected cells"
-            logger.warning(
-                f"The {n_selected} selected cells form {len(component_sizes)} connected components in the "
-                f"graph, with sizes: {describe_sizes(component_sizes)}. Pseudotime is scored on the largest "
-                f"component only. The other {n_selected - n_scored} selected cells get no pseudotime (NaN)."
-            )
-            graph = graph[scored][:, scored]
-        if n_scored < 4:
-            raise ValueError(
-                f"Pseudotime scoring needs at least 4 connected cells, but there are only {scored_cells}."
-            )
-        if n_singular_vals > n_scored - 1:
-            logger.warning(
-                f"Reducing `n_singular_vals` from {n_singular_vals} to {n_scored - 1}, because it has to be "
-                f"smaller than the number of scored cells ({n_scored})."
-            )
-            n_singular_vals = n_scored - 1
+    def run_pseudotime_scoring(
+        self,
+        from_assay: Optional[str] = None,
+        cell_key: Optional[str] = None,
+        subset_cell_key: Optional[str] = None,
+        feat_key: Optional[str] = None,
+        n_singular_vals: int | None = None,
+        source_sink_key: Optional[str] = None,
+        sources: Optional[List] = None,
+        sinks: Optional[List] = None,
+        ss_vec: Optional[np.ndarray] = None,
+        min_max_norm_ptime: bool = True,
+        random_seed: int | None = None,
+        label: str = "pseudotime",
+        method: Literal["untruncated", "truncated"] = "untruncated",
+    ) -> None:
+        """
+        Calculate differentiation potential of cells with the population balance analysis (PBA) approach published
+        in Weinreb et al. 2018, PNAS. The potential is the Moore-Penrose pseudoinverse of the random walk normalized
+        Laplacian matrix of the reference graph, L_rw = I-A/D, applied to a vector that marks source and sink cells.
+        Pseudotime rises from the sources to the sinks. The calculation is done by `compute_pseudotime` of CyteArc.
+
+        `method` sets how much of the pseudoinverse is used. The default, 'untruncated', solves for the potential
+        over all the singular values of the Laplacian. 'truncated' uses only the smallest ones, as many as
+        `n_singular_vals` asks for. It is slower on large graphs, and gives the scores of Scarf 0.36.0 and earlier.
+
+        Pseudotime is defined within one connected component of the graph. When the selected cells form several
+        components, only the largest one is scored and a warning reports the sizes. With equal sizes, the
+        component that holds the lowest cell index is scored. The other selected cells get NaN, like the cells
+        outside the selection, and the source and sink labels are balanced over the scored cells only. To score
+        another component, mark its cells in a cell metadata column and provide that column as `subset_cell_key`.
+
+        The scores are saved in the cell metadata column `<assay>_<label>`, or `<assay>_<cell key>_<label>` when
+        the scored cells have a cell key other than 'I'. The number of scored cells is the number of values in
+        that column that are not NaN. `run_pseudotime_aggregation` needs at least twice its `window_size` of them.
+
+        Args:
+            from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
+            cell_key: Cell key. Should be same as the one that was used in the desired graph. By default, the cell
+                      key of the latest graph of the assay is used.
+            subset_cell_key: Cell key for the subset of cells for which pseudotime scoring is to be performed.
+            feat_key: Feature key. Should be same as the one that was used in the desired graph. By default, the latest
+                        used feature for the given assay will be used.
+            n_singular_vals: Number of the smallest singular values to use, at least 2. Setting it needs
+                             method='truncated', which uses 30 if no value is provided. One of the values is always
+                             zero and is left out. The number is reduced, with a warning, when fewer cells are scored
+                             than it needs.
+            source_sink_key: Name of a column from cell attributes table that shall be used for fetching source and
+                             sink groups. Usually this will a column containing cell cluster/group identities.
+            sources: A list of group/clusters ids from `source_sink_key` column to be treated as sources. Sources are
+                     usually progenitor/precursor or other actively dividing cell states.
+            sinks: A list of group/clusters ids from `source_sink_key` column to be treated as sinks. Sinks are usually
+                   more differentiated (or terminally differentiated) cell states.
+            ss_vec: A vector that contains source sink values for each selected cell. If not provided then, this vector
+                    is internally computed using the `sources` and `sinks` parameter, and these are not used if it is
+                    provided. This vector should add up to 0 and should have negative values for source cells and
+                    positive values for sink cells. If it does not add up to 0 over the scored cells alone, they are
+                    scored with a warning.
+            min_max_norm_ptime: Whether to perform min-max normalization on the final pseudotime values so that values
+                                are in 0 to 1 range. (Default: True)
+            random_seed: A random seed for the decomposition. Setting it needs method='truncated', which uses 4444
+                         if no value is provided.
+            label: label: Base label for pseudotime in the cell metadata column (Default value: 'pseudotime')
+            method: Either 'untruncated' or 'truncated'. (Default value: 'untruncated')
+
+        Returns:
+
+        Raises:
+            ValueError: If no source, sink or `ss_vec` is provided, or if sources or sinks are provided without
+                        `source_sink_key`. If a label is both a source and a sink, or if no scored cell has it. If
+                        all scored cells are sources or sinks, in unequal numbers. If `ss_vec` does not add up to 0,
+                        or has the same value for all scored cells. If the graph was made from other cells than
+                        `cell_key` selects now. If the graph has negative weights, connects
+                        fewer than 4 of the selected cells, or joins parts of them only by links too weak for an
+                        accurate solution. If `n_singular_vals` is less than 2. If `n_singular_vals` or `random_seed`
+                        is provided without method='truncated'.
+
+        """
+
+        from cytearc.trajectory import compute_pseudotime
 
         if source_sink_key is None:
             if sources is not None or sinks is not None:
-                logger.warning(
-                    "Provide `sources` and `sinks` will not be used because `source_sink_key` has not been "
-                    "provided"
-                )
-        if ss_vec is None:
-            if source_sink_key is None:
-                logger.warning(
-                    "No source/sink info or custom source sink vector provided. The results might not be "
-                    "reflect true pseudotime."
-                )
-                ss_vec = np.ones(graph.shape[0])
-            else:
-                clusts = pd.Series(
-                    self.cells.fetch(source_sink_key, key=cell_key)[cell_idx][scored]
-                )
-                if sources is None:
-                    sources = []
-                else:
-                    if isinstance(sources, list) is False:
-                        raise ValueError(
-                            "ERROR: Parameter `sources` should be of 'list' type"
-                        )
-                if sinks is None:
-                    sinks = []
-                else:
-                    if isinstance(sinks, list) is False:
-                        raise ValueError(
-                            "ERROR: Parameter `sinks` should be of 'list' type"
-                        )
-                ss_vec = make_source_sink_vector(clusts, sources, sinks, scored_cells)
-        else:
-            if source_sink_key is not None:
-                logger.warning(
-                    "Sources/sinks from `source_sink_key` will not be because custom vector `ss_vec` is "
-                    "provided"
-                )
-            ss_vec = np.array(ss_vec, dtype=float).ravel()
-            if ss_vec.shape[0] != n_selected:
                 raise ValueError(
-                    f"ERROR: Size mismatch between `ss_vec` ({ss_vec.shape[0]}) and "
-                    f"graph ({n_selected})"
+                    "`sources` and `sinks` are values of the `source_sink_key` column. Provide `source_sink_key` "
+                    "with them."
                 )
-            if not np.isfinite(ss_vec).all():
+            if ss_vec is None:
                 raise ValueError(
-                    "`ss_vec` holds NaN or infinite values. Each selected cell needs a finite value: negative "
-                    "for a source, positive for a sink."
+                    "Pseudotime scoring needs source or sink cells. Provide `source_sink_key` with `sources`, "
+                    "`sinks` or both, or provide a custom vector `ss_vec`."
                 )
-            if abs(ss_vec.sum()) > balance_tolerance(ss_vec):
-                raise ValueError(
-                    f"The values in `ss_vec` should sum to zero, but they sum to {ss_vec.sum():.6g}. A "
-                    f"deviation of up to {balance_tolerance(ss_vec):.3g} is accepted for these values."
-                )
-            if n_scored != n_selected:
-                ss_vec = ss_vec[scored]
-                if abs(ss_vec.sum()) > balance_tolerance(ss_vec):
-                    logger.warning(
-                        f"The values of `ss_vec` for the {scored_cells} sum to {ss_vec.sum():.6g}, not to "
-                        f"zero. Scoring continues, because the pseudo-inverse centers the vector."
-                    )
-            if ss_vec.min() == ss_vec.max():
-                raise ValueError(
-                    f"`ss_vec` has the same value ({ss_vec[0]:.6g}) for each of the {scored_cells}, so it "
-                    f"marks no source and no sink among them."
-                )
+        elif ss_vec is not None:
+            logger.warning(
+                "Sources/sinks from `source_sink_key` will not be used because custom vector `ss_vec` is "
+                "provided"
+            )
+            source_sink_key = sources = sinks = None
 
-        ss_vec = ss_vec.reshape(-1, 1)
-
-        ptime = pseudo_inverse(
-            laplacian(graph, inverse_degree(graph)),
-            n_singular_vals,
-            random_seed,
-            ss_vec,
+        from_assay, subset_cell_key, graph = self._graph_of_subset(
+            from_assay, cell_key, subset_cell_key, feat_key
         )
-        if min_max_norm_ptime:
-            # noinspection PyArgumentList
-            ptime = ptime - ptime.min()
-            ptime = ptime / ptime.max()
-        if n_scored != n_selected:
-            scored_ptime = ptime
-            ptime = np.full(n_selected, np.nan)
-            ptime[scored] = scored_ptime
 
+        with cytearc_output():
+            ptime = compute_pseudotime(
+                graph,
+                method=method,
+                n_singular_vals=n_singular_vals,
+                source_sink=(
+                    None
+                    if source_sink_key is None
+                    else self.cells.fetch(source_sink_key, key=subset_cell_key)
+                ),
+                sources=sources,
+                sinks=sinks,
+                ss_vec=ss_vec,
+                min_max_norm_ptime=min_max_norm_ptime,
+                random_seed=random_seed,
+            )
         self.cells.insert(
             self._col_renamer(from_assay, subset_cell_key, label),
             ptime,
@@ -2153,6 +2161,116 @@ class GraphDataStore(BaseDataStore):
             overwrite=True,
         )
         return None
+
+    def run_fate_probabilities(
+        self,
+        from_assay: str | None = None,
+        cell_key: str | None = None,
+        subset_cell_key: str | None = None,
+        feat_key: str | None = None,
+        pseudotime_key: str | None = None,
+        source_sink_key: str | None = None,
+        sinks: list | None = None,
+        beta: float = 10.0,
+        label: str = "fate",
+    ) -> None:
+        """
+        Calculate for each cell the probabilities to end in each of several terminal groups of cells, the sinks.
+
+        A random walk starts in the cell and follows the edges of the graph until it meets a sink cell. Its steps
+        prefer later cells: an edge to a cell of lower pseudotime keeps 2 / (1 + exp(beta * d)) of its weight, where
+        d is the drop in pseudotime, rescaled to between 0 and 1 over the cells that get probabilities. The
+        calculation is done by `compute_fate_probabilities` of CyteArc.
+
+        The probabilities are saved in one cell metadata column for each sink, `<assay>_<label>__<sink>`, or
+        `<assay>_<cell key>_<label>__<sink>` when the cells have a cell key other than 'I'. Those of a cell add up to
+        1. Cells without a pseudotime, and cells that no sink is connected to in the graph, get NaN, and a warning
+        reports their numbers. All columns whose names agree up to the double underscore belong to one result. When
+        the method is run again they are all dropped and the new ones saved, and a message names those that don't
+        come back.
+
+        Args:
+            from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
+            cell_key: Cell key. Should be same as the one that was used in the desired graph. By default, the cell
+                      key of the latest graph of the assay is used.
+            subset_cell_key: Cell key for the subset of cells to calculate probabilities for. Should be same as the
+                             one that was used for the pseudotime.
+            feat_key: Feature key. Should be same as the one that was used in the desired graph. By default, the latest
+                        used feature for the given assay will be used.
+            pseudotime_key: Required parameter. Name of the column from cell attributes table that holds the
+                            pseudotime, such as 'RNA_pseudotime', which `run_pseudotime_scoring` saves.
+            source_sink_key: Required parameter. Name of the column from cell attributes table that holds the groups
+                             of cells. Usually this is a column of cell clusters.
+            sinks: Required parameter. A list of the groups from the `source_sink_key` column where the walk ends.
+                   Usually these are the terminally differentiated cell states.
+            beta: Strength of the preference for later cells. At 0, the walk ignores the pseudotime.
+                  (Default value: 10)
+            label: Base label for the columns. It must not hold '__' or end with '_'. A slash in the name of a sink
+                   is replaced by '_'. (Default value: 'fate')
+
+        Returns:
+
+        Raises:
+            TypeError: If `sinks` is not a list.
+            ValueError: If `pseudotime_key`, `source_sink_key` or `sinks` is not provided. If two sinks would be
+                        saved in the same column, where upper and lower case count as the same. If no cell with a
+                        pseudotime has one of the sinks, or if only some cells of a connected part of the graph have
+                        a pseudotime.
+            RuntimeError: If the probabilities cannot be calculated accurately, as with a very large `beta`.
+        """
+        from cytearc.trajectory import compute_fate_probabilities
+
+        for name, value in (
+            ("pseudotime_key", pseudotime_key),
+            ("source_sink_key", source_sink_key),
+            ("sinks", sinks),
+        ):
+            if value is None:
+                raise ValueError(
+                    f"ERROR: Please provide a value for parameter `{name}`"
+                )
+        if not isinstance(sinks, list):
+            raise TypeError(
+                f"`sinks` must be a list of groups from `source_sink_key`, not {sinks!r}"
+            )
+        label = column_name(label, "label")
+        if "__" in label or label.endswith("_"):
+            raise ValueError(
+                f"`label` must not hold '__' or end with '_', as {label!r} does: in the names of the columns, '__' "
+                f"separates the label from the sink"
+            )
+        from_assay, subset_cell_key, graph = self._graph_of_subset(
+            from_assay, cell_key, subset_cell_key, feat_key
+        )
+        prefix = self._col_renamer(from_assay, subset_cell_key, f"{label}__")
+        columns: list[str] = []
+        for sink in sinks:
+            column = f"{prefix}{sink}".replace("/", "_").replace("\\", "_")
+            # Stores on macOS and Windows keep names that differ in case only in one folder
+            if column.casefold() in map(str.casefold, columns):
+                raise ValueError(
+                    f"Two of the sinks would be saved in the column '{column}'. Rename one of these groups in "
+                    f"'{source_sink_key}', or leave one out: {sinks}"
+                )
+            columns.append(column)
+
+        with cytearc_output():
+            probabilities = compute_fate_probabilities(
+                graph,
+                pseudotime=self.cells.fetch(pseudotime_key, key=subset_cell_key),
+                sink_labels=self.cells.fetch(source_sink_key, key=subset_cell_key),
+                sinks=sinks,
+                beta=beta,
+            )
+        # Dropped first, so that a run that stops here leaves no columns of two results
+        former = [x for x in self.cells.columns if x.startswith(prefix)]
+        for column in former:
+            self.cells.drop(column)
+        for column, values in zip(columns, probabilities.T):
+            self.cells.insert(column, values, key=subset_cell_key, overwrite=True)
+        gone = [x for x in former if x not in columns]
+        if gone:
+            logger.info(f"Dropped the columns of the former result: {', '.join(gone)}")
 
     def integrate_assays(
         self,
@@ -2178,6 +2296,9 @@ class GraphDataStore(BaseDataStore):
         """
         from ..knn_utils import merge_graphs, wnn_integration
 
+        # It becomes a part of the columns that are made from the graph
+        label = column_name(label, "label")
+
         def load_pca_knn(assay_name):
             g = self.load_graph(
                 from_assay=assay_name,
@@ -2186,20 +2307,21 @@ class GraphDataStore(BaseDataStore):
                 symmetric=False,
                 upper_only=False,
             ).tocsr()
-            ao = self.make_graph(
-                from_assay=assay_name,
-                feat_key=self._get_latest_feat_key(assay_name),
-                return_ann_object=True,
-                update_keys=False,
+            normed, reduction, ann, _ = self._results_at(
+                self._get_latest_knn_loc(assay_name)
             )
-            if ao.loadings is None:
+            corrected = self._corrected_values(reduction, ann)
+            if corrected is not None:
+                # The values that the neighbours in the graph were found with
+                return g, corrected[:]
+            data = from_zarr(normed["data"], inline_array=True)
+            if "reduction" not in reduction:
                 logger.warning(
                     f"No dimension reduction was user for {assay_name} data. "
                     f"Memory consumption will be high."
                 )
-                return g, ao.data.compute()
-            else:
-                return g, ao.data.dot(ao.loadings).compute()
+                return g, data.compute()
+            return g, data.dot(reduction["reduction"][:]).compute()
 
         if method == "snn":
             merged_graph = []
@@ -2231,32 +2353,41 @@ class GraphDataStore(BaseDataStore):
                 f"Method {method} not supported, choose one of these: 'snn', 'wnn'"
             )
 
+        cells = {
+            digest(self.cells.active_index(self._get_latest_cell_key(x)))
+            for x in assays
+        }
+        if len(cells) > 1:
+            raise ValueError(
+                "ERROR: The latest graphs of the assays were made from different cells. Run `make_graph` "
+                "for each assay with cell keys that select the same cells"
+            )
+
         n_cells = merged_graph.shape[0]
         n_neighbors = int(merged_graph.size / n_cells)
 
         ig_loc = self._integratedGraphsLoc
         if ig_loc not in self.zw:
             self.zw.create_group(ig_loc)
-        if label in self.zw[ig_loc]:
-            del self.zw[f"{ig_loc}/{label}"]
-        store = self.zw.create_group(f"{ig_loc}/{label}")
-        store.attrs["n_cells"] = n_cells
-        store.attrs["n_neighbors"] = n_neighbors
-
-        zge = create_zarr_dataset(
-            store,
-            f"edges",
-            (chunk_size,),
-            (np.uint32, np.uint32),
-            (n_cells * n_neighbors, 2),
-        )
-        zgw = create_zarr_dataset(
-            store, f"weights", (chunk_size,), np.float64, (n_cells * n_neighbors)
-        )
-
-        zge[:, 0] = merged_graph.row
-        zge[:, 1] = merged_graph.col
-        zgw[:] = merged_graph.data
+        with new_result(self.zw[ig_loc], label, {"cells": cells.pop()}) as store:
+            set_attrs(store, {"n_cells": n_cells, "n_neighbors": n_neighbors})
+            zge = create_zarr_dataset(
+                store,
+                f"edges",
+                (chunk_size,),
+                (np.uint32, np.uint32),
+                (n_cells * n_neighbors, 2),
+            )
+            zgw = create_zarr_dataset(
+                store,
+                f"weights",
+                (chunk_size,),
+                np.float64,
+                (n_cells * n_neighbors),
+            )
+            zge[:, 0] = merged_graph.row
+            zge[:, 1] = merged_graph.col
+            zgw[:] = merged_graph.data
 
 
 def _require_working_pcst_fast() -> None:

@@ -10,12 +10,12 @@ from scipy.stats import rankdata
 
 from scarf.assay import Assay, RNAassay, norm_lib_size
 from scarf.marker_statistics import marker_statistics
-from scarf.utils import logger, tqdmbar
+from scarf.utils import logger, member_names, tqdmbar
 
 
 def read_prenormed_batches(store, cell_idx: np.ndarray, batch_size: int, desc: str):
     batch = {}
-    for i in tqdmbar(store.keys(), desc=desc):
+    for i in tqdmbar(member_names(store), desc=desc):
         batch[int(i)] = store[i][:][cell_idx]
         if len(batch) == batch_size:
             yield pd.DataFrame(batch)
@@ -269,7 +269,7 @@ def find_markers_by_rank(
 
         results = {x: [] for x in group_set}
         cell_idx = assay.cells.active_index(cell_key)
-        batch_iterator = tqdmbar(prenormed_store.keys(), desc="Finding markers")
+        batch_iterator = tqdmbar(member_names(prenormed_store), desc="Finding markers")
         temp = Parallel(n_jobs=n_threads)(
             delayed(prenormed_mean_rank_wrapper)(i) for i in batch_iterator
         )

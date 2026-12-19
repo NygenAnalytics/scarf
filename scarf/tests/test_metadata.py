@@ -6,16 +6,14 @@ from . import full_path, remove
 
 @pytest.fixture
 def dummy_metadata():
-    import zarr
     from ..metadata import MetaData
+    from ..utils import load_zarr
 
     fn = full_path("dummy_metadata.zarr")
     remove(fn)
-    g = zarr.open(fn)
+    g = load_zarr(fn, "w")
     data = np.array([1, 1, 1, 1, 0, 0, 1, 1, 1]).astype(bool)
-    g.create_dataset(
-        "I", data=data, chunks=(100000,), shape=len(data), dtype=data.dtype
-    )
+    g.create_array("I", data=data, chunks=(100000,))
     yield MetaData(g)
     remove(fn)
 

@@ -514,7 +514,7 @@ def test_run_unified_tsne_without_sgtsnepi_names_the_tsne_extra(
     assert "'sgtsnepi' package" in str(error.value)
     assert "pip install scarf[tsne]" in str(error.value)
     assert list(mapped_store.cells.columns) == columns_before
-    assert "unified_tSNE" not in mapped_store.z["RNA"].projections
+    assert "unified_tSNE" not in mapped_store.z["RNA"]["projections"]
 
 
 @needs_sgtsnepi
@@ -529,7 +529,7 @@ def test_run_unified_tsne_stores_reference_and_target_cells(mapped_store):
         "RNA_unified_tSNE1",
         "RNA_unified_tSNE2",
     }
-    stored = mapped_store.z["RNA"].projections["unified_tSNE"]
+    stored = mapped_store.z["RNA"]["projections"]["unified_tSNE"]
     assert stored.shape == (2 * N_CELLS, 2)
     assert stored.attrs["n_cells"] == [N_CELLS, N_CELLS]
     assert stored.attrs["target_names"] == ["selfmap"]
@@ -554,4 +554,4 @@ def test_run_unified_tsne_checks_its_settings_before_it_loads_the_graph(
     with pytest.raises(ValueError, match="early_iter must be an integer of at least 0"):
         mapped_store.run_unified_tsne(target_names=["selfmap"], early_iter=-1)
 
-    assert "unified_tSNE" not in mapped_store.z["RNA"].projections
+    assert "unified_tSNE" not in mapped_store.z["RNA"]["projections"]

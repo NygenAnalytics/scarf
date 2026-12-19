@@ -7,13 +7,14 @@ from typing import List, Iterable, Any, Dict, Tuple, Optional, Union
 import numpy as np
 import pandas as pd
 import polars as pl
-from zarr import hierarchy as z_hierarchy
+import zarr
 
 from .feat_utils import fit_lowess
-from .utils import logger
-from .writers import create_zarr_obj_array, read_zarr_obj_array
+from .utils import column_name as checked_column_name
+from .utils import group_members, logger, member_name
+from .writers import create_zarr_obj_array
 
-zarrGroup = z_hierarchy.Group
+zarrGroup = zarr.Group
 
 __all__ = ["MetaData"]
 
@@ -63,12 +64,18 @@ class MetaData:
         Returns:
 
         """
-        sizes = []
-        for i in zgrp.keys():
-            try:
-                sizes.append(zgrp[i].shape[0])
-            except Exception:
-                pass
+        sizes, groups = [], []
+        for name, node in group_members(zgrp):
+            if isinstance(node, zarr.Array):
+                sizes.append(node.shape[0])
+            else:
+                groups.append(name)
+        if groups:
+            logger.warning(
+                f"{zgrp.path} holds groups beside its columns, which are left out: {', '.join(groups)}. A column name "
+                f"with a slash makes one. Such a column can still be fetched by its whole name, and "
+                f"`drop('{groups[0]}')` deletes the group."
+            )
         if len(sizes) > 0:
             if len(set(sizes)) != 1:
                 raise ValueError(
@@ -80,6 +87,11 @@ class MetaData:
                 raise ValueError("Attempted to get size of empty zarr group")
             else:
                 return self.N
+
+    @staticmethod
+    def _names(zgrp: zarrGroup) -> List[str]:
+        """Returns the names of the columns in a location."""
+        return [x for x, node in group_members(zgrp) if isinstance(node, zarr.Array)]
 
     @staticmethod
     def _col_renamer(loc: str, col: str) -> str:
@@ -107,7 +119,7 @@ class MetaData:
             x: "primary" for x in reserved_cols
         }
         for loc, zgrp in self.locations.items():
-            for i in zgrp.keys():
+            for i in self._names(zgrp):
                 j = self._col_renamer(loc, i)
                 if j in col_map and j not in reserved_cols:
                     logger.warning(
@@ -116,6 +128,30 @@ class MetaData:
                     )
                 col_map[j] = (loc, i)
         return col_map
+
+    def _find(self, column: str) -> tuple[str, str] | None:
+        """Returns the location of `column` and its name there, or None when it does not exist.
+
+        A column of a location mounted later takes the place of a column of
+        the same name before it, as in `_column_map`. Only the groups that can
+        hold the column are looked into, which takes one read of metadata in
+        each, where listing a group reads the metadata of each of its columns.
+
+        Args:
+            column: Name of the column, with the prefix of its location.
+        """
+        column = member_name(column, "column")
+        for loc in reversed(self.locations):
+            prefix = f"{loc}_"
+            if loc == "primary":
+                name = column
+            elif column.startswith(prefix) and column.rstrip("/\\") != prefix:
+                name = column[len(prefix) :]
+            else:
+                continue
+            if name in self.locations[loc]:
+                return loc, name
+        return None
 
     def _get_loc(self, column: str) -> Tuple[str, str]:
         """
@@ -126,13 +162,12 @@ class MetaData:
         Returns:
 
         """
-        col_map = self._column_map()
-        if column not in col_map:
+        found = self._find(column)
+        if found is None:
             raise KeyError(f"{column} does not exist in the metadata columns.")
-        loc, col = col_map[column]
-        return loc, col
+        return found
 
-    def _get_array(self, column: str) -> z_hierarchy.Array:
+    def _get_array(self, column: str) -> zarr.Array:
         """
 
         Args:
@@ -144,7 +179,7 @@ class MetaData:
         loc, col = self._get_loc(column)
         return self.locations[loc][col]  # type: ignore
 
-    def get_dtype(self, column: str) -> type:
+    def get_dtype(self, column: str) -> np.dtype:
         """Returns the dtype for the given column.
 
         Args:
@@ -186,7 +221,7 @@ class MetaData:
             raise ValueError(
                 f"ERROR: The index size of the mount location ({size}) is not same as primary ({self.N})"
             )
-        new_cols = [self._col_renamer(identifier, x) for x in zgrp.keys()]
+        new_cols = [self._col_renamer(identifier, x) for x in self._names(zgrp)]
         cols = self.columns
         conflict_names = [x for x in new_cols if x in cols]
         if len(conflict_names) > 0:
@@ -231,7 +266,7 @@ class MetaData:
         Returns:
 
         """
-        return read_zarr_obj_array(self._get_array(column))
+        return self._get_array(column)[:]
 
     def active_index(self, key: str) -> np.ndarray:
         """
@@ -305,36 +340,49 @@ class MetaData:
 
         if isinstance(values, np.ndarray) is False:
             values = np.array(values)
+        n = values.shape[0]
+        if n == self.N:
+            return values
+        self._verify_bool(key)
+        k = self.fetch_all(key)
+        v_n = k.sum()
+        if n != v_n:
+            raise ValueError(
+                f"ERROR: `values`  are of incorrect length ({n}). "
+                f" Chosen key ({key}) has {v_n} active rows"
+            )
+
+        zero_chosen_here = False
         if auto_fill_disable is False:
             if values.dtype == bool:
                 fill_value = False
             elif np.issubdtype(values.dtype, np.integer):
                 try:
                     if np.isnan(fill_value):
-                        if min(values) > -1:
+                        if (values > -1).all():
                             fill_value = 0
+                            zero_chosen_here = True
                         else:
                             raise ValueError("`fill_value should be an integer value. ")
                 except TypeError:
                     raise ValueError("`fill_value should be an interger value. ")
 
-        n = values.shape[0]
-        if n == self.N:
-            return values
-        else:
-            self._verify_bool(key)
-            k = self.fetch_all(key)
-            v_n = k.sum()
-            if len(values) != v_n:
-                raise ValueError(
-                    f"ERROR: `values`  are of incorrect length ({n}). "
-                    f" Chosen key ({key}) has {v_n} active rows"
-                )
-            else:
-                a = np.empty(self.N, dtype=values.dtype)
-                a[k] = values
-                a[~k] = fill_value
-                return a
+        dtype = values.dtype
+        if zero_chosen_here and (values == 0).any():
+            # An unsigned type cannot hold -1
+            example = -1 if dtype.kind == "i" else np.iinfo(dtype).max
+            raise ValueError(
+                f"ERROR: `values` hold 0, which the rows that `{key}` leaves out would get too. "
+                f"Please provide a `fill_value` that marks them, such as {example}."
+            )
+        if dtype.kind in "US":
+            # Wide enough for the fill value, which would be cut to the width of `values`
+            fill = np.array([str(fill_value)]).astype(dtype.kind)
+            dtype = np.promote_types(dtype, fill.dtype)
+        a = np.empty(self.N, dtype=dtype)
+        a[k] = values
+        a[~k] = fill_value
+        return a
 
     def get_index_by(
         self, value_targets: List[Any], column: str, key: Optional[str] = None
@@ -405,9 +453,10 @@ class MetaData:
         """Insert a column into the table.
 
         Args:
-            column_name (str): Name of column to modify.
+            column_name (str): Name of column to modify. It must not hold a slash.
             values (np.array): Values the column should contain.
-            fill_value (Any = np.nan): Value to fill unassigned slots with.
+            fill_value (Any = np.nan): Value to fill unassigned slots with. By default, these are NaN, 'nan' in a
+                        column of text, False in a boolean one and 0 in one of integers, unless 0 is one of the values.
             key (str = 'I'):
             overwrite (bool = False): Should function overwrite column if it already exists?
             location (str = 'primary'):
@@ -416,12 +465,13 @@ class MetaData:
         Returns:
             None
         """
+        column_name = checked_column_name(column_name, "column_name")
         col = self._col_renamer(location, column_name)
         if col in ["I", "ids"] and force is False:
             raise ValueError(
                 f"ERROR: {col} is a protected column name in MetaData class."
             )
-        if col in self.columns and overwrite is False:
+        if overwrite is False and self._find(col) is not None:
             raise ValueError(
                 f"ERROR: {col} already exists. Please set `overwrite` to True to overwrite."
             )

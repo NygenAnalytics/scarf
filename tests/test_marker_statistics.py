@@ -19,6 +19,7 @@ from scarf.marker_statistics import (
     STATISTICS,
     marker_statistics,
 )
+from tests.recording_store import RecordingStore
 
 KERNEL_NAMES = (
     "nonzeros_by_feature",
@@ -242,23 +243,11 @@ def test_a_row_chunk_wider_than_16_bits_keeps_its_rows():
     assert_statistics_equal(actual, expected)
 
 
-class CountingStore(dict):
-    """A store in memory that counts how often each key is read."""
-
-    def __init__(self):
-        super().__init__()
-        self.reads = Counter()
-
-    def __getitem__(self, key):
-        self.reads[key] += 1
-        return super().__getitem__(key)
-
-
 def test_each_stored_chunk_is_read_once_and_only_when_selected():
     x, groups = example_counts()
-    store = CountingStore()
-    counts = zarr.create(
-        shape=x.shape, chunks=(32, 8), dtype=x.dtype, store=store, fill_value=0
+    store = RecordingStore()
+    counts = zarr.create_array(
+        store, shape=x.shape, chunks=(32, 8), dtype=x.dtype, fill_value=0, zarr_format=2
     )
     counts[:] = x
     cell_idx, feat_idx = cell_subset(x.shape[0]), feature_subset(x.shape[1])
@@ -267,7 +256,9 @@ def test_each_stored_chunk_is_read_once_and_only_when_selected():
     actual, expected = statistics_of(x, groups, cell_idx, feat_idx, counts=counts)
 
     assert_statistics_equal(actual, expected)
-    chunk_reads = {k: n for k, n in store.reads.items() if not k.startswith(".")}
+    chunk_reads = {
+        k: n for k, n in Counter(store.reads).items() if not k.startswith(".")
+    }
     # The second row chunk and the third column chunk hold nothing selected.
     assert set(chunk_reads) == {
         f"{row}.{col}" for row in (0, 2, 3, 4) for col in (0, 1, 3)

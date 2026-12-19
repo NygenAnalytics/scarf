@@ -15,6 +15,7 @@ import scipy.sparse as sp
 import zarr
 
 import scarf
+from scarf.utils import load_zarr
 from scarf.writers import create_zarr_count_assay
 
 N_CELLS = 12
@@ -39,7 +40,7 @@ def feature_table(path, assay="RNA"):
 def store_duplicate_ids(path, ids, assay="RNA"):
     """Writes ids that repeat into a store, as 0.32.5 stored them at import."""
     features = zarr.open(str(path), mode="r+")[f"{assay}/featureData"]
-    features.create_dataset("ids", data=np.array(ids), overwrite=True)
+    features.create_array("ids", data=np.array(ids), overwrite=True)
     assert features["ids"][:].tolist() == ids
 
 
@@ -59,7 +60,7 @@ STORED_AS_BEFORE = {
     ("ids", "dtype"), STORED_AS_BEFORE.values(), ids=STORED_AS_BEFORE
 )
 def test_unique_ids_are_stored_as_before(tmp_path, scarf_warnings, ids, dtype):
-    root = zarr.open(str(tmp_path / "assay.zarr"), mode="w")
+    root = load_zarr(str(tmp_path / "assay.zarr"), "w")
 
     create_zarr_count_assay(root, "RNA", None, CHUNKS, N_CELLS, ids, ["a", "b", "c"])
 
@@ -73,7 +74,7 @@ def test_unique_ids_are_stored_as_before(tmp_path, scarf_warnings, ids, dtype):
 
 
 def test_repeated_ids_are_stored_unique_and_names_are_kept(tmp_path, scarf_warnings):
-    root = zarr.open(str(tmp_path / "assay.zarr"), mode="w")
+    root = load_zarr(str(tmp_path / "assay.zarr"), "w")
     ids = ["ENSG1", "ENSG2", "ENSG1", "ENSG3", "ENSG1"]
     names = ["Actb", "Gapdh", "Actb", "Lyz2", "Actb"]
 
@@ -116,7 +117,7 @@ def test_h5ad_import_makes_repeated_ids_unique(
     assert features["names"][:].tolist() == ["Actb", "Gapdh", "Actb2", "Lyz2"]
     np.testing.assert_array_equal(store["RNA/counts"][:], x)
     assert len(renamed(scarf_warnings)) == 1
-    ds = load_datastore(store.store.path)
+    ds = load_datastore(str(store.store.root))
     assert ds.RNA.feats.fetch_all("ids").tolist() == [
         "ENSG1",
         "ENSG2",

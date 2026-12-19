@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 from .assay import Assay
+from .stored_results import made_from
 from .utils import controlled_compute, logger, tqdmbar
 
 __all__ = ["align_features"]
@@ -102,16 +103,17 @@ def align_features(
     )
     logger.info(f"{(t_idx == -1).sum()} features missing in target data")
     normed_loc = f"normed__{source_cell_key}__{source_feat_key}"
-    norm_params = source_assay.z[normed_loc].attrs["subset_params"]
+    known = made_from(source_assay.z[normed_loc])
+    norm_params = {x: known[x] for x in ("log_transform", "renormalize_subset")}
     sorted_t_idx = np.array(sorted(t_idx[t_idx != -1]))
 
     normed_data = target_assay.normed(
         target_assay.cells.active_index(target_cell_key), sorted_t_idx, **norm_params
     )
-    loc = f"{target_assay.z.name}/normed__{target_cell_key}__{target_feat_key}/data"
+    loc = f"{target_assay.z.path}/normed__{target_cell_key}__{target_feat_key}/data"
 
     og = create_zarr_dataset(
-        target_assay.z["/"], loc, (1000,), "float64", (normed_data.shape[0], len(t_idx))
+        target_assay.root, loc, (1000,), "float64", (normed_data.shape[0], len(t_idx))
     )
     pos_start, pos_end = 0, 0
     unsorter_idx = np.argsort(np.argsort(t_idx[t_idx != -1]))

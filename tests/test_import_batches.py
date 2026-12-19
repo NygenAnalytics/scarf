@@ -16,23 +16,8 @@ import zarr
 
 import scarf
 from scarf import writers
-
-
-class RecordingStore(zarr.storage.KVStore):
-    """An in-memory store that records every read and write of a key."""
-
-    def __init__(self):
-        super().__init__({})
-        self.reads = []
-        self.writes = []
-
-    def __getitem__(self, key):
-        self.reads.append(key)
-        return super().__getitem__(key)
-
-    def __setitem__(self, key, value):
-        self.writes.append(key)
-        super().__setitem__(key, value)
+from scarf.utils import load_zarr
+from tests.recording_store import RecordingStore
 
 
 def chunk_requests(keys, array_path="RNA/counts"):
@@ -45,33 +30,33 @@ def chunk_requests(keys, array_path="RNA/counts"):
 def stored_chunks(store, array_path="RNA/counts"):
     """Returns the decoded values of every stored chunk, padding included."""
     array = zarr.open_array(store=store, path=array_path, mode="r")
+    (compressor,) = array.compressors
     prefix = array_path + "/"
     chunks = {}
-    for key in list(store.keys()):
+    for key in store.stored_keys():
         name = key[len(prefix) :]
         if key.startswith(prefix) and not name.startswith("."):
-            raw = array.compressor.decode(zarr.storage.KVStore.__getitem__(store, key))
+            raw = compressor.decode(store.stored_bytes(key))
             chunks[name] = np.frombuffer(raw, dtype=array.dtype).reshape(array.chunks)
     return chunks
 
 
-def expected_chunks(x, chunk_shape, stored=None):
-    """Builds the chunks that hold `x`: zeros beyond the matrix, and no chunk without a stored entry.
+def expected_chunks(x, chunk_shape):
+    """Builds the chunks that hold `x`: zeros beyond the matrix, and no chunk of zeros only.
+
+    Zarr 3 does not store a chunk whose values all equal the fill value, zero,
+    even one that holds a stored zero. Such a chunk reads as zeros.
 
     Args:
         x: The dense matrix.
         chunk_shape: Rows and columns of a chunk.
-        stored: Boolean matrix of the entries that the source stores. By
-            default, the entries of `x` that are not zero.
     """
-    if stored is None:
-        stored = x != 0
     rows, cols = chunk_shape
     chunks = {}
     for i in range(0, x.shape[0], rows):
         for j in range(0, x.shape[1], cols):
-            if stored[i : i + rows, j : j + cols].any():
-                block = x[i : i + rows, j : j + cols]
+            block = x[i : i + rows, j : j + cols]
+            if block.any():
                 chunk = np.zeros(chunk_shape, dtype=x.dtype)
                 chunk[: block.shape[0], : block.shape[1]] = block
                 chunks[f"{i // rows}.{j // cols}"] = chunk
@@ -238,9 +223,12 @@ def test_default_import_writes_each_chunk_once_and_reads_none(import_counts):
     assert_same_chunks(stored_chunks(store), expected_chunks(x, (4, 4)))
 
 
-def test_default_import_reads_only_chunks_that_reach_past_the_matrix(import_counts):
+def test_default_import_reads_no_chunk_where_chunks_reach_past_the_matrix(
+    import_counts,
+):
     # 10 x 7 in chunks of 4 x 3: the last row and the last column of chunks
-    # are not full, and zarr reads such a chunk before it writes it.
+    # are not full. Zarr writes them without reading them first, as the batch
+    # covers their part of the matrix.
     x = make_counts(10, 7, seed=1)
     x[:4, -4:] = 1
 
@@ -250,13 +238,7 @@ def test_default_import_reads_only_chunks_that_reach_past_the_matrix(import_coun
     assert sorted(chunk_requests(store.writes)) == [
         f"{i}.{j}" for i in range(3) for j in range(3)
     ]
-    assert chunk_requests(store.reads) == {
-        "0.2": 1,
-        "1.2": 1,
-        "2.0": 1,
-        "2.1": 1,
-        "2.2": 1,
-    }
+    assert chunk_requests(store.reads) == {}
     assert_same_chunks(stored_chunks(store), expected_chunks(x, (4, 3)))
 
 
@@ -299,7 +281,7 @@ def test_a_batch_of_several_row_chunks_is_written_without_reads(tmp_path):
     assert_same_chunks(stored_chunks(store), expected_chunks(x, (2, 4)))
 
 
-def test_chunk_with_only_a_stored_zero_is_written_by_every_batch_size(tmp_path):
+def test_chunk_with_only_a_stored_zero_reads_as_zeros_with_every_batch_size(tmp_path):
     x = make_counts(8, 8, seed=3)
     matrix = sp.csr_matrix(x)
     # A stored zero in the corner that holds no other entry
@@ -311,8 +293,6 @@ def test_chunk_with_only_a_stored_zero_is_written_by_every_batch_size(tmp_path):
         shape=x.shape,
     )
     assert matrix.nnz == np.count_nonzero(x) + 1
-    stored = x != 0
-    stored[0, 7] = True
 
     found = []
     for batch_size in (None, 3):
@@ -326,17 +306,18 @@ def test_chunk_with_only_a_stored_zero_is_written_by_every_batch_size(tmp_path):
         )
         dump(writer, batch_size)
         found.append(stored_chunks(store))
+        array = zarr.open_array(store=store, path="RNA/counts", mode="r")
+        np.testing.assert_array_equal(array[:], x)
 
-    assert "0.1" in found[0]
-    assert not found[0]["0.1"].any()
+    # The chunk of the stored zero holds zeros only, which Zarr 3 does not store
+    assert "0.1" not in found[0]
     for chunks in found:
-        assert_same_chunks(chunks, expected_chunks(x, (4, 4), stored))
+        assert_same_chunks(chunks, expected_chunks(x, (4, 4)))
 
 
 def test_nabo_import_writes_one_row_chunk_per_batch(tmp_path):
     # 23 cells in chunks of 6 rows: the batches of 500 cells that were the
-    # default cover all cells at once, so a batch of 6 is told apart by the
-    # number of requests it takes to write the 4 chunks.
+    # default cover all cells at once, so the batch sizes are recorded.
     x = make_counts(23, 5, seed=4).astype(np.int64)
     write_nabo_h5(tmp_path / "nabo.h5", x)
     store = RecordingStore()
@@ -356,15 +337,15 @@ def test_nabo_import_writes_one_row_chunk_per_batch(tmp_path):
 
     assert batches == [6]
     assert chunk_requests(store.writes) == {"0.0": 1, "1.0": 1, "2.0": 1, "3.0": 1}
-    # Only the last chunk, which reaches past the 23 cells, is read first
-    assert chunk_requests(store.reads) == {"3.0": 1}
+    # No chunk is read first, also the last one, which reaches past the 23 cells
+    assert chunk_requests(store.reads) == {}
     array = zarr.open_array(store=store, path="RNA/counts", mode="r")
     np.testing.assert_array_equal(array[:], x)
 
 
 def new_counts_array(shape, chunks, dtype=np.uint32):
     store = RecordingStore()
-    root = zarr.group(store)
+    root = load_zarr(store, "a")
     array = writers.create_zarr_dataset(root, "RNA/counts", chunks, dtype, shape)
     return store, array
 
@@ -390,7 +371,7 @@ def test_repeated_coordinates_are_stored_as_a_write_by_coordinates_stores_them(s
     by_chunks_store, by_chunks = new_counts_array((12, 9), (4, 2))
     writers.write_cell_batch(by_chunks, 4, 4, rows, cols, values)
 
-    assert chunk_requests(by_chunks_store.reads) == {"1.4": 1}
+    assert chunk_requests(by_chunks_store.reads) == {}
     assert_same_chunks(
         stored_chunks(by_chunks_store), stored_chunks(by_coordinates_store)
     )
@@ -506,3 +487,23 @@ def test_values_are_cast_to_the_dtype_of_the_array_as_a_write_by_coordinates_cas
     assert array.dtype == np.uint8
     np.testing.assert_array_equal(array[:], reference[:])
     assert array[:][rows, cols].tolist() == [1, 2, 200]
+
+
+def test_more_cells_than_the_file_declares_are_reported(tmp_path):
+    # Zarr 2 refused rows past the end of an array, and Zarr 3 leaves them out,
+    # so the count of the cells after the import is what reports them.
+    x = make_counts(23, 5, seed=4).astype(np.int64)
+    write_nabo_h5(tmp_path / "nabo.h5", x)
+    reader = scarf.NaboH5Reader(str(tmp_path / "nabo.h5"))
+    try:
+        writer = scarf.NaboH5ToZarr(reader, RecordingStore(), chunk_size=(6, 5))
+
+        def consume(batch_size, original=reader.consume):
+            yield from original(batch_size)
+            yield x[:2]
+
+        reader.consume = consume
+        with pytest.raises(AssertionError, match="bug in NaboH5ToZarr"):
+            writer.dump()
+    finally:
+        reader.h5.close()

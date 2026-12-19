@@ -440,7 +440,8 @@ def plot_heatmap(
 def _scatter_fix_type(v: pd.Series, ints_as_cats: bool) -> pd.Series:
     vt = v.dtype
     if v.nunique() == 1:
-        return pd.Series(np.ones(len(v)), index=v.index).astype(np.float64)
+        # A cell without a value stays without one
+        return pd.Series(np.ones(len(v)), index=v.index).where(v.notna())
     if vt in [np.bool_]:
         # converting first to int to handle bool
         return v.astype(np.int_).astype("category")
@@ -780,9 +781,10 @@ def plot_scatter(
             if v.nunique() == 1:
                 df["c"] = [default_color for _ in v]
             else:
-                v = v.copy().fillna(0)
                 mmv = (v - v.min()) / (v.max() - v.min())
                 df["c"] = [to_hex(col_map(x)) for x in mmv]
+            # Cells without a value
+            df.loc[v.isna(), "c"] = to_hex("lightgrey")
         if "s" not in df:
             df["s"] = [point_size for _ in df.index]
         scatter_kwargs = _handle_scatter_kwargs(sk=scatter_kwargs)

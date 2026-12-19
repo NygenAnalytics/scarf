@@ -3,10 +3,11 @@
 The statistics must equal, bit for bit, those computed from one block per
 stored chunk, which is how every release before read the counts. The tests
 compute both from the same store and compare the stored bytes, and count the
-requests that reach the store.
+reads of each stored chunk.
 """
 
 import itertools
+from collections import Counter
 
 import dask.array as da
 import numpy as np
@@ -15,37 +16,16 @@ import zarr
 
 import scarf
 import scarf.assay
+from scarf.utils import load_zarr
 from scarf.writers import create_cell_data, create_zarr_count_assay
+from tests.recording_store import RecordingStore
 
 
-class RecordingStore(zarr.storage.KVStore):
-    """An in-memory store that records the keys of every batched read."""
-
-    def __init__(self):
-        super().__init__({})
-        self.requests = []
-
-    def getitems(self, keys, **kwargs):
-        keys = list(keys)
-        self.requests.append(keys)
-        return super().getitems(keys, **kwargs)
-
-    def copy(self):
-        other = RecordingStore()
-        other._mutable_mapping.update(self._mutable_mapping)
-        return other
-
-
-def chunk_requests(store, array_path="RNA/counts"):
-    """Returns the chunk names of each request for chunks of an array."""
+def chunk_reads(store, array_path="RNA/counts"):
+    """Counts the reads of each chunk of an array, such as `2.0`."""
     prefix = array_path + "/"
-    requests = []
-    for keys in store.requests:
-        names = [x[len(prefix) :] for x in keys if x.startswith(prefix)]
-        names = [x for x in names if not x.startswith(".")]
-        if names:
-            requests.append(names)
-    return requests
+    names = [x[len(prefix) :] for x in store.reads if x.startswith(prefix)]
+    return Counter(x for x in names if not x.startswith("."))
 
 
 def make_counts(rng, n_cells, n_features, dtype):
@@ -89,7 +69,7 @@ def gene_names(n_features):
 
 def write_store(x, chunks):
     store = RecordingStore()
-    root = zarr.group(store)
+    root = load_zarr(store, "w")
     ids = np.array([f"cell{i}" for i in range(x.shape[0])])
     create_cell_data(root, None, ids, ids)
     counts = create_zarr_count_assay(
@@ -103,7 +83,7 @@ def write_store(x, chunks):
         dtype=str(x.dtype),
     )
     counts[:] = x
-    store.requests.clear()
+    store.reads.clear()
     return store
 
 
@@ -121,7 +101,7 @@ def open_store(store, min_cells=3):
 
 def stored_bytes(store):
     """Returns dtype, shape and bytes of every array that the statistics write."""
-    root = zarr.group(store)
+    root = load_zarr(store, "r")
     arrays = {}
 
     def visit(name, node):
@@ -129,7 +109,8 @@ def stored_bytes(store):
             values = node[:]
             arrays[name] = (str(node.dtype), node.shape, node.chunks, values.tobytes())
 
-    root.visititems(visit)
+    for name, node in root.members(max_depth=None):
+        visit(name, node)
     return arrays
 
 
@@ -266,24 +247,16 @@ def test_a_stored_chunk_larger_than_a_block_is_read_as_before(monkeypatch):
     assert ds.RNA._wide_raw_data(np.arange(31)) is ds.RNA.rawData
 
 
-def test_opening_a_store_reads_several_chunks_with_one_request(monkeypatch):
+def test_opening_a_store_reads_each_chunk_once_in_blocks_of_several(monkeypatch):
     x = make_counts(np.random.default_rng(1), 23, 31, np.uint32)
     store = write_store(x, (5, 4))
     monkeypatch.setattr(scarf.assay, "STATISTICS_BLOCK_BYTES", 250)
 
-    open_store(store)
+    ds = open_store(store)
 
-    requests = chunk_requests(store)
+    assert chunk_reads(store) == {f"{i}.{j}": 1 for i in range(5) for j in range(8)}
     # 5 row chunks, and blocks of 3, 3 and 2 column chunks
-    assert sorted(len(x) for x in requests) == [2] * 5 + [3] * 10
-    assert sorted(x for names in requests for x in names) == sorted(
-        f"{i}.{j}" for i in range(5) for j in range(8)
-    )
-    for names in requests:
-        rows = {x.split(".")[0] for x in names}
-        cols = sorted(int(x.split(".")[1]) for x in names)
-        assert len(rows) == 1
-        assert cols == list(range(cols[0], cols[0] + len(cols)))
+    assert ds.RNA._wide_raw_data().chunks == ((5, 5, 5, 5, 3), (12, 12, 7))
 
 
 def test_feature_statistics_read_only_the_chunks_of_valid_features(monkeypatch):
@@ -296,16 +269,16 @@ def test_feature_statistics_read_only_the_chunks_of_valid_features(monkeypatch):
     ds = open_store(store, min_cells=0)
     valid = ds.RNA.feats.fetch_all("I")
     assert not valid[8:16].any()
-    store.requests.clear()
+    store.reads.clear()
 
     ds.RNA.set_feature_stats("I")
 
-    read = sorted(x for names in chunk_requests(store) for x in names)
-    with_valid_feature = sorted(
-        f"{i}.{j}" for i in range(5) for j in range(8) if valid[j * 4 : j * 4 + 4].any()
-    )
-    assert read == with_valid_feature
-    assert len(chunk_requests(store)) < len(read)
+    assert chunk_reads(store) == {
+        f"{i}.{j}": 1
+        for i in range(5)
+        for j in range(8)
+        if valid[j * 4 : j * 4 + 4].any()
+    }
 
 
 @pytest.mark.parametrize(
@@ -355,8 +328,9 @@ def test_single_selected_feature_of_a_chunk_is_summed_as_in_a_stored_chunk():
     # Values whose sum depends on the order of the additions
     rng = np.random.default_rng(3)
     x = rng.random((200, 10)) * 10.0 ** rng.integers(-6, 6, size=(200, 10))
-    store = RecordingStore()
-    array = zarr.create(shape=x.shape, chunks=(200, 2), dtype="f8", store=store)
+    array = zarr.create_array(
+        RecordingStore(), shape=x.shape, chunks=(200, 2), dtype="f8", zarr_format=2
+    )
     array[:] = x
     # Five stored chunks: the third holds one selected column, the others two
     feat_idx = np.array([0, 1, 2, 3, 5, 6, 7, 8, 9])

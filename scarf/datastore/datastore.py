@@ -2,12 +2,29 @@ from typing import Iterable, List, Literal, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
+import zarr
 from dask import array as daskarr
-from loguru import logger
 
 from ..assay import Assay, ATACassay, RNAassay
 from ..feat_utils import hto_demux
-from ..utils import ZARRLOC, controlled_compute, tqdmbar
+from ..stored_results import (
+    digest,
+    latest_result,
+    made_from,
+    new_result,
+    reusable_result,
+)
+from ..utils import (
+    ZARRLOC,
+    column_name,
+    controlled_compute,
+    group_members,
+    logger,
+    member_name,
+    member_names,
+    set_attrs,
+    tqdmbar,
+)
 from ..writers import create_zarr_dataset, create_zarr_obj_array
 from .mapping_datastore import MappingDatastore
 
@@ -26,26 +43,29 @@ class DataStore(MappingDatastore):
     Args:
         zarr_loc: Path to Zarr file created using one of writer functions of Scarf.
         assay_types: A dictionary with keys as assay names present in the Zarr file and values as either one of:
-                     'RNA', 'ADT', 'ATAC' or 'GeneActivity'.
+                     'RNA', 'ADT', 'ATAC' or 'GeneActivity'. The Zarr file keeps them for the next time, unless
+                     `zarr_mode` is 'r'.
         default_assay: Name of assay that should be considered as default. It is mandatory to provide this value
-                       when DataStore loads a Zarr file for the first time.
+                       when DataStore loads a Zarr file for the first time. The Zarr file keeps it for the next time,
+                       unless `zarr_mode` is 'r'.
         min_features_per_cell: Minimum number of non-zero features in a cell. If lower than this then the cell
-                               will be filtered out.
+                               will be filtered out. With `zarr_mode` 'r' the cells stay as the Zarr file has them.
         min_cells_per_feature: Minimum number of cells where a feature has a non-zero value. Genes with values
                                less than this will be filtered out.
         mito_pattern: Regex pattern to capture mitochondrial genes. The pattern is matched from the start of each
                       gene name and ignores case. With None (the default), the percentMito values and the pattern
                       saved in the Zarr file are kept, and a file without them uses '^MT-', which matches human
                       'MT-' and mouse 'mt-' genes. A pattern that differs from the saved one recomputes the
-                      values. An empty string skips the calculation.
+                      values, which needs `zarr_mode` 'r+'. An empty string skips the calculation.
         ribo_pattern: Regex pattern to capture ribosomal genes. It is handled like `mito_pattern` and saved as
                       percentRibo. A file without saved values uses 'RPS|RPL|MRPS|MRPL'.
         nthreads: Number of maximum threads to use in all multi-threaded functions
-        zarr_mode: For read-write mode use r+' or for read-only use 'r'. (Default value: 'r+')
+        zarr_mode: For read-write mode use 'r+' or for read-only use 'r'. Opening with 'r' never changes the Zarr
+                   file. A file that Scarf has not opened before needs 'r+' once, to save the statistics of its cells
+                   and features. (Default value: 'r+')
         workspace: Workspace for the data
-        synchronizer: Used as `synchronizer` parameter when opening the Zarr file. Please refer to this page for
-                      more details: https://zarr.readthedocs.io/en/stable/api/sync.html. By default
-                      ThreadSynchronizer will be used.
+        synchronizer: Must be None. Zarr 3 has no synchronizers, and every write that Scarf makes to a chunk
+                      comes from one thread.
     """
 
     def __init__(
@@ -155,7 +175,7 @@ class DataStore(MappingDatastore):
         This is a wrapper function for `filer_cells` and determines the threshold values to be used for each column.
         For each cell metadata column, the function models a normal distribution using the median value and standard
         deviation of the column and then determines the point estimates of values at `min_p` and `max_p`
-        fraction of densities.
+        fraction of densities. A column that has the same value for all cells filters nothing.
 
         Args:
             attrs: Column names to be used for filtering.
@@ -184,6 +204,12 @@ class DataStore(MappingDatastore):
                 )
                 continue
             a = self.cells.fetch_all(i)
+            if not a.max() > a.min():
+                # The limits would be NaN, which leaves out all cells
+                logger.warning(
+                    f"{i} has the same value for all cells or holds NaN. Will ignore {i} for filtering"
+                )
+                continue
             dist = norm(np.median(a), np.std(a))
             self.filter_cells(
                 attrs=[i], lows=[dist.ppf(min_p)], highs=[dist.ppf(max_p)]
@@ -209,8 +235,7 @@ class DataStore(MappingDatastore):
     ) -> None:
         if from_assay is None:
             from_assay = "HTO"
-        if cell_key is None:
-            cell_key = self._get_latest_cell_key(from_assay)
+        from_assay, cell_key, _ = self._get_latest_keys(from_assay, cell_key, "I")
         assay = self._get_assay(from_assay)
         counts = controlled_compute(
             assay.rawData[self.cells.fetch_all(cell_key)], self.nthreads
@@ -292,6 +317,10 @@ class DataStore(MappingDatastore):
             raise TypeError(
                 f"ERROR: This method of feature selection can only be applied to RNAassay type of assay. "
                 f"The provided assay is {type(assay)} type"
+            )
+        if not self.cells.fetch_all(cell_key).any():
+            raise ValueError(
+                f"ERROR: No cells are selected, as `{cell_key}` is False for all cells"
             )
         if min_cells is None:
             min_cells = int(0.01 * self.cells.N)
@@ -408,6 +437,18 @@ class DataStore(MappingDatastore):
             n_threads = self.nthreads
         assay = self._get_assay(from_assay)
 
+        if not skip_save:
+            # The markers of a group are saved under its label
+            labels = self.cells.fetch(group_key, key=cell_key)
+            unnamed = [x for x in pd.unique(labels) if not str(x).strip("/\\")]
+            if unnamed:
+                n_unnamed = int(np.isin(labels, unnamed).sum())
+                raise ValueError(
+                    f"{n_unnamed} of the {len(labels)} cells of cell key '{cell_key}' have an empty label, or one "
+                    f"of slashes only, in column '{group_key}'. Give these cells a label, or leave them out with "
+                    f"another `cell_key`."
+                )
+
         slot_name = f"{cell_key}__{group_key}"
         z = self.zw[assay.name]
         if "markers" not in z:
@@ -430,7 +471,7 @@ class DataStore(MappingDatastore):
             return markers
         else:
             for i in markers:
-                g = group.create_group(i)
+                g = group.create_group(member_name(str(i), "group id"))
                 vals = markers[i]
                 if len(vals) != 0:
                     for j in vals.columns:
@@ -457,7 +498,9 @@ class DataStore(MappingDatastore):
             from_assay: Name of the assay to be used. If no value is provided then the default assay will be used.
             cell_key: To run the test on specific subset of cells, provide the name of a boolean column in
                         the cell metadata table. (Default value: 'I')
-            feat_key:
+            feat_key: To test only a subset of features, provide the name of a boolean column in the feature
+                      metadata table, such as 'I__hvgs'. The other features get NaN as r and p value.
+                      (Default value: 'I')
             pseudotime_key: Required parameter. This has to be a column name from cell metadata table. This column
                             contains values for pseudotime ordering of the cells. Cells without a value (NaN)
                             are left out of the test.
@@ -494,11 +537,13 @@ class DataStore(MappingDatastore):
         assay.feats.insert(
             f"{cell_key}__{pseudotime_key}__r",
             np.array(markers["r_value"].values),
+            key=feat_key,
             overwrite=True,
         )
         assay.feats.insert(
             f"{cell_key}__{pseudotime_key}__p",
             np.array(markers["p_value"].values),
+            key=feat_key,
             overwrite=True,
         )
 
@@ -532,14 +577,15 @@ class DataStore(MappingDatastore):
             cell_key: To run the test on specific subset of cells, provide the name of a boolean column in
                       the cell metadata table. (Default value: The cell key that was used to generate the latest graph)
             feat_key: To use only a subset of features, provide the name of a boolean column in the feature
-                      metadata/attribute table. Default value: The cell key that was used to generate the latest graph)
+                      metadata/attribute table, such as 'I__hvgs'. (Default value: 'I')
             pseudotime_key: Required parameter. This has to be a column name from cell attribute table. This
                             column contains values for pseudotime ordering of the cells. Cells without a value
                             (NaN) are left out of the aggregation.
             cluster_label: Required parameter. Name of the column under which the feature cluster identity will be
                            saved in the feature attribute table.
-            min_exp: Features with mean normalized expression than this value are dropped and hence not assigned
-                     a cluster identity (Default value: 10)
+            min_exp: Features whose mean normalized expression is not above this value are dropped and hence not
+                     assigned a cluster identity. If no feature is above it, a ValueError names the highest mean.
+                     (Default value: 0.001)
             window_size: The window for calculating rolling mean of feature values along pseudotime ordering. Larger
                          values will slow down processing but produce more smoothened. The choice of value here depends
                          on the number of cells in the analysis. Larger value will be useful to produce smooth profiles
@@ -563,9 +609,9 @@ class DataStore(MappingDatastore):
         """
         from ..markers import knn_clustering
 
-        from_assay, cell_key, _ = self._get_latest_keys(from_assay, cell_key, feat_key)
-        if feat_key is None:
-            feat_key = "I"
+        from_assay, cell_key, feat_key = self._get_latest_keys(
+            from_assay, cell_key, "I" if feat_key is None else feat_key
+        )
         assay = self._get_assay(from_assay)
 
         if pseudotime_key is None:
@@ -606,7 +652,23 @@ class DataStore(MappingDatastore):
         assay.feats.insert(
             cluster_label, temp.astype(int), fill_value=-1, overwrite=True
         )
+        location = f"aggregated_{cell_key}_{feat_key}_{pseudotime_key}"
+        # What the modules were made from, for `plot_pseudotime_heatmap`
+        set_attrs(
+            assay.feats._get_array(cluster_label),
+            {"aggregation": self._aggregation_record(assay, location)},
+        )
         return None
+
+    @staticmethod
+    def _aggregation_record(assay: Assay, location: str) -> dict:
+        """Returns what the aggregated values at `location` were calculated from."""
+        attrs = assay.z[location].attrs
+        return {
+            "location": location,
+            "hashes": attrs["hashes"],
+            "params": attrs.get("params"),
+        }
 
     def get_markers(
         self,
@@ -620,7 +682,8 @@ class DataStore(MappingDatastore):
         """Returns a table of markers features obtained through
         `run_marker_search` for a given group.
 
-        The table contains names of marker features and feature ids are used as table index.
+        The table has one row for each marker. The column `feature_name` holds the name of the marker, and
+        `feature_index` its position in the feature metadata table. The index of the table only counts the rows.
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
@@ -672,8 +735,9 @@ class DataStore(MappingDatastore):
 
         dfs = []
         for gid in gids:
-            if gid in g:
-                cols = [g[gid][x][:] for x in out_cols]  # type: ignore
+            name = member_name(str(gid), "group id")
+            if name in g:
+                cols = [g[name][x][:] for x in out_cols]  # type: ignore
                 df = pd.DataFrame(
                     cols,
                     index=out_cols,
@@ -711,7 +775,7 @@ class DataStore(MappingDatastore):
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
             cell_key: To run the test on specific subset of cells, provide the name of a boolean column in
-                        the cell metadata table.
+                        the cell metadata table. By default, the cell key of the latest graph of the assay is used.
             group_key: Required parameter. This has to be a column name from cell metadata table.
                        Usually this would be a column denoting cell clusters. Please use the same value as used
                        when ran `run_marker_search`
@@ -734,7 +798,7 @@ class DataStore(MappingDatastore):
             raise ValueError(
                 "ERROR: Please provide a value for parameter `csv_filename`"
             )
-        from_assay, cell_key, _ = self._get_latest_keys(from_assay, cell_key, None)
+        from_assay, cell_key, _ = self._get_latest_keys(from_assay, cell_key, "I")
         clusters = self.cells.fetch(group_key, key=cell_key)
         markers_table = {}
         for group_id in sorted(set(clusters)):
@@ -833,6 +897,12 @@ class DataStore(MappingDatastore):
             phase_label, np.array(phase.values), key=cell_key, overwrite=True
         )
 
+    def _drop_totals(self, assay_label: str) -> None:
+        """Drops the cell columns that `_ini_cell_props` fills, so that it calculates them for a replaced assay."""
+        for suffix in ("nCounts", "nFeatures", "percentMito", "percentRibo"):
+            if f"{assay_label}_{suffix}" in self.cells.columns:
+                self.cells.drop(f"{assay_label}_{suffix}")
+
     def add_grouped_assay(
         self,
         from_assay: Optional[str] = None,
@@ -850,14 +920,15 @@ class DataStore(MappingDatastore):
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
             group_key: This is mandatory parameter. Name of the column in feature metadata table to be used for
                        grouping features.
-            assay_label: This is mandatory parameter. A name for the new assay.
+            assay_label: This is mandatory parameter. A name for the new assay. An assay that this method added under
+                         the same name is replaced.
             exclude_values: These groups/clusters will be ignored and not added to new assay. By default, it is set to
                             [-1], this means that all the features that have the group identity of -1 are not used.
 
         Returns: None
         """
 
-        from ..writers import create_zarr_count_assay
+        from ..writers import create_zarr_count_assay, refuse_taken_name
 
         if assay_label is None:
             raise ValueError(
@@ -872,14 +943,29 @@ class DataStore(MappingDatastore):
             )
 
         assay = self._get_assay(from_assay)
+        assay_label = column_name(assay_label, "assay_label")
+        if assay_label in self.zw:
+            # The ids of a grouped assay's features tell it from the others.
+            # They are read from the store, as another DataStore object can have added it.
+            grouped = assay_label in self.assay_names and all(
+                str(x).startswith("group_")
+                for x in self.zw[f"{assay_label}/featureData/ids"][:]
+            )
+            if not grouped or assay_label == assay.name:
+                raise ValueError(
+                    f"ERROR: `{assay_label}` already exists, and the grouped assay would replace it. "
+                    f"Please choose another `assay_label`"
+                )
+        refuse_taken_name(self.z, assay_label, self.workspace)
         groups = assay.feats.fetch_all(group_key)
         if exclude_values is None:
             exclude_values = [-1]
         group_set = sorted(set(groups).difference(exclude_values))
 
         module_ids = [f"group_{x}" for x in group_set]
+        self._drop_totals(assay_label)
         g = create_zarr_count_assay(
-            z=assay.z["/"],  # type: ignore
+            z=self.z,
             assay_name=assay_label,
             workspace=self.workspace,
             chunk_size=assay.rawData.chunksize,  # type: ignore
@@ -930,7 +1016,8 @@ class DataStore(MappingDatastore):
             external_bed_fn: This is mandatory parameter. This file should be a BED format file with at least five
                              columns containing: chromosome, start position, end position, feature id and feature name.
                              Coordinates should be in half open format. That means that actual end position is -1
-            assay_label: This is mandatory parameter. A name for the new assay.
+            assay_label: This is mandatory parameter. A name for the new assay. An assay that this method added under
+                         the same name is replaced, unless Scarf 0.36.0 or earlier made it.
             peaks_col: The column in feature metadata table that contains the genomic coordinate information of each
                        feature. The genomic coordinates are represented as strings in this format: chr:start-end
                        (Default value: 'ids')
@@ -946,6 +1033,7 @@ class DataStore(MappingDatastore):
         """
 
         from ..meld_assay import coordinate_melding
+        from ..writers import refuse_taken_name
 
         if assay_label is None:
             raise ValueError(
@@ -959,6 +1047,15 @@ class DataStore(MappingDatastore):
             )
 
         assay = self._get_assay(from_assay)
+        assay_label = column_name(assay_label, "assay_label")
+        if assay_label in self.zw and (
+            "melded_from" not in self.zw[assay_label].attrs or assay_label == assay.name
+        ):
+            raise ValueError(
+                f"ERROR: `{assay_label}` already exists, and the melded assay would replace it. "
+                f"Please choose another `assay_label`"
+            )
+        refuse_taken_name(self.z, assay_label, self.workspace)
         feature_bed = pd.read_csv(external_bed_fn, header=None, sep="\t").sort_values(
             by=[0, 1]  # type: ignore
         )
@@ -974,6 +1071,7 @@ class DataStore(MappingDatastore):
             if len(i.split(":")[1].split("-")) != 2:
                 raise ValueError(error_msg)
 
+        self._drop_totals(assay_label)
         coordinate_melding(
             assay,
             workspace=self.workspace,
@@ -1171,6 +1269,8 @@ class DataStore(MappingDatastore):
     def show_zarr_tree(self, start: str = "/", depth: int = 2) -> None:
         """Prints the Zarr hierarchy of the DataStore.
 
+        Groups and arrays are listed by name, each array with its shape and dtype.
+
         Args:
             start: Location in Zarr hierarchy to be used as the root for display
             depth: Depth of Zarr hierarchy to be displayed.
@@ -1178,7 +1278,20 @@ class DataStore(MappingDatastore):
         Returns:
             None
         """
-        print(self.zw[start].tree(expand=True, level=depth))
+        lines = [start]
+
+        def add(group: zarr.Group, indent: str, level: int) -> None:
+            for name, node in group_members(group):
+                if isinstance(node, zarr.Array):
+                    lines.append(f"{indent}{name} {node.shape} {node.dtype}")
+                else:
+                    lines.append(f"{indent}{name}")
+                    if level + 1 < depth:
+                        add(node, indent + "  ", level + 1)
+
+        if depth > 0:
+            add(self.zw[start.strip("/")] if start.strip("/") else self.zw, "  ", 0)
+        print("\n".join(lines))
 
     def calc_membership_strength(
         self, from_assay: str, cell_key: str, feat_key: str, clust_key: str
@@ -1248,7 +1361,7 @@ class DataStore(MappingDatastore):
         if new_col_name is None:
             return ret_val
         else:
-            self.cells.insert(new_col_name, ret_val, overwrite=True)
+            self.cells.insert(new_col_name, ret_val, key=cell_key, overwrite=True)
 
     def plot_cells_dists(
         self,
@@ -1423,8 +1536,8 @@ class DataStore(MappingDatastore):
                         For example, 'RNA_UMAP' or 'RNA_tSNE'. If a list of prefixes is provided a grid of plots will be
                         made.
             color_by: One (or a list) of the columns of the metadata table or a feature name (for example gene, GATA2).
-                      If a list of names is provided a grid of plots will be made.
-                      (Default: None)
+                      If a list of names is provided a grid of plots will be made. Cells without a value (NaN) in a
+                      continuous column are light grey, or left out with `do_shading`. (Default: None)
             subselection_key: A column from cell metadata table to be used to show only a sub-selection of cells. This
                               key can be used to hide certain cells from a 2D layout. (Default value: None)
             size_vals: An array of values to be used to set sizes of each cell's datapoint in the layout.
@@ -1569,7 +1682,7 @@ class DataStore(MappingDatastore):
                 if shuffle_df:
                     df = df.sample(frac=1)
                 if sort_values:
-                    df = df.sort_values(by=c)
+                    df = df.sort_values(by=c, na_position="first")
                 dfs.append(df)
 
         if n_columns > len(dfs):
@@ -1652,6 +1765,52 @@ class DataStore(MappingDatastore):
                 scatter_kwargs,
             )
 
+    @staticmethod
+    def _save_cluster_tree(subgraph, labels: np.ndarray, group: zarr.Group) -> None:
+        """Stores a tree of clusters for later calls of `plot_cluster_tree`.
+
+        Args:
+            subgraph: The tree, as `CoalesceTree` returns it.
+            labels: The labels of the clusters, sorted.
+            group: The group to store the tree in.
+        """
+        from networkx import to_pandas_edgelist
+
+        edge_list = to_pandas_edgelist(subgraph).values
+        store = create_zarr_dataset(group, "edgelist", (100000,), "u8", edge_list.shape)
+        store[:] = edge_list
+        node_list = []
+        partition_id_list = []
+        for i in subgraph.nodes():
+            d = subgraph.nodes[i]
+            # The place of the label, as text would not give back its type
+            p = (
+                np.searchsorted(labels, d["partition_id"])
+                if "partition_id" in d
+                else -1
+            )
+            node_list.append((i, d["nleaves"]))
+            partition_id_list.append(str(p))
+
+        node_list = np.array(node_list)
+        store = create_zarr_dataset(
+            group,
+            "nodelist",
+            (100000,),
+            node_list.dtype,
+            node_list.shape,
+        )
+        store[:] = node_list
+
+        store = create_zarr_dataset(
+            group,
+            "partition_id",
+            (100000,),
+            str,
+            (len(partition_id_list),),
+        )
+        store[:] = partition_id_list
+
     def plot_cluster_tree(
         self,
         from_assay: Optional[str] = None,
@@ -1708,7 +1867,8 @@ class DataStore(MappingDatastore):
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
             cell_key: One of the columns from cell metadata table that indicates the cells to be used.
                       Should be same as the one that was used in one of the `run_clustering` calls for the given assay.
-                      The values in the chosen column should be boolean (Default value: 'I')
+                      The values in the chosen column should be boolean. By default, the cell key of the latest
+                      graph of the assay is used.
             feat_key: Feature key. Should be same as the one that was used in `run_clustering` calls for the
                       given assay. By default, the latest used feature for the given assay will be used.
             cluster_key: Should be one of the columns from cell metadata table that contains the output of
@@ -1749,7 +1909,7 @@ class DataStore(MappingDatastore):
             None
         """
 
-        from networkx import DiGraph, to_pandas_edgelist
+        from networkx import DiGraph
 
         from ..dendrogram import CoalesceTree, make_digraph
         from ..plots import plot_cluster_hierarchy
@@ -1764,53 +1924,34 @@ class DataStore(MappingDatastore):
             )
         clusts = self.cells.fetch(cluster_key, key=cell_key)
         graph_loc = self._get_latest_graph_loc(from_assay, cell_key, feat_key)
-        dendrogram_loc = self.zw[graph_loc].attrs["latest_dendrogram"]
-        n_clusts = len(set(clusts))
-        coalesced_loc = dendrogram_loc + f"_coalesced_{n_clusts}"
-        if coalesced_loc in self.zw:
+        graph = self.zw[graph_loc]
+        stored = latest_result(graph, "dendrogram")
+        if stored is None:
+            raise KeyError(
+                f"There is no finished dendrogram of {graph_loc}. Run `run_clustering` first"
+            )
+        dendrogram = stored[:]
+        labels, label_of_cell = np.unique(clusts, return_inverse=True)
+        tree_name = f"dendrogram_coalesced_{len(labels)}"
+        # Another clustering can have as many clusters
+        asked = {**made_from(stored), "clusters": digest(label_of_cell)}
+        tree = reusable_result(graph, tree_name, asked)
+        if tree is not None:
             subgraph = DiGraph()
-            subgraph.add_edges_from(self.zw[coalesced_loc + "/edgelist"][:])
+            subgraph.add_edges_from(tree["edgelist"][:])
             for i, j in zip(
-                self.zw[coalesced_loc + "/nodelist"][:],
-                self.zw[coalesced_loc + "/partition_id"][:],
+                tree["nodelist"][:],
+                tree["partition_id"][:],
             ):
                 node = int(i[0])
                 subgraph.nodes[node]["nleaves"] = int(i[1])
                 if j != "-1":
-                    subgraph.nodes[node]["partition_id"] = j
+                    subgraph.nodes[node]["partition_id"] = labels[int(j)]
         else:
-            subgraph = CoalesceTree(make_digraph(self.zw[dendrogram_loc][:]), clusts)
-            edge_list = to_pandas_edgelist(subgraph).values
-            store = create_zarr_dataset(
-                self.zw, coalesced_loc + "/edgelist", (100000,), "u8", edge_list.shape
-            )
-            store[:] = edge_list
-            node_list = []
-            partition_id_list = []
-            for i in subgraph.nodes():
-                d = subgraph.nodes[i]
-                p = d["partition_id"] if "partition_id" in d else -1
-                node_list.append((i, d["nleaves"]))
-                partition_id_list.append(str(p))
-
-            node_list = np.array(node_list)
-            store = create_zarr_dataset(
-                self.zw,
-                coalesced_loc + "/nodelist",
-                (100000,),
-                node_list.dtype,
-                node_list.shape,
-            )
-            store[:] = node_list
-
-            store = create_zarr_dataset(
-                self.zw,
-                coalesced_loc + "/partition_id",
-                (100000,),
-                str,
-                (len(partition_id_list),),
-            )
-            store[:] = partition_id_list
+            subgraph = CoalesceTree(make_digraph(dendrogram), clusts)
+            if not self.zw.read_only:
+                with new_result(graph, tree_name, asked) as store:
+                    self._save_cluster_tree(subgraph, labels, store)
 
         if fill_by_value is not None:
             color_values = self.get_cell_vals(
@@ -1906,7 +2047,7 @@ class DataStore(MappingDatastore):
             )
         g = self.zw[assay.name]["markers"][slot_name]
         feat_idx = []
-        for i in g.keys():
+        for i in member_names(g):
             if "feature_index" in g[i]:
                 feat_idx.extend(g[i]["feature_index"][:][:topn])
         if len(feat_idx) == 0:
@@ -1975,12 +2116,12 @@ class DataStore(MappingDatastore):
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
-            cell_key: Required parameter. One of the columns from cell attribute table that indicates the cells to be
+            cell_key: One of the columns from cell attribute table that indicates the cells to be
                       used. The values in the chosen column should be boolean. This value should be same as used for
                       `run_pseudotime_aggregation`. (Default value: The cell key used for latest graph created)
-            feat_key: Required parameter. One of the columns from feature attribute table that indicates the cells to be
+            feat_key: One of the columns from feature attribute table that indicates the features to be
                       used. The values in the chosen column should be boolean. This value should be same as used for
-                      `run_pseudotime_aggregation`. (Default value: The cell key used for latest graph created)
+                      `run_pseudotime_aggregation`. (Default value: 'I')
             feature_cluster_key: Required parameter. The name of column from feature attribute table that contains
                                  information about feature clusters.
             pseudotime_key: Required parameter. The name of the column from cell attribute table that contains the
@@ -2011,13 +2152,19 @@ class DataStore(MappingDatastore):
 
         from ..plots import plot_annotated_heatmap
 
-        assay = self._get_assay(from_assay)
-        for i in [cell_key, feat_key, feature_cluster_key, feature_cluster_key]:
-            if i is None:
-                var_name = list(dict(i=i).keys())[0]  # Trick to get variables own name
+        for name, value in (
+            ("feature_cluster_key", feature_cluster_key),
+            ("pseudotime_key", pseudotime_key),
+        ):
+            if value is None:
                 raise ValueError(
-                    f"ERROR: Please provide a value for parameter `{var_name}`"
+                    f"ERROR: Please provide a value for parameter `{name}`"
                 )
+        # The defaults of `run_pseudotime_aggregation`
+        from_assay, cell_key, feat_key = self._get_latest_keys(
+            from_assay, cell_key, "I" if feat_key is None else feat_key
+        )
+        assay = self._get_assay(from_assay)
 
         cell_ordering = assay.cells.fetch(pseudotime_key, key=cell_key)
         # noinspection PyProtectedMember
@@ -2037,6 +2184,19 @@ class DataStore(MappingDatastore):
                     "ERROR: The values under one or more of these columns: `cell_key`, `feat_key` or/and "
                     "`pseudotime_key have been updated after running `run_pseudotime_aggregation`"
                 )
+
+        # Columns that the aggregation did not write, and those of older releases, have no record
+        record = assay.feats._get_array(feature_cluster_key).attrs.get("aggregation")
+        if (
+            record is not None
+            and record["location"] == location
+            and record != self._aggregation_record(assay, location)
+        ):
+            raise ValueError(
+                f"ERROR: The modules in `{feature_cluster_key}` were made before these cells were "
+                f"aggregated again. Run `run_pseudotime_aggregation` with "
+                f"cluster_label='{feature_cluster_key}' again, or plot the modules made last."
+            )
 
         da = daskarr.from_zarr(assay.z[location + "/data"], inline_array=True)
         feature_indices = assay.z[location + "/feature_indices"][:]
@@ -2132,6 +2292,7 @@ class DataStore(MappingDatastore):
 
         # The graph holds the cells of the cell key that its location names
         cell_key = self._knn_loc_levels(knn_loc)[1].split("__", 2)[1]
+        self._check_inputs_of_graph(self._results_at(knn_loc)[0], cell_key)
         knn = self.zw[knn_loc]
 
         distances = knn["distances"]
@@ -2204,7 +2365,7 @@ class DataStore(MappingDatastore):
 
         if use_latest_knn and knn_loc is None:
             if from_assay is None:
-                from_assay = self._load_default_assay()
+                from_assay = self._defaultAssay
             knn_loc = self._get_latest_knn_loc(from_assay)
             logger.info(
                 f"Using the latest knn graph at location: {knn_loc} for assay: {from_assay}"
@@ -2223,49 +2384,9 @@ class DataStore(MappingDatastore):
         levels = self._knn_loc_levels(knn_loc)
         from_assay = levels[0]
         normed_loc = f"{from_assay}/{levels[1]}"
-        reduction_loc = f"{normed_loc}/{levels[2]}"
-        ann_loc = f"{reduction_loc}/{levels[3]}"
-        cell_key, feat_key = levels[1].split("__", 2)[1:]
-        reduction_method, dims, pca_cell_key = levels[2].split("__", 3)[1:]
-        ann_metric, ann_efc, ann_ef, ann_m, rand_state = levels[3].split("__")[1:]
-        k = levels[4].split("__")[1]
-
-        isHarmonized = self.zw[ann_loc].attrs["isHarmonized"]
-
-        batches = None
-        if isHarmonized:
-            batches = self.zw[reduction_loc + "/harmonizedData"].attrs["batches"]
-
-        # make_graph marks the graph it returns as the latest one of its feature
-        # key. Scoring a graph should not change which graph later steps use.
-        latest = [
-            (loc, name, self.zw[loc].attrs[name])
-            for loc, name in (
-                (normed_loc, "latest_reduction"),
-                (reduction_loc, "latest_ann"),
-                (ann_loc, "latest_knn"),
-            )
-        ]
-        ann_obj = self.make_graph(
-            from_assay=from_assay,
-            cell_key=cell_key,
-            feat_key=feat_key,
-            pca_cell_key=pca_cell_key,
-            reduction_method=reduction_method,
-            dims=int(dims),
-            k=int(k),
-            ann_metric=ann_metric,
-            ann_efc=int(ann_efc),
-            ann_ef=int(ann_ef),
-            ann_m=int(ann_m),
-            rand_state=int(rand_state),
-            update_keys=False,
-            return_ann_object=True,
-            harmonize=isHarmonized,
-            batch_columns=batches,
-        )
-        for loc, name, value in latest:
-            self.zw[loc].attrs[name] = value
+        cell_key = levels[1].split("__", 2)[1]
+        self._check_inputs_of_graph(self._results_at(knn_loc)[0], cell_key)
+        ann_obj = self._stored_ann_stream(knn_loc)
 
         hvg_data = self.z[normed_loc + "/data"]
         return silhouette_scoring(

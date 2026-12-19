@@ -1,3 +1,8 @@
+import matplotlib
+
+# Tests never open windows, whatever display the machine has.
+matplotlib.use("Agg")
+
 from contextlib import contextmanager
 
 import anndata as ad
@@ -7,7 +12,7 @@ import pytest
 import zarr
 
 import scarf
-from scarf.utils import logger
+from scarf.utils import load_zarr, logger
 from scarf.writers import create_cell_data, create_zarr_count_assay
 
 
@@ -77,7 +82,7 @@ def write_store(tmp_path):
 
     def _write(name, cell_ids, assays, chunk_size=(5, 4)):
         path = tmp_path / name
-        root = zarr.open(str(path), mode="w")
+        root = load_zarr(str(path), "w")
         ids = np.array(cell_ids)
         create_cell_data(root, None, ids, ids)
         for assay_name, (x, feature_ids, feature_names) in assays.items():

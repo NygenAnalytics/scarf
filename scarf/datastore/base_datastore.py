@@ -2,11 +2,19 @@ from typing import List, Union, Optional
 
 import numpy as np
 import zarr
-from loguru import logger
 
 from ..assay import RNAassay, ATACassay, ADTassay, Assay, cells_per_feature
 from ..metadata import MetaData
-from ..utils import show_dask_progress, controlled_compute, load_zarr, ZARRLOC
+from ..utils import (
+    ZARRLOC,
+    controlled_compute,
+    group_members,
+    load_zarr,
+    logger,
+    member_name,
+    set_attrs,
+    show_dask_progress,
+)
 
 
 def sanitize_hierarchy(
@@ -53,25 +61,28 @@ class BaseDataStore:
     Args:
         zarr_loc: Path to Zarr file created using one of writer functions of Scarf
         assay_types: A dictionary with keys as assay names present in the Zarr file and values as either one of:
-                     'RNA', 'ADT', 'ATAC' or 'GeneActivity'
+                     'RNA', 'ADT', 'ATAC' or 'GeneActivity'. The Zarr file keeps them for the next time, unless
+                     `zarr_mode` is 'r'
         default_assay: Name of assay that should be considered as default. It is mandatory to provide this value
-                       when DataStore loads a Zarr file for the first time
+                       when DataStore loads a Zarr file for the first time. The Zarr file keeps it for the next time,
+                       unless `zarr_mode` is 'r'
         min_features_per_cell: Minimum number of non-zero features in a cell. If lower than this then the cell
-                               will be filtered out.
+                               will be filtered out. With `zarr_mode` 'r' the cells stay as the Zarr file has them.
         min_cells_per_feature: Minimum number of cells where a feature has a non-zero value. Genes with values
                                less than this will be filtered out
         mito_pattern: Regex pattern to capture mitochondrial genes. The pattern is matched from the start of each
                       gene name and ignores case. With None (the default), the percentMito values and the pattern
                       saved in the Zarr file are kept, and a file without them uses '^MT-', which matches human
                       'MT-' and mouse 'mt-' genes. A pattern that differs from the saved one recomputes the
-                      values. An empty string skips the calculation.
+                      values, which needs `zarr_mode` 'r+'. An empty string skips the calculation.
         ribo_pattern: Regex pattern to capture ribosomal genes. It is handled like `mito_pattern` and saved as
                       percentRibo. A file without saved values uses 'RPS|RPL|MRPS|MRPL'.
         nthreads: Number of maximum threads to use in all multi-threaded functions
-        zarr_mode: For read-write mode use r+' or for read-only use 'r' (Default value: 'r+')
-        synchronizer: Used as `synchronizer` parameter when opening the Zarr file. Please refer to this page for
-                      more details: https://zarr.readthedocs.io/en/stable/api/sync.html. By default
-                      ThreadSynchronizer will be used.
+        zarr_mode: For read-write mode use 'r+' or for read-only use 'r'. Opening with 'r' never changes the Zarr
+                   file. A file that Scarf has not opened before needs 'r+' once, to save the statistics of its cells
+                   and features. (Default value: 'r+')
+        synchronizer: Must be None. Zarr 3 has no synchronizers, and every write that Scarf makes to a chunk
+                      comes from one thread.
 
     Attributes:
         cells: MetaData object with cells and info about each cell (e. g. RNA_nCounts ids).
@@ -94,6 +105,8 @@ class BaseDataStore:
         synchronizer,
     ):
         self.z = load_zarr(zarr_loc=zarr_loc, mode=zarr_mode, synchronizer=synchronizer)
+        if workspace is not None:
+            workspace = member_name(workspace, "workspace")
         self.workspace = workspace
         self.nthreads = nthreads
         # The order is critical here:
@@ -126,7 +139,9 @@ class BaseDataStore:
         try:
             cell_data: zarr.Group = self.zw["cellData"]  # type: ignore
         except KeyError as e:
-            raise KeyError(f"cellData not found in zarr file at {self.z.path}") from e
+            raise KeyError(
+                f"cellData not found in zarr file at {self.zw.store_path}"
+            ) from e
         return MetaData(cell_data)
 
     @property
@@ -139,8 +154,8 @@ class BaseDataStore:
             Names of assays present in a Zarr file
         """
         assays = []
-        for i in self.zw.group_keys():
-            if "is_assay" in self.zw[i].attrs.keys():
+        for i, node in group_members(self.zw):
+            if isinstance(node, zarr.Group) and "is_assay" in node.attrs:
                 sanitize_hierarchy(self.z, i, self.workspace)
                 assays.append(i)
         return assays
@@ -149,7 +164,8 @@ class BaseDataStore:
         """This function sets a given assay name as defaultAssay attribute. If
         `assay_name` value is None then the top-level directory attributes in
         the Zarr file are looked up for presence of previously used default
-        assay.
+        assay. A store that is open only for reading keeps the default assay it
+        has, and `assay_name` is the default for this session.
 
         Args:
             assay_name: Name of the assay to be considered for setting as default.
@@ -163,7 +179,8 @@ class BaseDataStore:
             else:
                 if len(self.assay_names) == 1:
                     assay_name = self.assay_names[0]
-                    self.zw.attrs["defaultAssay"] = assay_name
+                    if not self.zw.read_only:
+                        set_attrs(self.zw, {"defaultAssay": assay_name})
                 else:
                     raise ValueError(
                         "ERROR: You have more than one assay data. "
@@ -172,12 +189,13 @@ class BaseDataStore:
                     )
         else:
             if assay_name in self.assay_names:
-                if "defaultAssay" in self.zw.attrs:
-                    if assay_name != self.zw.attrs["defaultAssay"]:
-                        logger.info(
-                            f"Default assay changed from {self.zw.attrs['defaultAssay']} to {assay_name}"
-                        )
-                self.zw.attrs["defaultAssay"] = assay_name
+                if not self.zw.read_only:
+                    if "defaultAssay" in self.zw.attrs:
+                        if assay_name != self.zw.attrs["defaultAssay"]:
+                            logger.info(
+                                f"Default assay changed from {self.zw.attrs['defaultAssay']} to {assay_name}"
+                            )
+                    set_attrs(self.zw, {"defaultAssay": assay_name})
             else:
                 raise ValueError(
                     f"ERROR: The provided default assay name: {assay_name} was not found. "
@@ -229,12 +247,14 @@ class BaseDataStore:
             "assay_types={'assay1': 'RNA', 'assay2': 'ADT'} "
             "Just replace with actual assay names instead of assay1 and assay2"
         )
-        if "assayTypes" not in self.zw.attrs:
-            self.zw.attrs["assayTypes"] = {}
-        z_attrs = dict(self.zw.attrs["assayTypes"])
+        stored_types = self.zw.attrs.get("assayTypes")
+        z_attrs = dict(stored_types or {})
         if custom_assay_types is None:
             custom_assay_types = {}
         for i in self.assay_names:
+            if i not in custom_assay_types and isinstance(getattr(self, i, None), Assay):
+                # Loaded before, with settings that the user may have changed since
+                continue
             if i in custom_assay_types:
                 if custom_assay_types[i] in preset_assay_types:
                     assay = preset_assay_types[custom_assay_types[i]]
@@ -282,8 +302,8 @@ class BaseDataStore:
                     nthreads=self.nthreads,
                 ),
             )
-        if self.zw.attrs["assayTypes"] != z_attrs:
-            self.zw.attrs["assayTypes"] = z_attrs
+        if stored_types != z_attrs and not self.zw.read_only:
+            set_attrs(self.zw, {"assayTypes": z_attrs})
         return None
 
     def _get_assay(
@@ -312,8 +332,7 @@ class BaseDataStore:
         Returns:
             Name of the latest feature that was used to run `save_normalized_data`
         """
-        assay = self._get_assay(from_assay)
-        return assay.attrs["latest_feat_key"]
+        return self._get_latest_key(from_assay, "feat_key")
 
     def _get_latest_cell_key(self, from_assay: str) -> str:
         """Looks up the value in assay level attributes for key
@@ -325,8 +344,16 @@ class BaseDataStore:
         Returns:
             Name of the latest feature that was used to run `save_normalized_data`
         """
-        assay = self._get_assay(from_assay)
-        return assay.attrs["latest_cell_key"]
+        return self._get_latest_key(from_assay, "cell_key")
+
+    def _get_latest_key(self, from_assay: str, name: str) -> str:
+        attrs = self._get_assay(from_assay).attrs
+        if f"latest_{name}" not in attrs:
+            raise KeyError(
+                f"`{name}` was not given, and assay '{from_assay}' has no graph to take it from. "
+                f"Run `make_graph` first, or set `{name}`"
+            )
+        return attrs[f"latest_{name}"]
 
     def _ini_cell_props(
         self,
@@ -339,7 +366,8 @@ class BaseDataStore:
         percentRibo. These statistics are then populated into the cell metadata
         table. The statistics of an assay that are missing, and its nCells
         when `_load_assays` left it out, are computed with one call, so the
-        counts of the assay are read once.
+        counts of the assay are read once. A store that is open only for
+        reading cannot take new statistics.
 
         Args:
             min_features: Minimum features that a cell must have non-zero value before being filtered out.
@@ -351,6 +379,10 @@ class BaseDataStore:
                           skips the calculation.
 
         Returns:
+
+        Raises:
+            ValueError: If a store that is open only for reading lacks nCells, nCounts or nFeatures, or the
+                        percentages of a pattern that is given.
         """
         for from_assay in self.assay_names:
             assay = self._get_assay(from_assay)
@@ -362,6 +394,16 @@ class BaseDataStore:
             n_counts_pending = from_assay + "_nCounts" not in self.cells.columns
             n_feats_pending = from_assay + "_nFeatures" not in self.cells.columns
             if n_cells_pending or n_counts_pending or n_feats_pending:
+                if self.zw.read_only:
+                    missing = {
+                        "nCells": n_cells_pending,
+                        "nCounts": n_counts_pending,
+                        "nFeatures": n_feats_pending,
+                    }
+                    raise ValueError(
+                        f"The statistics {', '.join(k for k, v in missing.items() if v)} of {from_assay} are not "
+                        f"stored yet. Open the store once with mode 'r+' to calculate them."
+                    )
                 # These statistics read the whole matrix, so the pass reads
                 # several stored chunks per task. Sums of float counts along
                 # features keep the stored chunks, which fixes their rounding.
@@ -388,8 +430,8 @@ class BaseDataStore:
                     if pattern == "":
                         continue
                     var_name = from_assay + suffix
+                    saved_pattern = assay.attrs.get("percentFeatures", {}).get(var_name)
                     if pattern is None:
-                        saved_pattern = assay.attrs["percentFeatures"].get(var_name)
                         if saved_pattern is not None:
                             # The caller asked for no pattern, so the saved values stay
                             if saved_pattern != default_pattern:
@@ -398,7 +440,17 @@ class BaseDataStore:
                                     f"Pass `{arg_name}` to compute it with another pattern."
                                 )
                             continue
+                        if self.zw.read_only:
+                            logger.info(
+                                f"{var_name} is not stored and is left out, because the store is open only for reading."
+                            )
+                            continue
                         pattern = default_pattern
+                    elif pattern != saved_pattern and self.zw.read_only:
+                        raise ValueError(
+                            f"{var_name} is not stored for `{arg_name}` '{pattern}'. Open the store once with mode "
+                            f"'r+' to calculate it."
+                        )
                     feat_idx = assay._percent_feature_index(pattern, var_name)
                     if feat_idx is not None:
                         percent_features[var_name] = pattern
@@ -459,7 +511,14 @@ class BaseDataStore:
                     cur_index = self.cells.fetch_all("I")
                     nbv = bv & cur_index
                     if all(nbv == cur_index) is False:
-                        self.cells.update_key(bv, key="I")
+                        if self.zw.read_only:
+                            logger.warning(
+                                f"{(cur_index & ~bv).sum()} of the selected cells have at most {min_features} "
+                                f"features of {from_assay}. They stay selected, because the store is open only "
+                                f"for reading."
+                            )
+                        else:
+                            self.cells.update_key(bv, key="I")
 
     @staticmethod
     def _col_renamer(from_assay: str, cell_key: str, suffix: str) -> str:
@@ -481,7 +540,8 @@ class BaseDataStore:
         return ret_val
 
     def set_default_assay(self, assay_name: str) -> None:
-        """Override assigning of default assay.
+        """Override assigning of default assay. A store that is open only for reading keeps the default assay
+        it has, and `assay_name` is the default for this session.
 
         Args:
             assay_name: Name of the assay that should be set as default.
@@ -495,7 +555,8 @@ class BaseDataStore:
             available = ", ".join(self.assay_names)
             raise ValueError(f"Assay '{assay_name}' not found. Available assays: {available}")
         self._defaultAssay = assay_name
-        self.zw.attrs["defaultAssay"] = assay_name
+        if not self.zw.read_only:
+            set_attrs(self.zw, {"defaultAssay": assay_name})
 
     def get_cell_vals(
         self,
@@ -541,8 +602,9 @@ class BaseDataStore:
                 vals = np.zeros(assay.cells.N)
                 n_feats = 0
                 for i in feat_idx:
-                    if i in g:
-                        vals += assay.z[cache_key][i][:]
+                    name = member_name(i, "feature index")
+                    if name in g:
+                        vals += g[name][:]
                         n_feats += 1
                 if n_feats == 0:
                     logger.debug(f"Could not find prenormed values for feat: {k}")
@@ -564,9 +626,9 @@ class BaseDataStore:
                 "ERROR: Value for `clip_fraction` parameter should be between 0 and 1"
             )
         if clip_fraction > 0:
-            if vals.dtype in [np.float64, np.uint64]:
-                min_v = np.percentile(vals, 100 * clip_fraction)
-                max_v = np.percentile(vals, 100 - 100 * clip_fraction)
+            if vals.dtype in [np.float64, np.float32, np.uint64]:
+                min_v = np.nanpercentile(vals, 100 * clip_fraction)
+                max_v = np.nanpercentile(vals, 100 - 100 * clip_fraction)
                 vals[vals < min_v] = min_v
                 vals[vals > max_v] = max_v
         return vals
@@ -609,8 +671,8 @@ class BaseDataStore:
             if "projections" in self.zw[i]:
                 targets = []
                 layouts = []
-                for j in self.zw[i]["projections"]:
-                    if isinstance(self.zw[i]["projections"][j], zarr.Group):  # type: ignore
+                for j, node in group_members(self.zw[i]["projections"]):
+                    if isinstance(node, zarr.Group):
                         targets.append(j)
                     else:
                         layouts.append(j)

@@ -22,6 +22,8 @@ from .utils import (
     ZARRLOC,
     controlled_compute,
     load_zarr,
+    location_in_use,
+    location_name,
     logger,
     permute_into_chunks,
     tqdmbar,
@@ -29,7 +31,11 @@ from .utils import (
 from .writers import (
     create_zarr_count_assay,
     create_zarr_obj_array,
+    open_for_writing,
+    refuse_other_cells,
+    refuse_taken_name,
     unique_feature_ids,
+    workspace_path,
 )
 
 __all__ = [
@@ -58,12 +64,61 @@ class DummyAssay:
         self.name = name
 
 
+def open_to_merge(
+    zarr_loc: ZARRLOC, workspace: str | None, assay_names: list[str], overwrite: bool
+) -> zarr.Group:
+    """Opens the store that gets merged assays, which can be added to a dataset that is there.
+
+    What is there is checked for all assays, and nothing is written if one of
+    them cannot be added. A path or an address must hold the dataset or
+    nothing at all. A store object can also hold other datasets and files.
+
+    Args:
+        zarr_loc: A path, an address or a store object.
+        workspace: The workspace of the merged dataset, or None.
+        assay_names: The names of the merged assays.
+        overwrite: Whether assays of these names in the dataset are replaced.
+
+    Returns:
+        The group at the root of the store.
+    """
+    parent = workspace_path(workspace)
+    if isinstance(zarr_loc, (str, os.PathLike)):
+        try:
+            z = load_zarr(zarr_loc, mode="r")
+        except FileNotFoundError:
+            # So no zarr file with same name exists. Check if a non zarr folder with the same name exists
+            if location_in_use(zarr_loc):
+                raise ValueError(
+                    f"ERROR: Directory/file with name `{zarr_loc}`exists. "
+                    f"Either delete it or use another name"
+                )
+            return load_zarr(zarr_loc, mode="w")
+        if f"{parent}cellData" not in z:
+            raise ValueError(
+                f"ERROR: Zarr file exists but seems corrupted. Either delete the "  # noqa: F541
+                "existing file or choose another path"
+            )
+    else:
+        z = load_zarr(zarr_loc, mode="a")
+        if f"{parent}cellData" not in z:
+            return open_for_writing(zarr_loc, workspace, assay_names)
+    for name in assay_names:
+        if overwrite is False and f"{parent}{name}" in z:
+            raise ValueError(
+                f"ERROR: Zarr file at `{location_name(zarr_loc)}` already contains {name} assay. Choose "
+                "a different zarr path or a different assay name. Otherwise set overwrite to True to replace the assay"
+            )
+        refuse_taken_name(z, name, workspace)
+    return load_zarr(zarr_loc, mode="r+")
+
+
 class AssayMerge:
     # class ZarrMerge is renamed to AssayMerge for better understanding
     """Merge multiple Zarr files into a single Zarr file.
 
     Args:
-        zarr_path: Name of the new, merged Zarr file with path.
+        zarr_path: Name of the new, merged Zarr file with path, or a store object, to which the dataset is added.
         assays: List of assay objects to be merged. For example, [ds1.RNA, ds2.RNA].
         names: Names of each of the assay objects in the `assays` parameter. They should be in the same order as in
                `assays` parameter.
@@ -478,15 +533,9 @@ class AssayMerge:
             logger.warning("The number overlapping features is very low.")
 
     def _ref_order_feat_idx(self) -> List[np.ndarray]:
-        ret_val = []
-        for ids in self.featCollection:
-            ordered_ids = pl.DataFrame({"ids": list(ids.keys())})
-            # vals = self.mergedFeats.filter(pl.col("ids").is_in(list(ids.keys())))["idx"]
-            vals = ordered_ids.join(self.mergedFeats, on="ids", how="left")[
-                "idx"
-            ].to_numpy()
-            ret_val.append(np.array(vals))
-        return ret_val
+        """Returns, for each assay, the merged feature that each of its features goes to."""
+        id_to_idx = dict(zip(self.mergedFeats["ids"], self.mergedFeats["idx"]))
+        return [np.array([id_to_idx[x] for x in ids]) for ids in self.featCollection]
 
     def _ref_order_feat_idx_map(self) -> List[np.ndarray]:
         """Returns, for each assay, the merged feature that each of its features goes to.
@@ -506,49 +555,12 @@ class AssayMerge:
     def _use_existing_zarr(
         self, zarr_loc: ZARRLOC, merge_assay_name, overwrite
     ) -> zarr.Group:
-        if self.outWorkspace is None:
-            cell_slot = "cellData"
-            assay_slot = merge_assay_name
-        else:
-            cell_slot = f"{self.outWorkspace}/cellData"
-            assay_slot = f"{self.outWorkspace}/merge_assay_name"
-
-        try:
-            z = load_zarr(zarr_loc, mode="r")
-            if cell_slot not in z:
-                raise ValueError(
-                    f"ERROR: Zarr file exists but seems corrupted. Either delete the "  # noqa: F541
-                    "existing file or choose another path"
-                )
-            if assay_slot in z:
-                if overwrite is False:
-                    raise ValueError(
-                        f"ERROR: Zarr file already contains {merge_assay_name} assay. Choose "
-                        "a different zarr path or a different assay name. Otherwise set overwrite to True"
-                    )
-            try:
-                if not all(
-                    z[cell_slot]["ids"][:]
-                    == np.array(np.array(self.mergedCells["ids"]))  # type: ignore
-                ):
-                    raise ValueError(
-                        f"ERROR: order of cells does not match the one in existing file"  # noqa: F541
-                    )
-            except KeyError:
-                raise ValueError(
-                    f"ERROR: 'cell data seems corrupted. Either delete the "  # noqa: F541
-                    "existing file or choose another path"
-                )
-            return load_zarr(zarr_loc, mode="r+")
-        except ValueError:
-            # So no zarr file with same name exists. Check if a non zarr folder with the same name exists
-            if isinstance(zarr_loc, str) and os.path.exists(zarr_loc):
-                raise ValueError(
-                    f"ERROR: Directory/file with name `{zarr_loc}`exists. "
-                    f"Either delete it or use another name"
-                )
-            # creating a new zarr file
-            return load_zarr(zarr_loc, mode="w")
+        z = open_to_merge(zarr_loc, self.outWorkspace, [merge_assay_name], overwrite)
+        if f"{workspace_path(self.outWorkspace)}cellData" in z:
+            refuse_other_cells(
+                z, self.outWorkspace, np.array(self.mergedCells["ids"]), zarr_loc
+            )
+        return z
 
     def _ini_cell_data(self, overwrite) -> None:
         """Save cell attributes to Zarr.
@@ -561,8 +573,10 @@ class AssayMerge:
         else:
             cell_slot = f"{self.outWorkspace}/cellData"
 
-        if (cell_slot in self.z and overwrite is True) or cell_slot not in self.z:
-            g = self.z.create_group(cell_slot, overwrite=True)
+        cells_exist = cell_slot in self.z
+        if overwrite is True or not cells_exist:
+            # Without a group to replace, `overwrite` would delete files of the caller
+            g = self.z.create_group(cell_slot, overwrite=cells_exist)
             for i in self.mergedCells.columns:
                 vals = np.array(self.mergedCells[i])
                 create_zarr_obj_array(g, str(i), vals, vals.dtype, overwrite=True)
@@ -657,7 +671,7 @@ class DatasetMerge:
 
     Args:
         datasets: List of DataStore objects to be merged.
-        zarr_path: Name of the new, merged Zarr file with path.
+        zarr_path: Name of the new, merged Zarr file with path, or a store object, to which the dataset is added.
         names: Names of each of the dataset objects in the `datasets` parameter. They should be in the same order as in
                `datasets` parameter.
         in_workspaces: List of workspaces to be merged. If None, all workspaces are merged.
@@ -713,6 +727,9 @@ class DatasetMerge:
         self.seed = seed
         self.unique_assays = self.get_unique_assays()
         self.n_unique_assays = len(self.unique_assays)
+        if location_in_use(zarr_path):
+            # All assays are checked before the first one is written
+            open_to_merge(zarr_path, out_workspace, self.unique_assays, overwrite)
         self.merge_generators = self.create_merge_generators()
 
     def get_unique_assays(self) -> List[str]:

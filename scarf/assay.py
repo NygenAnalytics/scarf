@@ -19,20 +19,28 @@ from dask.array.core import Array as daskArrayType
 from dask.array.core import from_zarr
 from dask.base import tokenize
 from scipy.sparse import csr_matrix, vstack
-from zarr import hierarchy as z_hierarchy
 
 from .metadata import MetaData
-from .utils import controlled_compute, logger, show_dask_progress
+from .stored_results import digest, new_result, reopened, reusable_result
+from .utils import (
+    attrs_lock,
+    controlled_compute,
+    logger,
+    member_name,
+    set_attrs,
+    show_dask_progress,
+)
 
 __all__ = ["Assay", "RNAassay", "ATACassay", "ADTassay"]
 
 # Bytes of stored count values that one task reads in a pass that computes
 # summary statistics. A task reads the stored column chunks of one row chunk
-# that fit in this size with one request to the store. Each value counts as at
-# least four bytes: the pass works on 64-bit float copies of the values, so a
-# store of 8-bit or 16-bit counts reads as many values per task as one of
-# 32-bit counts. Each thread holds a few arrays of this many values, so memory
-# grows with this size times the number of threads.
+# that fit in this size with one read from zarr, which fetches the chunks
+# together. Each value counts as at least four bytes: the pass works on 64-bit
+# float copies of the values, so a store of 8-bit or 16-bit counts reads as
+# many values per task as one of 32-bit counts. Each thread holds a few arrays
+# of this many values, so memory grows with this size times the number of
+# threads.
 STATISTICS_BLOCK_BYTES = 16 * 1024 * 1024
 
 
@@ -45,7 +53,7 @@ def wide_column_blocks(
     """Groups the stored column chunks of a matrix into wider blocks.
 
     A block holds up to `chunks_per_block` neighboring stored chunks, so that
-    one task reads them with one request.
+    one task reads them with one read from zarr.
 
     With `feat_idx`, the blocks suit a matrix that is reduced along its rows
     after these columns and then rows are selected, as `Assay.normed` selects
@@ -209,7 +217,7 @@ class Assay:
     for later KNN graph construction.
 
     Args:
-        z (z_hierarchy.Group): Zarr hierarchy where raw data is located
+        z (zarr.Group): Zarr hierarchy where raw data is located
         name (str): A label/name for assay.
         cell_data: Metadata class object for the cell attributes.
         nthreads: number for threads to use for dask parallel computations
@@ -232,7 +240,7 @@ class Assay:
 
     def __init__(
         self,
-        z: z_hierarchy.Group,
+        z: zarr.Group,
         workspace: Union[str, None],
         name: str,  # FIXME change to assay_name
         cell_data: MetaData,
@@ -254,9 +262,11 @@ class Assay:
         # The statistics read the stored counts in wide blocks only while
         # `rawData` is this array; a caller may have replaced it.
         self._stored_raw_data = self.rawData
+        # The root group, which the assay's own group is below.
+        self.root = z
         self.attrs = self.z.attrs
-        if "percentFeatures" not in self.attrs:
-            self.attrs["percentFeatures"] = {}
+        if "percentFeatures" not in self.attrs and not self.z.read_only:
+            set_attrs(self.z, {"percentFeatures": {}})
         self.normMethod = norm_dummy
         self.sf = None
         self._min_cells_per_feature = min_cells_per_feature
@@ -286,9 +296,9 @@ class Assay:
         """Returns the raw counts in blocks that span several stored column chunks.
 
         `rawData` has one block for each stored chunk, which makes one task
-        and one request to the store per chunk. A block of this array spans
-        the stored column chunks that fit in `STATISTICS_BLOCK_BYTES`, and
-        zarr fetches them with one request. The rows of a block are those of
+        and one read from zarr per chunk. A block of this array spans the
+        stored column chunks that fit in `STATISTICS_BLOCK_BYTES`, and zarr
+        fetches them together in one read. The rows of a block are those of
         a stored chunk, as in `rawData`. The array is meant for passes that
         read the whole matrix: selecting a few columns from it reads every
         stored chunk of their blocks.
@@ -456,6 +466,7 @@ class Assay:
         Returns:
 
         """
+        name = member_name(name, "name")
         feat_idx = self._percent_feature_index(feat_pattern, name)
         if feat_idx is None:
             return
@@ -511,10 +522,9 @@ class Assay:
         Returns:
 
         """
-        self.attrs["percentFeatures"] = {
-            **self.attrs["percentFeatures"],
-            name: feat_pattern,
-        }
+        with attrs_lock:
+            patterns = {**self.attrs["percentFeatures"], name: feat_pattern}
+            set_attrs(self.z, {"percentFeatures": patterns})
         if total is None:
             return
         if total.sum() == 0:
@@ -728,38 +738,51 @@ class Assay:
             "log_transform": log_transform,
             "renormalize_subset": renormalize_subset,
         }
-        if location in self.z:
-            if (
-                subset_hash == self.z[location].attrs["subset_hash"]
-                and subset_params == self.z[location].attrs["subset_params"]
-            ):
-                logger.info(
-                    f"Using existing normalized data with cell key {cell_key} and feat key {feat_key}"
-                )
-                if update_keys:
-                    self.attrs["latest_feat_key"] = (
-                        feat_key.split("__", 1)[1] if feat_key != "I" else "I"
-                    )
-                    self.attrs["latest_cell_key"] = cell_key
-                return from_zarr(self.z[location + "/data"], inline_array=True)
-            else:
-                # Creating group here to overwrite all children
-                self.z.create_group(location, overwrite=True)
-        vals = self.normed(
-            cell_idx,
-            feat_idx,
-            log_transform=log_transform,
-            renormalize_subset=renormalize_subset,
-        )
-        dask_to_zarr(vals, self.z, location + "/data", batch_size, self.nthreads)
-        self.z[location].attrs["subset_hash"] = subset_hash
-        self.z[location].attrs["subset_params"] = subset_params
-        if update_keys:
-            self.attrs["latest_feat_key"] = (
-                feat_key.split("__", 1)[1] if feat_key != "I" else "I"
+        method = getattr(self.normMethod, "__qualname__", "<no name>")
+        asked = {
+            "n_cells": len(cell_idx),
+            "cells": digest(cell_idx),
+            "features": digest(feat_idx),
+            "subset_hash": subset_hash,
+            **subset_params,
+            # A lambda or a partial has no name of its own. It is told by its
+            # place in memory, so another session makes the data again.
+            "normalization": repr(self.normMethod) if "<" in method else method,
+            "size_factor": self.sf,
+        }
+        stored = reusable_result(reopened(self.z), location, asked)
+        if stored is not None:
+            logger.info(
+                f"Using existing normalized data with cell key {cell_key} and feat key {feat_key}"
             )
-            self.attrs["latest_cell_key"] = cell_key
-        return from_zarr(self.z[location + "/data"], inline_array=True)
+            if "made_from" not in stored.attrs:
+                # Scarf 0.36.0 and earlier did not tell the method and the size factor
+                del asked["normalization"], asked["size_factor"]
+                set_attrs(stored, {"made_from": asked})
+        else:
+            vals = self.normed(
+                cell_idx,
+                feat_idx,
+                log_transform=log_transform,
+                renormalize_subset=renormalize_subset,
+            )
+            with new_result(self.z, location, asked) as stored:
+                dask_to_zarr(vals, stored, "data", batch_size, self.nthreads)
+                # Scarf 0.36.0 needs both to open the data
+                set_attrs(
+                    stored, {"subset_hash": subset_hash, "subset_params": subset_params}
+                )
+        if update_keys:
+            set_attrs(
+                self.z,
+                {
+                    "latest_feat_key": (
+                        feat_key.split("__", 1)[1] if feat_key != "I" else "I"
+                    ),
+                    "latest_cell_key": cell_key,
+                },
+            )
+        return from_zarr(stored["data"], inline_array=True)
 
     def iter_normed_feature_wise(
         self,
@@ -842,8 +865,8 @@ class Assay:
 
         from .writers import create_zarr_obj_array
 
-        def write_wrapper(idx: str, v: np.ndarray) -> None:
-            create_zarr_obj_array(g, idx, v, np.float64, True, False)
+        def write_wrapper(idx: int, v: np.ndarray) -> None:
+            create_zarr_obj_array(g, str(idx), v, np.float64, True, False)
             return None
 
         if "prenormed" in self.z and overwrite is False:
@@ -941,6 +964,10 @@ class Assay:
             "z_scale": z_scale,
             "norm_params": norm_params,
         }
+        if not smoothen:
+            # Scarf 0.36.0 and earlier stored these bins in the order of the store.
+            # This entry, which their records lack, has them calculated again.
+            params["cells_ordered"] = True
         location = f"aggregated_{cell_key}_{feat_key}_{ordering_key}"
         if (
             location in self.z
@@ -948,6 +975,11 @@ class Assay:
             and hashes == self.z[location].attrs["hashes"]
             and "params" in self.z[location].attrs
             and params == self.z[location].attrs["params"]
+            # Scarf 0.36.0 and earlier also kept a result without any feature
+            and (
+                location + "/valid_features" not in self.z
+                or self.z[location + "/valid_features"][:].any()
+            )
         ):
             logger.info(f"Using existing aggregated data from {location}")
         else:
@@ -967,6 +999,7 @@ class Assay:
                 ordering_idx = ordering_idx[ordered[ordering_idx]]
             feat_idx = []
             valid_feats = []
+            highest_mean = 0.0
             s = 0
             for df in self.iter_normed_feature_wise(
                 cell_key,
@@ -978,10 +1011,13 @@ class Assay:
             ):
                 if n_unordered > 0:
                     df = df[ordered]
-                valid_feats.extend(list((df.mean() > min_exp).values))
+                means = df.mean()
+                highest_mean = max(highest_mean, means.max())
+                valid_feats.extend(list((means > min_exp).values))
                 feat_idx.extend(list(df.columns))
+                df = df.reindex(ordering_idx)
                 if smoothen:
-                    df = rolling_window(df.reindex(ordering_idx).values, window_size)
+                    df = rolling_window(df.values, window_size)
                 if z_scale:
                     df = (df - df.mean(axis=0)) / df.std(axis=0)
                 df_mean = np.array(
@@ -989,6 +1025,13 @@ class Assay:
                 ).T
                 g[s : s + df_mean.shape[0]] = df_mean
                 s += df_mean.shape[0]
+            if not any(valid_feats):
+                del self.z[location]
+                raise ValueError(
+                    f"None of the {len(valid_feats)} features of '{feat_key}' has a mean normalized value above "
+                    f"`min_exp`={min_exp}, so there is nothing to aggregate. The highest mean is "
+                    f"{highest_mean:.2g}. Use a smaller `min_exp`."
+                )
 
             g = create_zarr_dataset(
                 self.z,
@@ -1008,8 +1051,7 @@ class Assay:
             )
             g[:] = np.array(valid_feats).astype(int)
 
-            self.z[location].attrs["hashes"] = hashes
-            self.z[location].attrs["params"] = params
+            set_attrs(self.z[location], {"hashes": hashes, "params": params})
 
         ret_val1 = from_zarr(self.z[location + "/data"], inline_array=True)
         ret_val2 = self.z[location + "/feature_indices"][:]
@@ -1081,7 +1123,7 @@ class RNAassay(Assay):
     normalization of scRNA-Seq data.
 
     Args:
-        z (z_hierarchy.Group): Zarr hierarchy where raw data is located
+        z (zarr.Group): Zarr hierarchy where raw data is located
         name (str): A label/name for assay.
         cell_data: Metadata class object for the cell attributes.
         **kwargs: kwargs to be passed to the Assay class
@@ -1093,14 +1135,15 @@ class RNAassay(Assay):
                 It is set to None until normed method is called.
     """
 
-    def __init__(self, z: z_hierarchy.Group, name: str, cell_data: MetaData, **kwargs):
+    def __init__(self, z: zarr.Group, name: str, cell_data: MetaData, **kwargs):
         super().__init__(z=z, name=name, cell_data=cell_data, **kwargs)
         self.normMethod = norm_lib_size
         if "size_factor" in self.attrs:
             self.sf = int(self.attrs["size_factor"])
         else:
             self.sf = 1000
-            self.attrs["size_factor"] = self.sf
+            if not self.z.read_only:
+                set_attrs(self.z, {"size_factor": self.sf})
         self.scalar = None
 
     def normed(
@@ -1138,9 +1181,6 @@ class RNAassay(Assay):
         if feat_idx is None:
             feat_idx = self.feats.active_index("I")
         counts = self.rawData[:, feat_idx][cell_idx, :]
-        norm_method_cache = self.normMethod
-        if log_transform:
-            self.normMethod = norm_lib_size_log
         if renormalize_subset:
             a = show_dask_progress(
                 counts.sum(axis=1), "Normalizing with feature subset", self.nthreads
@@ -1149,9 +1189,8 @@ class RNAassay(Assay):
             self.scalar = a
         else:
             self.scalar = self.cells.fetch_all(self.name + "_nCounts")[cell_idx]
-        val = self.normMethod(self, counts)
-        self.normMethod = norm_method_cache
-        return val
+        norm_method = norm_lib_size_log if log_transform else self.normMethod
+        return norm_method(self, counts)
 
     def set_feature_stats(self, cell_key: str) -> None:
         """Calculates summary statistics for the features of the assay using
@@ -1213,8 +1252,13 @@ class RNAassay(Assay):
         self.feats.insert(
             "normed_n", n_cells.astype(float), overwrite=True, location=identifier
         )
-        self.z[stats_loc].attrs["subset_hash"] = self._create_subset_hash(
-            cell_idx, self.feats.active_index(feat_key)
+        set_attrs(
+            self.z[stats_loc],
+            {
+                "subset_hash": self._create_subset_hash(
+                    cell_idx, self.feats.active_index(feat_key)
+                )
+            },
         )
         self.feats.unmount_location(identifier)
         return None
@@ -1401,12 +1445,12 @@ class ATACassay(Assay):
     """This subclass of Assay is designed for feature selection and
     normalization of scATAC-Seq data."""
 
-    def __init__(self, z: z_hierarchy.Group, name: str, cell_data: MetaData, **kwargs):
+    def __init__(self, z: zarr.Group, name: str, cell_data: MetaData, **kwargs):
         """This Assay subclass is designed for feature selection and
         normalization of scATAC-Seq data.
 
         Args:
-            z (z_hierarchy.Group): Zarr hierarchy where raw data is located
+            z (zarr.Group): Zarr hierarchy where raw data is located
             name (str): A label/name for assay.
             cell_data: Metadata class object for the cell attributes.
             **kwargs:
@@ -1484,8 +1528,9 @@ class ATACassay(Assay):
         self.feats.insert(
             "prevalence", prevalence.astype(float), overwrite=True, location=identifier
         )
-        self.z[stats_loc].attrs["subset_hash"] = self._create_subset_hash(
-            cell_idx, feat_idx
+        set_attrs(
+            self.z[stats_loc],
+            {"subset_hash": self._create_subset_hash(cell_idx, feat_idx)},
         )
         self.feats.unmount_location(identifier)
         return None
@@ -1533,7 +1578,7 @@ class ADTassay(Assay):
     (feature-barcodes library) data from CITE-Seq experiments.
 
     Args:
-        z (z_hierarchy.Group): Zarr hierarchy where raw data is located
+        z (zarr.Group): Zarr hierarchy where raw data is located
         name (str): A label/name for assay.
         cell_data: Metadata class object for the cell attributes.
         **kwargs:
@@ -1542,7 +1587,7 @@ class ADTassay(Assay):
         normMethod: Pointer to the function to be used for normalization of the raw data
     """
 
-    def __init__(self, z: z_hierarchy.Group, name: str, cell_data: MetaData, **kwargs):
+    def __init__(self, z: zarr.Group, name: str, cell_data: MetaData, **kwargs):
         """This subclass of Assay is designed for normalization of ADT/HTO
         (feature-barcodes library) data from CITE-Seq experiments."""
         super().__init__(z=z, name=name, cell_data=cell_data, **kwargs)

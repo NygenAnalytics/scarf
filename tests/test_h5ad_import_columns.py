@@ -39,7 +39,7 @@ def assert_column(column, dtype, values):
     np.testing.assert_array_equal(column[:], np.array(values, dtype=dtype))
     # A plain array: no object codec and no attributes that 0.32.1 lacks.
     assert column.dtype.kind in "Ubiuf"
-    assert column.filters is None
+    assert column.filters == ()
     assert dict(column.attrs) == {}
 
 
@@ -131,7 +131,10 @@ def test_categorical_and_nullable_obs_columns_import_as_plain_arrays(
     assert not [message for message in scarf_warnings if "Skipping" in message]
 
     ds = scarf.DataStore(
-        store.store.path, nthreads=1, min_features_per_cell=0, min_cells_per_feature=0
+        str(store.store.root),
+        nthreads=1,
+        min_features_per_cell=0,
+        min_cells_per_feature=0,
     )
     assert ds.cells.fetch_all("I").all()
     for name, (_, dtype, stored) in GROUP_COLUMNS.items():
@@ -386,7 +389,10 @@ def test_dataset_column_of_the_wrong_length_is_skipped_with_a_warning(
         assert len([m for m in scarf_warnings if f"'{name}'" in m]) == 1, name
     # Every stored column has one row per cell, so the store opens.
     ds = scarf.DataStore(
-        store.store.path, nthreads=1, min_features_per_cell=0, min_cells_per_feature=0
+        str(store.store.root),
+        nthreads=1,
+        min_features_per_cell=0,
+        min_cells_per_feature=0,
     )
     assert ds.cells.N == N_CELLS
 
@@ -474,7 +480,7 @@ def test_text_with_non_ascii_characters_imports_as_utf8(write_h5ad, import_h5ad)
     assert features["family"][:].tolist() == ["интерферон", "kinase"] * 3
     for column in [cells["ids"], cells["label"], features["names"], features["family"]]:
         assert column.dtype.kind == "U"
-        assert column.filters is None
+        assert column.filters == ()
 
 
 def test_reader_yields_group_columns_as_numpy_arrays(write_h5ad, open_h5ad):

@@ -352,7 +352,7 @@ def open_older_store(write_store, load_datastore):
         name, cell_ids, tables = dataset
         path = write_store(f"{name}.zarr", cell_ids, tables)
         features = zarr.open(str(path), mode="r+")[f"{assay}/featureData"]
-        features.create_dataset("ids", data=np.array(ids_in_store), overwrite=True)
+        features.create_array("ids", data=np.array(ids_in_store), overwrite=True)
         assert stored_ids(path, assay) == ids_in_store
         return load_datastore(path, **kwargs)
 
@@ -698,3 +698,97 @@ def test_keys_of_a_name_repeated_many_times_take_linear_time():
     assert len(keys) == 20_000
     assert list(keys)[:3] == ["NA", "NA_1", "NA_2"]
     assert seconds < 5
+
+
+@pytest.mark.parametrize(
+    "second", [("a", "b"), ("a", "b", "x"), ("b", "a", "c")], ids=lambda x: "-".join(x)
+)
+def test_other_cells_are_not_merged_into_an_existing_file(
+    tmp_path, open_datasets, second
+):
+    panels = {"RNA": ["g1", "g2"], "ADT": ["p1", "p2"]}
+    datasets = {
+        name: make_dataset(name, 6, seed, **panels) for seed, name in enumerate("abcx")
+    }
+    stores = dict(zip(datasets, open_datasets(datasets.values(), default_assay="RNA")))
+    path = tmp_path / "merged.zarr"
+
+    def merge(names, assay):
+        merge_assays(
+            path, [stores[n] for n in names], [datasets[n] for n in names], assay
+        )
+
+    merge("abc", "RNA")
+    before = {p: p.read_bytes() for p in path.rglob("*") if p.is_file()}
+
+    # Two datasets have another number of cells, the others have other cells or
+    # the same ones in another order.
+    with pytest.raises(
+        ValueError, match=r"merged\.zarr` exists and holds other cells, .* another name"
+    ):
+        merge(second, "ADT")
+
+    assert {p: p.read_bytes() for p in path.rglob("*") if p.is_file()} == before
+    merge("abc", "ADT")
+    assert zarr.open(str(path), mode="r")["ADT/counts"].shape == (18, 2)
+
+
+@pytest.mark.parametrize("workspace", [None, "ws"])
+def test_an_existing_assay_is_replaced_only_when_asked(
+    tmp_path, open_datasets, workspace
+):
+    datasets = [make_dataset(name, 6, 1, RNA=["g1", "g2"]) for name in "ab"]
+    stores = open_datasets(datasets)
+    path = tmp_path / "merged.zarr"
+
+    def merge(**kwargs):
+        scarf.AssayMerge(
+            zarr_path=str(path),
+            assays=[ds.RNA for ds in stores],
+            names=["a", "b"],
+            merge_assay_name="RNA",
+            chunk_size=CHUNKS,
+            out_workspace=workspace,
+            **kwargs,
+        ).dump(nthreads=1)
+
+    def counts():
+        location = "RNA/counts" if workspace is None else "matrices/RNA/counts"
+        return zarr.open(str(path), mode="r")[location][:]
+
+    merge()
+    first = counts()
+    assert first.sum() > 0
+    # Other counts in the same cells
+    for ds in stores:
+        ds.RNA._counts[:] = ds.RNA._counts[:] * 10
+
+    with pytest.raises(ValueError, match="already contains RNA assay"):
+        merge()
+    np.testing.assert_array_equal(counts(), first)
+
+    merge(overwrite=True)
+    np.testing.assert_array_equal(counts(), first * 10)
+
+
+def test_the_order_of_a_join_of_polars_does_not_matter(
+    tmp_path, open_datasets, monkeypatch
+):
+    """Polars does not promise the order of the rows that a join returns."""
+    import polars as pl
+
+    join = pl.DataFrame.join
+    monkeypatch.setattr(
+        pl.DataFrame, "join", lambda *args, **kwargs: join(*args, **kwargs).reverse()
+    )
+    datasets = [
+        make_dataset("a", 12, seed=1, RNA=["g3", "g1", "g2"]),
+        make_dataset("b", 7, seed=2, RNA=["g2", "g4", "g3"]),
+    ]
+    stores = open_datasets(datasets, assay_types={"RNA": "RNA"})
+    path = tmp_path / "merged.zarr"
+
+    merge_assays(path, stores, datasets, "RNA")
+
+    ids = ["g3", "g1", "g2", "g4"]
+    assert_merged_assay(path, datasets, "RNA", ids, [f"{x} name" for x in ids])

@@ -6,7 +6,7 @@ from typing import Iterable, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
-from zarr.core import Array as zarrArrayType
+from zarr import Array as zarrArrayType
 
 from .ann import AnnStream
 from .datastore.datastore import DataStore

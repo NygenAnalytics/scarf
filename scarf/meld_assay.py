@@ -18,9 +18,9 @@ import numpy as np
 import pandas as pd
 from numba import jit
 from scipy.sparse import coo_matrix
-from zarr import hierarchy
+import zarr
 
-from .utils import controlled_compute, logger, tqdmbar
+from .utils import clean_array, controlled_compute, logger, set_attrs, tqdmbar
 from .writers import create_zarr_count_assay
 
 __all__ = ["GffReader", "coordinate_melding"]
@@ -361,7 +361,8 @@ def get_feature_mappings(
         )
     feats_ids = np.array(feats_ids)
     feats_names = np.array(feats_names)
-    cross_indices = np.array(cross_indices, dtype=object)
+    # np.array would make a table of lists that are equally long
+    cross_indices = np.fromiter(cross_indices, dtype=object)
     if n_no_match == len(cross_indices):
         logging.critical(
             "None of the provided features overlap with the peak coordinates. "
@@ -383,7 +384,7 @@ def get_feature_mappings(
 
 def create_counts_mat(
     assay,
-    store: hierarchy,
+    store: zarr.Array,
     cross_map: np.ndarray,
     scalar_coeff: float,
     renormalization: bool,
@@ -423,7 +424,9 @@ def create_counts_mat(
         df["fidx"] = feat_idx
         df = df.groupby("fidx").sum().T
         if renormalization:
-            df = (scalar_coeff * df) / df.sum(axis=1).values.reshape(-1, 1)
+            # clean_array makes the total of a cell without values 1
+            total = clean_array(df.sum(axis=1).values, 1)
+            df = (scalar_coeff * df) / total.reshape(-1, 1)
         assert df.shape[1] == idx.shape[0]
 
         coord_renamer = dict(enumerate(df.columns))
@@ -473,7 +476,7 @@ def coordinate_melding(
     feat_ids, feat_names, mappings = get_feature_mappings(peaks_bed, feature_bed)
 
     g = create_zarr_count_assay(
-        z=assay.z["/"],
+        z=assay.root,
         assay_name=new_assay_name,
         workspace=workspace,
         chunk_size=assay.rawData.chunksize,
@@ -482,6 +485,9 @@ def coordinate_melding(
         feat_names=feat_names,
         dtype="float",
     )
+    # `DataStore.add_melded_assay` replaces assays with this record only
+    parent = "" if workspace is None else f"{workspace}/"
+    set_attrs(assay.root[f"{parent}{new_assay_name}"], {"melded_from": assay.name})
 
     create_counts_mat(
         assay=assay,
