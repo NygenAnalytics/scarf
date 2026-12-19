@@ -279,6 +279,116 @@ def test_the_default_assay_is_kept_for_the_next_opening(write_store, load_datast
     assert load_datastore(path)._defaultAssay == "ADT"
 
 
+@pytest.fixture
+def rna_store_with_adt(write_store, load_datastore):
+    """Returns a prepared store whose default assay is RNA.
+
+    Five cells have 4 of the 12 proteins, and the others have all.
+    """
+    rna = make_counts() + 1
+    adt = make_counts(1) + 1
+    adt[:5, 4:] = 0
+    proteins = [f"P{i}" for i in range(len(GENES))]
+    path = write_store(
+        "two.zarr",
+        [f"cell{i}" for i in range(N_CELLS)],
+        {"RNA": (rna, GENES, GENES), "ADT": (adt, proteins, proteins)},
+    )
+    load_datastore(path, default_assay="RNA")
+    return path
+
+
+@pytest.mark.parametrize("assay", ["RNA", "ADT"])
+def test_a_read_only_store_takes_a_default_assay_for_the_session(
+    rna_store_with_adt, load_datastore, messages, assay
+):
+    files = stored_files(rna_store_with_adt)
+
+    ds = load_datastore(rna_store_with_adt, zarr_mode="r", default_assay=assay)
+
+    assert ds._get_assay(None) is getattr(ds, assay)
+    assert stored_files(rna_store_with_adt) == files
+    assert not any("changed" in m for m in messages)
+    # The next session has the stored default again
+    assert load_datastore(rna_store_with_adt, zarr_mode="r")._defaultAssay == "RNA"
+
+
+def test_a_read_only_store_refuses_an_unknown_default_assay(
+    rna_store_with_adt, load_datastore
+):
+    files = stored_files(rna_store_with_adt)
+
+    with pytest.raises(ValueError, match="default assay name: HTO was not found"):
+        load_datastore(rna_store_with_adt, zarr_mode="r", default_assay="HTO")
+
+    assert stored_files(rna_store_with_adt) == files
+
+
+def test_a_default_assay_is_stored_when_the_store_can_be_written(
+    rna_store_with_adt, load_datastore, messages
+):
+    ds = load_datastore(rna_store_with_adt, default_assay="ADT")
+
+    assert ds._defaultAssay == "ADT"
+    assert "Default assay changed from RNA to ADT" in messages
+    assert load_zarr(str(rna_store_with_adt), "r").attrs["defaultAssay"] == "ADT"
+
+
+def test_a_read_only_store_keeps_cells_with_few_features_of_the_default_assay(
+    rna_store_with_adt, messages
+):
+    files = stored_files(rna_store_with_adt)
+
+    ds = scarf.DataStore(
+        str(rna_store_with_adt), zarr_mode="r", default_assay="ADT", nthreads=1
+    )
+
+    assert ds.cells.fetch_all("I").all()
+    assert stored_files(rna_store_with_adt) == files
+    (message,) = [m for m in messages if "stay selected" in m]
+    assert message.startswith("5 of the selected cells have at most 10 features of ADT")
+
+    # A session that can write takes them out of the selection
+    messages.clear()
+    ds = scarf.DataStore(str(rna_store_with_adt), default_assay="ADT", nthreads=1)
+    assert ds.cells.fetch_all("I").tolist() == [False] * 5 + [True] * (N_CELLS - 5)
+    assert not any("stay selected" in m for m in messages)
+
+
+def test_the_default_assay_of_a_read_only_store_is_set_for_the_session(
+    rna_store_with_adt, load_datastore
+):
+    files = stored_files(rna_store_with_adt)
+    ds = load_datastore(rna_store_with_adt, zarr_mode="r")
+
+    ds.set_default_assay("ADT")
+
+    assert ds._get_assay(None) is ds.ADT
+    assert stored_files(rna_store_with_adt) == files
+
+
+def test_the_graph_of_the_session_s_default_assay_is_used(
+    rna_store_with_adt, load_datastore
+):
+    ds = load_datastore(rna_store_with_adt)
+    for assay in ("RNA", "ADT"):
+        ds.make_graph(from_assay=assay, feat_key="I", k=5, dims=4, n_centroids=6)
+    # Only ADT has the clusters, so the graph of RNA cannot be scored with them
+    ds.cells.insert("ADT_group", np.arange(N_CELLS) % 3)
+    files = stored_files(rna_store_with_adt)
+
+    ds = load_datastore(rna_store_with_adt, zarr_mode="r", default_assay="ADT")
+
+    assert ds._get_latest_knn_loc().startswith("ADT/")
+    # The scores come from cells that NumPy's global generator draws
+    np.random.seed(0)
+    scores = ds.metric_silhouette(res_label="group")
+    np.random.seed(0)
+    expected = ds.metric_silhouette(res_label="group", from_assay="ADT")
+    np.testing.assert_array_equal(scores, expected)
+    assert stored_files(rna_store_with_adt) == files
+
+
 def test_umap_with_a_density_map_reads_the_stored_neighbours(store, load_datastore):
     ds = load_datastore(store)
     ds.make_graph(feat_key="I", k=5, dims=4, n_centroids=6)

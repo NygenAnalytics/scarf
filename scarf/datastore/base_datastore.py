@@ -63,9 +63,10 @@ class BaseDataStore:
         assay_types: A dictionary with keys as assay names present in the Zarr file and values as either one of:
                      'RNA', 'ADT', 'ATAC' or 'GeneActivity'
         default_assay: Name of assay that should be considered as default. It is mandatory to provide this value
-                       when DataStore loads a Zarr file for the first time
+                       when DataStore loads a Zarr file for the first time. The Zarr file keeps it for the next time,
+                       unless `zarr_mode` is 'r'
         min_features_per_cell: Minimum number of non-zero features in a cell. If lower than this then the cell
-                               will be filtered out.
+                               will be filtered out. With `zarr_mode` 'r' the cells stay as the Zarr file has them.
         min_cells_per_feature: Minimum number of cells where a feature has a non-zero value. Genes with values
                                less than this will be filtered out
         mito_pattern: Regex pattern to capture mitochondrial genes. The pattern is matched from the start of each
@@ -160,7 +161,8 @@ class BaseDataStore:
         """This function sets a given assay name as defaultAssay attribute. If
         `assay_name` value is None then the top-level directory attributes in
         the Zarr file are looked up for presence of previously used default
-        assay.
+        assay. A store that is open only for reading keeps the default assay it
+        has, and `assay_name` is the default for this session.
 
         Args:
             assay_name: Name of the assay to be considered for setting as default.
@@ -183,12 +185,13 @@ class BaseDataStore:
                     )
         else:
             if assay_name in self.assay_names:
-                if "defaultAssay" in self.zw.attrs:
-                    if assay_name != self.zw.attrs["defaultAssay"]:
-                        logger.info(
-                            f"Default assay changed from {self.zw.attrs['defaultAssay']} to {assay_name}"
-                        )
-                set_attrs(self.zw, {"defaultAssay": assay_name})
+                if not self.zw.read_only:
+                    if "defaultAssay" in self.zw.attrs:
+                        if assay_name != self.zw.attrs["defaultAssay"]:
+                            logger.info(
+                                f"Default assay changed from {self.zw.attrs['defaultAssay']} to {assay_name}"
+                            )
+                    set_attrs(self.zw, {"defaultAssay": assay_name})
             else:
                 raise ValueError(
                     f"ERROR: The provided default assay name: {assay_name} was not found. "
@@ -480,7 +483,14 @@ class BaseDataStore:
                     cur_index = self.cells.fetch_all("I")
                     nbv = bv & cur_index
                     if all(nbv == cur_index) is False:
-                        self.cells.update_key(bv, key="I")
+                        if self.zw.read_only:
+                            logger.warning(
+                                f"{(cur_index & ~bv).sum()} of the selected cells have at most {min_features} "
+                                f"features of {from_assay}. They stay selected, because the store is open only "
+                                f"for reading."
+                            )
+                        else:
+                            self.cells.update_key(bv, key="I")
 
     @staticmethod
     def _col_renamer(from_assay: str, cell_key: str, suffix: str) -> str:
@@ -502,7 +512,8 @@ class BaseDataStore:
         return ret_val
 
     def set_default_assay(self, assay_name: str) -> None:
-        """Override assigning of default assay.
+        """Override assigning of default assay. A store that is open only for reading keeps the default assay
+        it has, and `assay_name` is the default for this session.
 
         Args:
             assay_name: Name of the assay that should be set as default.
@@ -516,7 +527,8 @@ class BaseDataStore:
             available = ", ".join(self.assay_names)
             raise ValueError(f"Assay '{assay_name}' not found. Available assays: {available}")
         self._defaultAssay = assay_name
-        set_attrs(self.zw, {"defaultAssay": assay_name})
+        if not self.zw.read_only:
+            set_attrs(self.zw, {"defaultAssay": assay_name})
 
     def get_cell_vals(
         self,

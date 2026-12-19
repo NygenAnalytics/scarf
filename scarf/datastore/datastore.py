@@ -45,9 +45,10 @@ class DataStore(MappingDatastore):
         assay_types: A dictionary with keys as assay names present in the Zarr file and values as either one of:
                      'RNA', 'ADT', 'ATAC' or 'GeneActivity'.
         default_assay: Name of assay that should be considered as default. It is mandatory to provide this value
-                       when DataStore loads a Zarr file for the first time.
+                       when DataStore loads a Zarr file for the first time. The Zarr file keeps it for the next time,
+                       unless `zarr_mode` is 'r'.
         min_features_per_cell: Minimum number of non-zero features in a cell. If lower than this then the cell
-                               will be filtered out.
+                               will be filtered out. With `zarr_mode` 'r' the cells stay as the Zarr file has them.
         min_cells_per_feature: Minimum number of cells where a feature has a non-zero value. Genes with values
                                less than this will be filtered out.
         mito_pattern: Regex pattern to capture mitochondrial genes. The pattern is matched from the start of each
@@ -2347,7 +2348,7 @@ class DataStore(MappingDatastore):
 
         if use_latest_knn and knn_loc is None:
             if from_assay is None:
-                from_assay = self._load_default_assay()
+                from_assay = self._defaultAssay
             knn_loc = self._get_latest_knn_loc(from_assay)
             logger.info(
                 f"Using the latest knn graph at location: {knn_loc} for assay: {from_assay}"

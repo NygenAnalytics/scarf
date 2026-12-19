@@ -604,7 +604,7 @@ class GraphDataStore(BaseDataStore):
         """
         if from_assay is None:
             logger.info("Using default assay for KNN graph.")
-            from_assay = self._load_default_assay()
+            from_assay = self._defaultAssay
 
         if from_assay not in self.assay_names:
             raise ValueError(f"ERROR: Assay {from_assay} does not exist")
