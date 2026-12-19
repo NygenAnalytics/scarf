@@ -23,8 +23,8 @@ dependencies = [
     # plot_marker_heatmap needs dask 2024.4.2 on Python 3.13. Since 2024.8 dask regroups
     # the chunks of a selection, which takes up to 4 times the memory in mark_hvgs.
     "dask[array]>=2024.4.2,<=2024.7.1",
-    # Zarr needs fsspec 2024.12 for file systems that are not asynchronous.
-    "fsspec>=2024.12.0",
+    # Reading one file at a time through a cache needs fsspec 2025.9.
+    "fsspec>=2025.9.0",
     "h5py>=3.3.0",
     "hnswlib==0.8.0",
     "joblib",

@@ -215,10 +215,8 @@ def test_a_store_is_only_read_through_a_cache(store, cache):
         for mode in ("r+", "a", "w", "w-"):
             with pytest.raises(ValueError, match="through a cache.*mode 'r'"):
                 load_zarr(location, mode)
-        # The other caches of fsspec sometimes fail when threads read through them
-        if cache == "simplecache":
-            ds = open_store(location, zarr_mode="r")
-            np.testing.assert_array_equal(ds.RNA.rawData.compute(), COUNTS)
+        ds = open_store(location, zarr_mode="r")
+        np.testing.assert_array_equal(ds.RNA.rawData.compute(), COUNTS)
 
     assert contents(store) == before
 
@@ -275,16 +273,15 @@ def remote(store):
 def test_a_remote_store_is_read_directly_and_through_a_cache(remote, cache):
     address = f"{cache}{remote}"
 
-    # One chunk at a time, because only `simplecache` is safe for threads
-    with zarr.config.set({"async.concurrency": 1}):
-        for location in (
-            address,
-            fsspec.get_mapper(address),
-            FsspecStore.from_url(address),
-        ):
-            ds = open_store(location, zarr_mode="r")
-            np.testing.assert_array_equal(ds.z["RNA/counts"][:], COUNTS)
-            assert ds.cells.fetch_all("ids")[-1] == f"cell{N_CELLS - 1}"
+    for location in (
+        address,
+        fsspec.get_mapper(address),
+        FsspecStore.from_url(address),
+    ):
+        ds = open_store(location, zarr_mode="r")
+        # Threads read the chunks, several at once
+        np.testing.assert_array_equal(ds.RNA.rawData.compute(), COUNTS)
+        assert ds.cells.fetch_all("ids")[-1] == f"cell{N_CELLS - 1}"
 
 
 def test_an_address_in_memory_holds_a_store():

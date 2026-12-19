@@ -21,7 +21,7 @@ import zarr
 import zarr.errors
 from dask.array.core import Array
 from fsspec.implementations.asyn_wrapper import AsyncFileSystemWrapper
-from fsspec.implementations.cached import CachingFileSystem
+from fsspec.implementations.cached import CachingFileSystem, SimpleCacheFileSystem
 from fsspec.implementations.local import LocalFileSystem
 from fsspec.mapping import FSMap
 from loguru import logger as _loguru_logger
@@ -313,8 +313,13 @@ def _store_at(zarr_loc: ZARRLOC, mode: str) -> Any:
             )
         # A cache of S3 says that it is asynchronous, as S3 is, so Zarr does not
         # wrap it. It reads S3 on the event loop of fsspec, though, not on Zarr's.
+        # The caches other than `simplecache` list their files in a record that
+        # threads would change at the same time, so they read one file at a time.
+        one_file = (
+            None if isinstance(cache, SimpleCacheFileSystem) else asyncio.Semaphore(1)
+        )
         return FsspecStore(
-            AsyncFileSystemWrapper(cache, asynchronous=True),
+            AsyncFileSystemWrapper(cache, asynchronous=True, semaphore=one_file),
             read_only=True,
             path=store.path,
         )
