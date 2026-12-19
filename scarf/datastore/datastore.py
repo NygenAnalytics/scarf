@@ -672,7 +672,8 @@ class DataStore(MappingDatastore):
         """Returns a table of markers features obtained through
         `run_marker_search` for a given group.
 
-        The table contains names of marker features and feature ids are used as table index.
+        The table has one row for each marker. The column `feature_name` holds the name of the marker, and
+        `feature_index` its position in the feature metadata table. The index of the table only counts the rows.
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
