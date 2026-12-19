@@ -280,6 +280,19 @@ def test_a_new_group_is_zarr_format_2(tmp_path, mode):
     assert not (tmp_path / "s.zarr" / "zarr.json").exists()
 
 
+def test_a_group_is_created_beside_files(tmp_path):
+    (tmp_path / "s.zarr").mkdir()
+    (tmp_path / "s.zarr" / "index.json").write_text("mine")
+    path = str(tmp_path / "s.zarr")
+
+    with pytest.raises(FileExistsError):
+        load_zarr(path, "w-")
+    load_zarr(path, "a").create_group("new")
+
+    assert (tmp_path / "s.zarr" / "index.json").read_text() == "mine"
+    assert member_names(load_zarr(path, "r")) == ["new"]
+
+
 @pytest.mark.parametrize("mode", ["r", "r+", "a"])
 def test_a_group_of_another_format_is_refused_untouched(tmp_path, mode):
     path = tmp_path / "v3.zarr"

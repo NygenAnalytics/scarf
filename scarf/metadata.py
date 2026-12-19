@@ -340,6 +340,18 @@ class MetaData:
 
         if isinstance(values, np.ndarray) is False:
             values = np.array(values)
+        n = values.shape[0]
+        if n == self.N:
+            return values
+        self._verify_bool(key)
+        k = self.fetch_all(key)
+        v_n = k.sum()
+        if n != v_n:
+            raise ValueError(
+                f"ERROR: `values`  are of incorrect length ({n}). "
+                f" Chosen key ({key}) has {v_n} active rows"
+            )
+
         zero_chosen_here = False
         if auto_fill_disable is False:
             if values.dtype == bool:
@@ -347,7 +359,7 @@ class MetaData:
             elif np.issubdtype(values.dtype, np.integer):
                 try:
                     if np.isnan(fill_value):
-                        if min(values) > -1:
+                        if (values > -1).all():
                             fill_value = 0
                             zero_chosen_here = True
                         else:
@@ -355,35 +367,22 @@ class MetaData:
                 except TypeError:
                     raise ValueError("`fill_value should be an interger value. ")
 
-        n = values.shape[0]
-        if n == self.N:
-            return values
-        else:
-            self._verify_bool(key)
-            k = self.fetch_all(key)
-            v_n = k.sum()
-            if len(values) != v_n:
-                raise ValueError(
-                    f"ERROR: `values`  are of incorrect length ({n}). "
-                    f" Chosen key ({key}) has {v_n} active rows"
-                )
-            else:
-                dtype = values.dtype
-                if zero_chosen_here and (values == 0).any():
-                    # An unsigned type cannot hold -1
-                    example = -1 if dtype.kind == "i" else np.iinfo(dtype).max
-                    raise ValueError(
-                        f"ERROR: `values` hold 0, which the rows that `{key}` leaves out would get too. "
-                        f"Please provide a `fill_value` that marks them, such as {example}."
-                    )
-                if dtype.kind in "US":
-                    # Wide enough for the fill value, which would be cut to the width of `values`
-                    fill = np.array([str(fill_value)]).astype(dtype.kind)
-                    dtype = np.promote_types(dtype, fill.dtype)
-                a = np.empty(self.N, dtype=dtype)
-                a[k] = values
-                a[~k] = fill_value
-                return a
+        dtype = values.dtype
+        if zero_chosen_here and (values == 0).any():
+            # An unsigned type cannot hold -1
+            example = -1 if dtype.kind == "i" else np.iinfo(dtype).max
+            raise ValueError(
+                f"ERROR: `values` hold 0, which the rows that `{key}` leaves out would get too. "
+                f"Please provide a `fill_value` that marks them, such as {example}."
+            )
+        if dtype.kind in "US":
+            # Wide enough for the fill value, which would be cut to the width of `values`
+            fill = np.array([str(fill_value)]).astype(dtype.kind)
+            dtype = np.promote_types(dtype, fill.dtype)
+        a = np.empty(self.N, dtype=dtype)
+        a[k] = values
+        a[~k] = fill_value
+        return a
 
     def get_index_by(
         self, value_targets: List[Any], column: str, key: Optional[str] = None

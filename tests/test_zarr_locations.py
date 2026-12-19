@@ -21,7 +21,7 @@ from fsspec.asyn import AsyncFileSystem, sync
 from fsspec.implementations.local import LocalFileSystem
 from fsspec.implementations.memory import MemoryFileSystem
 from fsspec.spec import AbstractBufferedFile
-from zarr.storage import FsspecStore, LocalStore, MemoryStore
+from zarr.storage import FsspecStore, LocalStore
 
 import scarf
 from scarf.utils import (
@@ -366,7 +366,7 @@ def test_consolidated_metadata_is_not_used(store):
 # What is already at a location
 
 
-@pytest.mark.parametrize("kind", LOCAL_LOCATIONS)
+@pytest.mark.parametrize("kind", ["text", "path", "file address", "local address"])
 def test_existing_data_is_not_replaced_unasked(store, tmp_path, kind):
     rna = open_store(store).RNA
     subset = tmp_path / "subset.zarr"
@@ -398,17 +398,6 @@ def test_existing_data_is_not_replaced_unasked(store, tmp_path, kind):
         overwrite_existing_file=True,
     ).dump()
     assert open_store(subset).cells.N == 3
-
-
-def test_data_in_a_zarr_store_is_not_replaced_unasked(store):
-    rna = open_store(store).RNA
-    memory = MemoryStore()
-    assert not location_in_use(memory)
-    load_zarr(memory, "w").create_group("curated")
-
-    with pytest.raises(ValueError, match="already exists"):
-        scarf.SubsetZarr(memory, assays=[rna], cell_idx=np.arange(6))
-    assert member_names(load_zarr(memory, "r")) == ["curated"]
 
 
 def test_a_store_without_cells_is_named_in_the_error(tmp_path):

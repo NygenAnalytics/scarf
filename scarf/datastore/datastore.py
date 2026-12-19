@@ -175,7 +175,7 @@ class DataStore(MappingDatastore):
         This is a wrapper function for `filer_cells` and determines the threshold values to be used for each column.
         For each cell metadata column, the function models a normal distribution using the median value and standard
         deviation of the column and then determines the point estimates of values at `min_p` and `max_p`
-        fraction of densities.
+        fraction of densities. A column that has the same value for all cells filters nothing.
 
         Args:
             attrs: Column names to be used for filtering.
@@ -204,6 +204,12 @@ class DataStore(MappingDatastore):
                 )
                 continue
             a = self.cells.fetch_all(i)
+            if not a.max() > a.min():
+                # The limits would be NaN, which leaves out all cells
+                logger.warning(
+                    f"{i} has the same value for all cells or holds NaN. Will ignore {i} for filtering"
+                )
+                continue
             dist = norm(np.median(a), np.std(a))
             self.filter_cells(
                 attrs=[i], lows=[dist.ppf(min_p)], highs=[dist.ppf(max_p)]
@@ -311,6 +317,10 @@ class DataStore(MappingDatastore):
             raise TypeError(
                 f"ERROR: This method of feature selection can only be applied to RNAassay type of assay. "
                 f"The provided assay is {type(assay)} type"
+            )
+        if not self.cells.fetch_all(cell_key).any():
+            raise ValueError(
+                f"ERROR: No cells are selected, as `{cell_key}` is False for all cells"
             )
         if min_cells is None:
             min_cells = int(0.01 * self.cells.N)
@@ -918,7 +928,7 @@ class DataStore(MappingDatastore):
         Returns: None
         """
 
-        from ..writers import create_zarr_count_assay
+        from ..writers import create_zarr_count_assay, refuse_taken_name
 
         if assay_label is None:
             raise ValueError(
@@ -946,6 +956,7 @@ class DataStore(MappingDatastore):
                     f"ERROR: `{assay_label}` already exists, and the grouped assay would replace it. "
                     f"Please choose another `assay_label`"
                 )
+        refuse_taken_name(self.z, assay_label, self.workspace)
         groups = assay.feats.fetch_all(group_key)
         if exclude_values is None:
             exclude_values = [-1]
@@ -1022,6 +1033,7 @@ class DataStore(MappingDatastore):
         """
 
         from ..meld_assay import coordinate_melding
+        from ..writers import refuse_taken_name
 
         if assay_label is None:
             raise ValueError(
@@ -1043,6 +1055,7 @@ class DataStore(MappingDatastore):
                 f"ERROR: `{assay_label}` already exists, and the melded assay would replace it. "
                 f"Please choose another `assay_label`"
             )
+        refuse_taken_name(self.z, assay_label, self.workspace)
         feature_bed = pd.read_csv(external_bed_fn, header=None, sep="\t").sort_values(
             by=[0, 1]  # type: ignore
         )

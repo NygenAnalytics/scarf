@@ -111,6 +111,25 @@ def test_a_column_for_all_rows_may_hold_zeros_and_false(table):
     assert not table.fetch_all("flag")[~ACTIVE].any()
 
 
+def test_negative_integers_need_a_fill_value_only_for_rows_without_one(table):
+    complete = np.arange(N_ROWS) - 4
+
+    table.insert("shift", complete)
+
+    assert table.fetch_all("shift").tolist() == complete.tolist()
+    with pytest.raises(ValueError, match="fill_value"):
+        table.insert("part", complete[: ACTIVE.sum()], key="subset")
+    table.insert("part", complete[: ACTIVE.sum()], fill_value=9, key="subset")
+    assert table.fetch_all("part")[~ACTIVE].tolist() == [9, 9]
+
+
+def test_a_column_of_the_wrong_length_is_refused_for_its_length(table):
+    for values in ([-1, 2], [0, 1], [0.5], ["a"], []):
+        with pytest.raises(ValueError, match=rf"incorrect length \({len(values)}\)"):
+            table.insert("short", np.array(values), key="subset")
+    assert "short" not in table.columns
+
+
 @pytest.mark.parametrize("dtype", [np.int8, np.int64, np.uint8, np.uint32, np.uint64])
 def test_the_fill_value_that_the_error_names_can_be_used(table, dtype):
     values = np.arange(ACTIVE.sum(), dtype=dtype)

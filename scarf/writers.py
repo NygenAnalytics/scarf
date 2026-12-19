@@ -35,11 +35,13 @@ from .readers import SeuratReader
 from .utils import (
     controlled_compute,
     group_members,
+    is_location_of,
     logger,
     tqdmbar,
     show_dask_progress,
     load_zarr,
     location_in_use,
+    location_name,
     member_name,
     set_attrs,
     ZARRLOC,
@@ -215,6 +217,114 @@ def unique_feature_ids(
         return feat_ids
 
 
+def workspace_path(workspace: str | None) -> str:
+    """Returns what the names of the members of `workspace` start with."""
+    return "" if workspace is None else f"{member_name(workspace, 'workspace')}/"
+
+
+def _workspaces_with(group: zarr.Group, assay_name: str) -> Iterator[str]:
+    """Yields the path of each workspace below `group` that has an assay of this name."""
+    for name, member in group_members(group):
+        if not isinstance(member, zarr.Group) or name in ("cellData", "matrices"):
+            continue
+        if "is_assay" not in member.attrs:
+            yield from _workspaces_with(member, assay_name)
+        elif name == assay_name and group.path:
+            yield group.path
+
+
+def refuse_taken_name(z: zarr.Group, assay_name: str, workspace: str | None) -> None:
+    """Raises ValueError if a new assay would replace more than an assay of its own dataset.
+
+    It would replace a workspace of the same name, for example, or the counts
+    of another workspace. The counts of all workspaces are in `matrices`, by the
+    name of the assay, so assays of one name share them, as in a workspace and
+    its copy.
+    """
+    path = f"{workspace_path(workspace)}{assay_name}"
+    if path in z and "is_assay" not in z[path].attrs:
+        raise ValueError(
+            f"The store holds `{path}`, which is not an assay, and the new assay would replace it. "
+            f"Use another name for the assay."
+        )
+    if workspace is None or f"matrices/{assay_name}" not in z:
+        return
+    workspace = member_name(workspace, "workspace")
+    others = [x for x in _workspaces_with(z, assay_name) if x != workspace]
+    if others:
+        raise ValueError(
+            f"The workspace `{others[0]}` of this store has an assay `{assay_name}` too. Workspaces share the "
+            f"counts of assays with the same name, so its counts would be replaced. "
+            f"Use another name for the assay, or another store."
+        )
+
+
+def open_for_writing(
+    zarr_loc: ZARRLOC,
+    workspace: str | None,
+    assay_names: Iterable[str],
+    cell_ids: np.ndarray | None = None,
+) -> zarr.Group:
+    """Opens the store in which a writer puts a dataset.
+
+    A path or an address is a place, and what it holds is deleted. A store
+    object is a store that the caller has opened. The dataset is added to it,
+    so its other datasets and files that are not Scarf's stay as they are, and
+    a dataset that would replace something is refused before anything changes.
+
+    Args:
+        zarr_loc: A path, an address or a store object.
+        workspace: The workspace of the dataset, or None.
+        assay_names: The names of all assays that will be written.
+        cell_ids: The ids of the cells, for a writer that can also write into a
+                  dataset that is there. That dataset must hold the same cells
+                  in the same order. By default, no dataset may be there.
+
+    Returns:
+        The group at the root of the store.
+
+    Raises:
+        zarr.errors.ContainsGroupError: If the dataset is there and no
+            `cell_ids` are given.
+        ValueError: If the dataset is there and holds other cells, or for the
+            reasons of `refuse_taken_name`.
+    """
+    # Before the store is opened, as a name that is refused must not cost its content
+    cell_data = f"{workspace_path(workspace)}cellData"
+    names = [member_name(x, "assay_name") for x in assay_names]
+    if isinstance(zarr_loc, (str, os.PathLike)):
+        return load_zarr(zarr_loc, mode="w")
+    z = load_zarr(zarr_loc, mode="a")
+    if cell_data in z:
+        if cell_ids is None:
+            place = "" if workspace is None else f" in the workspace `{workspace}`"
+            raise zarr.errors.ContainsGroupError(
+                f"`{location_name(zarr_loc)}` holds a dataset already{place}. "
+                f"Use another workspace or another store."
+            )
+        refuse_other_cells(z, workspace, cell_ids, zarr_loc)
+    for name in names:
+        refuse_taken_name(z, name, workspace)
+    return z
+
+
+def refuse_other_cells(
+    z: zarr.Group, workspace: str | None, cell_ids: np.ndarray, zarr_loc: ZARRLOC
+) -> None:
+    """Raises ValueError unless the dataset in `z`, the store at `zarr_loc`, holds these cells in this order."""
+    ids = f"{workspace_path(workspace)}cellData/ids"
+    if ids not in z:
+        found = "an unfinished cell table"
+    elif not np.array_equal(z[ids][:], cell_ids):  # type: ignore
+        found = "other cells, or the same cells in another order"
+    else:
+        return
+    raise ValueError(
+        f"ERROR: The file at `{location_name(zarr_loc)}` exists and holds {found}. "
+        f"Use another workspace or another name."
+    )
+
+
 def create_zarr_count_assay(
     z: zarr.Group,
     assay_name: str,
@@ -228,7 +338,8 @@ def create_zarr_count_assay(
     """Creates and returns a Zarr array with name 'counts'.
 
     Feature ids that repeat are stored with a numbered suffix, as
-    `unique_feature_ids` renames them.
+    `unique_feature_ids` renames them. An assay of the same name is replaced,
+    unless another workspace uses its counts.
 
     Args:
         z (zarr.Group):
@@ -244,11 +355,10 @@ def create_zarr_count_assay(
         A Zarr array.
     """
     assay_name = member_name(assay_name, "assay_name")
-    if workspace is None:
-        g = z.create_group(assay_name, overwrite=True)
-    else:
-        workspace = member_name(workspace, "workspace")
-        g = z.create_group(f"{workspace}/{assay_name}", overwrite=True)
+    refuse_taken_name(z, assay_name, workspace)
+    path = f"{workspace_path(workspace)}{assay_name}"
+    # Without a group to replace, `overwrite` would delete files of the caller
+    g = z.create_group(path, overwrite=path in z)
     set_attrs(g, {"is_assay": True, "misc": {}})
     # Ids that repeat break merges, which match features by id.
     feat_ids = unique_feature_ids(feat_ids, f"Feature ids of the {assay_name} assay")
@@ -258,7 +368,8 @@ def create_zarr_count_assay(
         g, "featureData/I", [True for _ in range(len(feat_ids))], "bool"
     )
     if workspace is not None:
-        g = z.create_group(f"matrices/{assay_name}", overwrite=True)
+        path = f"matrices/{assay_name}"
+        g = z.create_group(path, overwrite=path in z)
     return create_zarr_dataset(
         g, "counts", chunk_size, dtype, (n_cells, len(feat_ids)), overwrite=True
     )
@@ -276,10 +387,7 @@ def load_count_store(
 def create_cell_data(
     z: zarr.Group, workspace: Union[str, None], ids: np.ndarray, names: np.ndarray
 ) -> zarr.Group:
-    if workspace is None:
-        g = z.create_group("cellData")
-    else:
-        g = z.create_group(f"{member_name(workspace, 'workspace')}/cellData")
+    g = z.create_group(f"{workspace_path(workspace)}cellData")
     create_zarr_obj_array(g, "ids", ids, ids.dtype)
     create_zarr_obj_array(g, "names", names, names.dtype)
     create_zarr_obj_array(g, "I", [True for _ in range(len(ids))], "bool")
@@ -381,7 +489,8 @@ class CrToZarr:
 
     Args:
         cr: A CrReader object, containing the Cellranger data.
-        zarr_loc: The file name for the Zarr hierarchy or a store
+        zarr_loc: Path or address of the store, whose former content is deleted, or a store object, to which the
+                  dataset is added.
         chunk_size: The requested size of chunks to load into memory and process.
         dtype: the dtype of the data.
 
@@ -402,7 +511,7 @@ class CrToZarr:
         self.cr = cr
         self.chunkSizes = chunk_size
         self.workspace = workspace
-        self.z = load_zarr(zarr_loc=zarr_loc, mode="w")
+        self.z = open_for_writing(zarr_loc, workspace, self.cr.assayFeats.columns)
         create_cell_data(
             z=self.z,
             workspace=self.workspace,
@@ -614,7 +723,8 @@ class H5adToZarr:
 
     Args:
         h5ad: A H5adReader object, containing the Cellranger data.
-        zarr_loc: The file name for the Zarr hierarchy or a store
+        zarr_loc: Path or address of the store, whose former content is deleted, or a store object, to which the
+                  dataset is added.
         assay_name: the name of the assay (e. g. 'RNA')
         workspace: An optional workspace id.
         chunk_size: The requested size of chunks to load into memory and process.
@@ -645,7 +755,7 @@ class H5adToZarr:
             self.assayName = "RNA"
         else:
             self.assayName = assay_name
-        self.z = load_zarr(zarr_loc=zarr_loc, mode="w")
+        self.z = open_for_writing(zarr_loc, workspace, [self.assayName])
         self._ini_cell_data()
         create_zarr_count_assay(
             z=self.z,
@@ -751,7 +861,8 @@ class SeuratToZarr:
 
     Args:
         reader: A SeuratReader object, opened on the RDS file.
-        zarr_loc: The file name for the Zarr hierarchy or a store
+        zarr_loc: Path or address of the store, whose former content is deleted, or a store object, to which the
+                  dataset is added.
         workspace: An optional workspace id.
         chunk_size: The requested size of chunks to load into memory and process.
 
@@ -797,7 +908,7 @@ class SeuratToZarr:
                 x: self.reader.count_dtype(x, batch_size=int(chunk_size[0]))
                 for x in self.assayNames
             }
-            self.z = load_zarr(zarr_loc=zarr_loc, mode="w")
+            self.z = open_for_writing(zarr_loc, workspace, self.assayNames)
             self._ini_cell_data()
             for assay_name in self.assayNames:
                 create_zarr_count_assay(
@@ -916,7 +1027,8 @@ class NaboH5ToZarr:
 
     Args:
         h5: A Nabo h5 object containing the data.
-        zarr_loc: The file name for the Zarr hierarchy.
+        zarr_loc: Path or address of the store, whose former content is deleted, or a store object, to which the
+                  dataset is added.
         assay_name: the name of the assay (e. g. 'RNA')
         chunk_size: The requested size of chunks to load into memory and process.
         dtype: the dtype of the data.
@@ -948,7 +1060,7 @@ class NaboH5ToZarr:
             self.assayName = "RNA"
         else:
             self.assayName = assay_name
-        self.z = load_zarr(zarr_loc, mode="w")  # type: ignore
+        self.z = open_for_writing(zarr_loc, workspace, [self.assayName])
         self._ini_cell_data()
         create_zarr_count_assay(
             z=self.z,
@@ -1012,7 +1124,8 @@ class LoomToZarr:
 
     Args:
         loom: LoomReader object used to open Loom format file
-        zarr_loc: Output Zarr filename with path
+        zarr_loc: Path or address of the store, whose former content is deleted, or a store object, to which the
+                  dataset is added.
         assay_name: Name for the output assay. If not provided then automatically set to RNA
         chunk_size: Chunk size for the count matrix saved in Zarr file.
 
@@ -1043,7 +1156,7 @@ class LoomToZarr:
             self.assayName = "RNA"
         else:
             self.assayName = assay_name
-        self.z = load_zarr(zarr_loc, mode="w")
+        self.z = open_for_writing(zarr_loc, workspace, [self.assayName])
         self._ini_cell_data()
         create_zarr_count_assay(
             z=self.z,
@@ -1121,7 +1234,8 @@ class SparseToZarr:
 
     Args:
         csr_mat: A CSR format sparse matrix
-        zarr_loc: Output Zarr filename with path
+        zarr_loc: Path or address of the store, whose former content is deleted, or a store object, to which the
+                  dataset is added.
         cell_ids: Cell IDs for the cells in the dataset.
         feature_ids: Feature IDs for the features in the dataset.
         assay_name: Name for the output assay. If not provided then automatically set to RNA.
@@ -1176,7 +1290,7 @@ class SparseToZarr:
                 "ERROR: Number of feature ids are not same as number of features in the matrix"
             )
 
-        self.z = load_zarr(zarr_loc, mode="w")
+        self.z = open_for_writing(zarr_loc, workspace, [self.assayName])
         _ = create_cell_data(
             z=self.z,
             workspace=self.workspace,
@@ -1251,7 +1365,8 @@ class CSVtoZarr:
 
     Args:
         cr: A CSVReader object
-        zarr_loc: The file name for the Zarr hierarchy.
+        zarr_loc: Path or address of the store, whose former content is deleted, or a store object, to which the
+                  dataset is added.
         assay_name: A label for the assay. Ex. "RNA" or "ATAC"
         chunk_size: The requested size of chunks to load into memory and process.
         dtype: the dtype of the data.
@@ -1276,7 +1391,7 @@ class CSVtoZarr:
         self.assayName = assay_name
         self.chunkSizes = chunk_size
         self.workspace = workspace
-        self.z = load_zarr(zarr_loc, mode="w")
+        self.z = open_for_writing(zarr_loc, workspace, [self.assayName])
         if dtype is not None:
             self.dtype = dtype
         else:
@@ -1416,7 +1531,9 @@ class SubsetZarr:
     """Split Zarr file using a subset of cells.
 
     Args:
-        zarr_loc: Path for the output (subsetted) Zarr file
+        zarr_loc: Path or address for the output (subsetted) Zarr file, or a store object, to which the dataset is
+                  added. A dataset that the store object holds in the same workspace must have the same cells. Its
+                  assays with the names of the source assays are replaced.
         assays: Source assays to be subsetted. These assays must be from the same dataset
         cell_key: Name of a boolean column in cell metadata. The cells with value True are included in the
                   subset. Only used when cell_idx is None.
@@ -1424,8 +1541,10 @@ class SubsetZarr:
         reset_cell_filter: If True, then the cell filtering information is removed, i.e. even the filtered out cells
                            are set as True as in the 'I' column. To keep the filtering information set the value for
                            this parameter to False. (Default value: True)
-        overwrite_existing_file: If True, then overwrites the existing data. (Default value: False)
-        overwrite_cell_data: If True, then overwrites cell data (Default value: True)
+        overwrite_existing_file: If True, then everything at an existing path or address is deleted. It has no effect on
+                                 a store object. (Default value: False)
+        overwrite_cell_data: If True, then overwrites cell columns that a store object already holds
+                             (Default value: False)
     """
 
     def __init__(
@@ -1445,18 +1564,34 @@ class SubsetZarr:
         self.overCells = overwrite_cell_data
         self.inWorkspace = in_workspace
         self.outWorkspace = out_workspace
-        self.z = self._check_files(zarr_loc)
         self.assays = self._check_assays(assays)
         self.cellIdx = self._check_idx(cell_key, cell_idx)
+        # Last, because it can delete what is at the location
+        self.z = self._check_files(zarr_loc)
 
     def _check_files(self, zarr_loc: ZARRLOC):
-        if self.overFn is False and location_in_use(zarr_loc):
-            raise ValueError(
-                f"Zarr file with name: {zarr_loc} already exists.\n"
-                f"If you want to overwrite it then please set  overwrite_existing_file to True. "
-                f"No subsetting was performed."
-            )
-        return load_zarr(zarr_loc=zarr_loc, mode="w")
+        source = self.assays[0]
+        if location_in_use(zarr_loc):
+            whole_store = isinstance(zarr_loc, (str, os.PathLike))
+            if whole_store and self.overFn is False:
+                raise ValueError(
+                    f"Zarr file with name: {zarr_loc} already exists.\n"
+                    f"If you want to overwrite it then please set  overwrite_existing_file to True. "
+                    f"No subsetting was performed."
+                )
+            if is_location_of(zarr_loc, source.root) and (
+                whole_store or self.inWorkspace == self.outWorkspace
+            ):
+                raise ValueError(
+                    f"`{location_name(zarr_loc)}` holds the data that the subset is taken from, "
+                    f"which the subset would replace. Use another location."
+                )
+        return open_for_writing(
+            zarr_loc,
+            self.outWorkspace,
+            [x.name for x in self.assays],
+            cell_ids=source.cells.fetch_all("ids")[self.cellIdx],
+        )
 
     @staticmethod
     def _check_assays(assays):
@@ -1527,7 +1662,7 @@ class SubsetZarr:
         else:
             g: zarr.Group = self.z.create_group(cell_slot)
 
-        if self.outWorkspace is None:
+        if self.inWorkspace is None:
             cell_data = self.assays[0].root["cellData"]
         else:
             cell_data = self.assays[0].root[f"{self.inWorkspace}/cellData"]

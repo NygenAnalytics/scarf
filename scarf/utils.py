@@ -308,7 +308,7 @@ def _store_at(zarr_loc: ZARRLOC, mode: str) -> Any:
             return store
         if mode != "r":
             raise ValueError(
-                f"{zarr_loc} is read through a cache, which keeps files that were replaced or deleted since. "
+                f"{location_name(zarr_loc)} is read through a cache, which keeps files that were replaced or deleted since. "
                 f"Open it with mode 'r', or use the address without the cache to change the store."
             )
         # A cache of S3 says that it is asynchronous, as S3 is, so Zarr does not
@@ -337,15 +337,23 @@ def _store_at(zarr_loc: ZARRLOC, mode: str) -> Any:
     return _LocalFolder(path, read_only=read_only)
 
 
+def location_name(zarr_loc: ZARRLOC) -> str:
+    """Returns the path or the address of `zarr_loc`, for a message."""
+    if isinstance(zarr_loc, FSMap):
+        return zarr_loc.fs.unstrip_protocol(zarr_loc.root)
+    return str(zarr_loc)
+
+
 def load_zarr(zarr_loc: ZARRLOC, mode: str, synchronizer: None = None) -> zarr.Group:
     """Opens or creates the Zarr group at `zarr_loc`, a path, an address or a Zarr store.
 
     The modes are Zarr's: "r" and "r+" open an existing group, read-only or
-    for writing; "a" opens a group or creates one; "w" creates a group and
-    replaces what is there; "w-" creates a group and fails if something is
-    there. A mode means the same for a store as for a path. Scarf creates
-    groups in Zarr format 2 and opens no other format. Consolidated metadata
-    is not used, because it does not follow what Scarf writes.
+    for writing; "a" opens a group, or creates one beside the files that are
+    there; "w" creates a group and replaces what is there; "w-" creates a
+    group and fails if something is there. A mode means the same for a store
+    as for a path. Scarf creates groups in Zarr format 2 and opens no other
+    format. Consolidated metadata is not used, because it does not follow what
+    Scarf writes.
 
     Args:
         zarr_loc: Path of a folder, or of a zipped store that ends in ".zip"; an address
@@ -383,11 +391,13 @@ def load_zarr(zarr_loc: ZARRLOC, mode: str, synchronizer: None = None) -> zarr.G
         )
     except (FileNotFoundError, zarr.errors.GroupNotFoundError) as error:
         if mode == "a":
-            return load_zarr(zarr_loc, "w-")
-        raise FileNotFoundError(f"There is no Zarr group at {zarr_loc}") from error
+            return zarr.create_group(_store_at(zarr_loc, mode), zarr_format=2)
+        raise FileNotFoundError(
+            f"There is no Zarr group at {location_name(zarr_loc)}"
+        ) from error
     if group.metadata.zarr_format != 2:
         raise ValueError(
-            f"{zarr_loc} holds a Zarr format {group.metadata.zarr_format} group, "
+            f"{location_name(zarr_loc)} holds a Zarr format {group.metadata.zarr_format} group, "
             "and Scarf reads and writes Zarr format 2"
         )
     return group
@@ -399,6 +409,12 @@ def location_in_use(zarr_loc: ZARRLOC) -> bool:
     if path is not None:
         return os.path.exists(path)
     return not sync(_store_at(zarr_loc, "r").is_empty(""))
+
+
+def is_location_of(zarr_loc: ZARRLOC, group: zarr.Group) -> bool:
+    """Returns whether `group` belongs to the store at `zarr_loc`, where something must be."""
+    # As text, because a store for reading is not equal to the same one for writing
+    return str(_store_at(zarr_loc, "r")) == str(group.store_path.store)
 
 
 def member_name(name: Any, argument: str) -> str:
