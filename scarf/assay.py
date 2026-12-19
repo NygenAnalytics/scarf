@@ -265,7 +265,7 @@ class Assay:
         # The root group, which the assay's own group is below.
         self.root = z
         self.attrs = self.z.attrs
-        if "percentFeatures" not in self.attrs:
+        if "percentFeatures" not in self.attrs and not self.z.read_only:
             set_attrs(self.z, {"percentFeatures": {}})
         self.normMethod = norm_dummy
         self.sf = None
@@ -1142,7 +1142,8 @@ class RNAassay(Assay):
             self.sf = int(self.attrs["size_factor"])
         else:
             self.sf = 1000
-            set_attrs(self.z, {"size_factor": self.sf})
+            if not self.z.read_only:
+                set_attrs(self.z, {"size_factor": self.sf})
         self.scalar = None
 
     def normed(

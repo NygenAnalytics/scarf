@@ -2,6 +2,7 @@
 root group of its assays, the file of its ANN index, its metadata columns, the
 names that callers give and stores that are open twice."""
 
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -9,6 +10,7 @@ import pytest
 import zarr
 
 import scarf
+from scarf.assay import ADTassay, Assay, ATACassay, RNAassay
 from scarf.metadata import MetaData
 from scarf.stored_results import digest
 from scarf.utils import load_zarr, logger, member_names
@@ -387,6 +389,89 @@ def test_the_graph_of_the_session_s_default_assay_is_used(
     expected = ds.metric_silhouette(res_label="group", from_assay="ADT")
     np.testing.assert_array_equal(scores, expected)
     assert stored_files(rna_store_with_adt) == files
+
+
+@pytest.mark.parametrize(
+    "assay, given, expected",
+    [
+        ("ADT", "RNA", RNAassay),
+        ("ADT", "ATAC", ATACassay),
+        ("RNA", "ADT", ADTassay),
+        ("RNA", "Assay", Assay),
+    ],
+)
+def test_a_read_only_store_takes_assay_types_for_the_session(
+    rna_store_with_adt, load_datastore, tmp_path, assay, given, expected
+):
+    written = Path(shutil.copytree(rna_store_with_adt, tmp_path / "written.zarr"))
+    files = stored_files(rna_store_with_adt)
+
+    ds = load_datastore(rna_store_with_adt, zarr_mode="r", assay_types={assay: given})
+
+    # The values are those of a store that keeps the type
+    assert type(getattr(ds, assay)) is expected
+    writer = load_datastore(written, assay_types={assay: given})
+    assert load_zarr(str(written), "r").attrs["assayTypes"][assay] == given
+    np.testing.assert_array_equal(
+        getattr(ds, assay).normed().compute(), getattr(writer, assay).normed().compute()
+    )
+    assert stored_files(rna_store_with_adt) == files
+    # The next session has the stored type again
+    again = getattr(load_datastore(rna_store_with_adt, zarr_mode="r"), assay)
+    assert type(again) is {"RNA": RNAassay, "ADT": ADTassay}[assay]
+
+
+@pytest.mark.parametrize("default_assay", [None, "RNA"])
+def test_a_store_that_was_never_opened_is_opened_for_writing_first(
+    store, load_datastore, default_assay
+):
+    files = stored_files(store)
+
+    with pytest.raises(
+        ValueError, match=r"nCells, nCounts, nFeatures of RNA .* with mode 'r\+'"
+    ):
+        load_datastore(store, zarr_mode="r", default_assay=default_assay)
+
+    assert stored_files(store) == files
+    load_datastore(store)
+    ds = load_datastore(store, zarr_mode="r", default_assay=default_assay)
+    np.testing.assert_array_equal(
+        ds.cells.fetch_all("RNA_nCounts"), make_counts().sum(axis=1)
+    )
+
+
+def test_a_read_only_store_refuses_a_pattern_that_it_has_no_percentages_for(
+    store, load_datastore
+):
+    load_datastore(store, mito_pattern="G1")
+    files = stored_files(store)
+
+    for arg_name, column in (
+        ("mito_pattern", "RNA_percentMito"),
+        ("ribo_pattern", "RNA_percentRibo"),
+    ):
+        with pytest.raises(
+            ValueError, match=rf"{column} .*`{arg_name}` 'G2'.* with mode 'r\+'"
+        ):
+            load_datastore(store, zarr_mode="r", **{arg_name: "G2"})
+
+    for settings in ({}, {"mito_pattern": "G1"}, {"mito_pattern": ""}):
+        load_datastore(store, zarr_mode="r", **settings)
+    assert stored_files(store) == files
+
+
+def test_a_read_only_store_without_percentages_opens_without_them(
+    store, load_datastore, messages
+):
+    load_datastore(store, mito_pattern="", ribo_pattern="")
+    files = stored_files(store)
+    messages.clear()
+
+    ds = load_datastore(store, zarr_mode="r")
+
+    assert "RNA_percentMito" not in ds.cells.columns
+    assert [m.split(" ")[0] for m in messages] == ["RNA_percentMito", "RNA_percentRibo"]
+    assert stored_files(store) == files
 
 
 def test_umap_with_a_density_map_reads_the_stored_neighbours(store, load_datastore):

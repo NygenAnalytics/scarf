@@ -61,7 +61,8 @@ class BaseDataStore:
     Args:
         zarr_loc: Path to Zarr file created using one of writer functions of Scarf
         assay_types: A dictionary with keys as assay names present in the Zarr file and values as either one of:
-                     'RNA', 'ADT', 'ATAC' or 'GeneActivity'
+                     'RNA', 'ADT', 'ATAC' or 'GeneActivity'. The Zarr file keeps them for the next time, unless
+                     `zarr_mode` is 'r'
         default_assay: Name of assay that should be considered as default. It is mandatory to provide this value
                        when DataStore loads a Zarr file for the first time. The Zarr file keeps it for the next time,
                        unless `zarr_mode` is 'r'
@@ -73,11 +74,13 @@ class BaseDataStore:
                       gene name and ignores case. With None (the default), the percentMito values and the pattern
                       saved in the Zarr file are kept, and a file without them uses '^MT-', which matches human
                       'MT-' and mouse 'mt-' genes. A pattern that differs from the saved one recomputes the
-                      values. An empty string skips the calculation.
+                      values, which needs `zarr_mode` 'r+'. An empty string skips the calculation.
         ribo_pattern: Regex pattern to capture ribosomal genes. It is handled like `mito_pattern` and saved as
                       percentRibo. A file without saved values uses 'RPS|RPL|MRPS|MRPL'.
         nthreads: Number of maximum threads to use in all multi-threaded functions
-        zarr_mode: For read-write mode use r+' or for read-only use 'r' (Default value: 'r+')
+        zarr_mode: For read-write mode use 'r+' or for read-only use 'r'. Opening with 'r' never changes the Zarr
+                   file. A file that Scarf has not opened before needs 'r+' once, to save the statistics of its cells
+                   and features. (Default value: 'r+')
         synchronizer: Must be None. Zarr 3 has no synchronizers, and every write that Scarf makes to a chunk
                       comes from one thread.
 
@@ -176,7 +179,8 @@ class BaseDataStore:
             else:
                 if len(self.assay_names) == 1:
                     assay_name = self.assay_names[0]
-                    set_attrs(self.zw, {"defaultAssay": assay_name})
+                    if not self.zw.read_only:
+                        set_attrs(self.zw, {"defaultAssay": assay_name})
                 else:
                     raise ValueError(
                         "ERROR: You have more than one assay data. "
@@ -243,9 +247,8 @@ class BaseDataStore:
             "assay_types={'assay1': 'RNA', 'assay2': 'ADT'} "
             "Just replace with actual assay names instead of assay1 and assay2"
         )
-        if "assayTypes" not in self.zw.attrs:
-            set_attrs(self.zw, {"assayTypes": {}})
-        z_attrs = dict(self.zw.attrs["assayTypes"])
+        stored_types = self.zw.attrs.get("assayTypes")
+        z_attrs = dict(stored_types or {})
         if custom_assay_types is None:
             custom_assay_types = {}
         for i in self.assay_names:
@@ -299,7 +302,7 @@ class BaseDataStore:
                     nthreads=self.nthreads,
                 ),
             )
-        if self.zw.attrs["assayTypes"] != z_attrs:
+        if stored_types != z_attrs and not self.zw.read_only:
             set_attrs(self.zw, {"assayTypes": z_attrs})
         return None
 
@@ -363,7 +366,8 @@ class BaseDataStore:
         percentRibo. These statistics are then populated into the cell metadata
         table. The statistics of an assay that are missing, and its nCells
         when `_load_assays` left it out, are computed with one call, so the
-        counts of the assay are read once.
+        counts of the assay are read once. A store that is open only for
+        reading cannot take new statistics.
 
         Args:
             min_features: Minimum features that a cell must have non-zero value before being filtered out.
@@ -375,6 +379,10 @@ class BaseDataStore:
                           skips the calculation.
 
         Returns:
+
+        Raises:
+            ValueError: If a store that is open only for reading lacks nCells, nCounts or nFeatures, or the
+                        percentages of a pattern that is given.
         """
         for from_assay in self.assay_names:
             assay = self._get_assay(from_assay)
@@ -386,6 +394,16 @@ class BaseDataStore:
             n_counts_pending = from_assay + "_nCounts" not in self.cells.columns
             n_feats_pending = from_assay + "_nFeatures" not in self.cells.columns
             if n_cells_pending or n_counts_pending or n_feats_pending:
+                if self.zw.read_only:
+                    missing = {
+                        "nCells": n_cells_pending,
+                        "nCounts": n_counts_pending,
+                        "nFeatures": n_feats_pending,
+                    }
+                    raise ValueError(
+                        f"The statistics {', '.join(k for k, v in missing.items() if v)} of {from_assay} are not "
+                        f"stored yet. Open the store once with mode 'r+' to calculate them."
+                    )
                 # These statistics read the whole matrix, so the pass reads
                 # several stored chunks per task. Sums of float counts along
                 # features keep the stored chunks, which fixes their rounding.
@@ -412,8 +430,8 @@ class BaseDataStore:
                     if pattern == "":
                         continue
                     var_name = from_assay + suffix
+                    saved_pattern = assay.attrs.get("percentFeatures", {}).get(var_name)
                     if pattern is None:
-                        saved_pattern = assay.attrs["percentFeatures"].get(var_name)
                         if saved_pattern is not None:
                             # The caller asked for no pattern, so the saved values stay
                             if saved_pattern != default_pattern:
@@ -422,7 +440,17 @@ class BaseDataStore:
                                     f"Pass `{arg_name}` to compute it with another pattern."
                                 )
                             continue
+                        if self.zw.read_only:
+                            logger.info(
+                                f"{var_name} is not stored and is left out, because the store is open only for reading."
+                            )
+                            continue
                         pattern = default_pattern
+                    elif pattern != saved_pattern and self.zw.read_only:
+                        raise ValueError(
+                            f"{var_name} is not stored for `{arg_name}` '{pattern}'. Open the store once with mode "
+                            f"'r+' to calculate it."
+                        )
                     feat_idx = assay._percent_feature_index(pattern, var_name)
                     if feat_idx is not None:
                         percent_features[var_name] = pattern

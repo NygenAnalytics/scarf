@@ -43,7 +43,8 @@ class DataStore(MappingDatastore):
     Args:
         zarr_loc: Path to Zarr file created using one of writer functions of Scarf.
         assay_types: A dictionary with keys as assay names present in the Zarr file and values as either one of:
-                     'RNA', 'ADT', 'ATAC' or 'GeneActivity'.
+                     'RNA', 'ADT', 'ATAC' or 'GeneActivity'. The Zarr file keeps them for the next time, unless
+                     `zarr_mode` is 'r'.
         default_assay: Name of assay that should be considered as default. It is mandatory to provide this value
                        when DataStore loads a Zarr file for the first time. The Zarr file keeps it for the next time,
                        unless `zarr_mode` is 'r'.
@@ -55,11 +56,13 @@ class DataStore(MappingDatastore):
                       gene name and ignores case. With None (the default), the percentMito values and the pattern
                       saved in the Zarr file are kept, and a file without them uses '^MT-', which matches human
                       'MT-' and mouse 'mt-' genes. A pattern that differs from the saved one recomputes the
-                      values. An empty string skips the calculation.
+                      values, which needs `zarr_mode` 'r+'. An empty string skips the calculation.
         ribo_pattern: Regex pattern to capture ribosomal genes. It is handled like `mito_pattern` and saved as
                       percentRibo. A file without saved values uses 'RPS|RPL|MRPS|MRPL'.
         nthreads: Number of maximum threads to use in all multi-threaded functions
-        zarr_mode: For read-write mode use r+' or for read-only use 'r'. (Default value: 'r+')
+        zarr_mode: For read-write mode use 'r+' or for read-only use 'r'. Opening with 'r' never changes the Zarr
+                   file. A file that Scarf has not opened before needs 'r+' once, to save the statistics of its cells
+                   and features. (Default value: 'r+')
         workspace: Workspace for the data
         synchronizer: Must be None. Zarr 3 has no synchronizers, and every write that Scarf makes to a chunk
                       comes from one thread.
