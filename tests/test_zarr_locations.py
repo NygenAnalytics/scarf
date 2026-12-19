@@ -6,6 +6,7 @@ location through `load_zarr`, which does none of that. The expected places and
 values are those of Scarf 0.36.0 on Zarr 2, unless a test says otherwise.
 """
 
+import asyncio
 import errno
 import os
 import shutil
@@ -16,8 +17,11 @@ import fsspec
 import numpy as np
 import pytest
 import zarr
+from fsspec.asyn import AsyncFileSystem, sync
+from fsspec.implementations.local import LocalFileSystem
 from fsspec.implementations.memory import MemoryFileSystem
-from zarr.storage import LocalStore, MemoryStore
+from fsspec.spec import AbstractBufferedFile
+from zarr.storage import FsspecStore, LocalStore, MemoryStore
 
 import scarf
 from scarf.utils import (
@@ -217,6 +221,70 @@ def test_a_store_is_only_read_through_a_cache(store, cache):
             np.testing.assert_array_equal(ds.RNA.rawData.compute(), COUNTS)
 
     assert contents(store) == before
+
+
+class RemoteFiles(AsyncFileSystem):
+    """Local files that are reached as s3fs reaches those on S3.
+
+    Its connections belong to the event loop of fsspec, unless it is made for
+    the loop of its caller with `asynchronous=True`.
+    """
+
+    protocol = "remote"
+    files = LocalFileSystem()
+
+    def _connect(self):
+        if not self.asynchronous and asyncio.get_running_loop() is not self.loop:
+            raise RuntimeError("The connection is attached to a different loop")
+
+    async def _info(self, path, **_):
+        self._connect()
+        return self.files.info(self._strip_protocol(path))
+
+    async def _ls(self, path, detail=True, **_):
+        self._connect()
+        return self.files.ls(self._strip_protocol(path), detail=detail)
+
+    async def _cat_file(self, path, start=None, end=None, **_):
+        self._connect()
+        return self.files.cat_file(self._strip_protocol(path), start, end)
+
+    async def _get_file(self, rpath, lpath, **_):
+        self._connect()
+        shutil.copyfile(self._strip_protocol(rpath), lpath)
+
+    def _open(self, path, mode="rb", **kwargs):
+        return RemoteFile(self, path, mode, **kwargs)
+
+
+class RemoteFile(AbstractBufferedFile):
+    def _fetch_range(self, start, end):
+        return sync(self.fs.loop, self.fs._cat_file, self.path, start, end)
+
+
+@pytest.fixture
+def remote(store):
+    """The address of the store on a file system that works as that of S3 does."""
+    fsspec.register_implementation("remote", RemoteFiles, clobber=True)
+    # The first time it is opened, a store gets its statistics
+    open_store(store)
+    return f"remote://{store}"
+
+
+@pytest.mark.parametrize("cache", ["", "simplecache::", "filecache::", "blockcache::"])
+def test_a_remote_store_is_read_directly_and_through_a_cache(remote, cache):
+    address = f"{cache}{remote}"
+
+    # One chunk at a time, because only `simplecache` is safe for threads
+    with zarr.config.set({"async.concurrency": 1}):
+        for location in (
+            address,
+            fsspec.get_mapper(address),
+            FsspecStore.from_url(address),
+        ):
+            ds = open_store(location, zarr_mode="r")
+            np.testing.assert_array_equal(ds.z["RNA/counts"][:], COUNTS)
+            assert ds.cells.fetch_all("ids")[-1] == f"cell{N_CELLS - 1}"
 
 
 def test_an_address_in_memory_holds_a_store():

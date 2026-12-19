@@ -20,6 +20,7 @@ import numpy as np
 import zarr
 import zarr.errors
 from dask.array.core import Array
+from fsspec.implementations.asyn_wrapper import AsyncFileSystemWrapper
 from fsspec.implementations.cached import CachingFileSystem
 from fsspec.implementations.local import LocalFileSystem
 from fsspec.mapping import FSMap
@@ -302,14 +303,21 @@ def _store_at(zarr_loc: ZARRLOC, mode: str) -> Any:
             store = _FsspecFolder.from_mapper(zarr_loc)
         files = getattr(store, "fs", None)
         # Zarr wraps file systems that are not asynchronous
-        if mode != "r" and isinstance(
-            getattr(files, "sync_fs", files), CachingFileSystem
-        ):
+        cache = getattr(files, "sync_fs", files)
+        if not isinstance(cache, CachingFileSystem):
+            return store
+        if mode != "r":
             raise ValueError(
                 f"{zarr_loc} is read through a cache, which keeps files that were replaced or deleted since. "
                 f"Open it with mode 'r', or use the address without the cache to change the store."
             )
-        return store
+        # A cache of S3 says that it is asynchronous, as S3 is, so Zarr does not
+        # wrap it. It reads S3 on the event loop of fsspec, though, not on Zarr's.
+        return FsspecStore(
+            AsyncFileSystemWrapper(cache, asynchronous=True),
+            read_only=True,
+            path=store.path,
+        )
     if path.endswith(".zip"):
         if mode not in ("r", "w"):
             raise ValueError(
