@@ -962,8 +962,9 @@ class DataStore(MappingDatastore):
 
         Raises:
             TypeError: If `tfs` is not a list, or if the assay is not an RNA assay.
-            ValueError: If `tfs`, `rankings` or `motif_table` is not provided, or names other genes than the assay, as
-                        those of another species do. If `n_fits` is less than 1. If no regulon is found.
+            ValueError: If `tfs`, `rankings` or `motif_table` is not provided, or if one of them names other genes
+                        than the assay, as those of another species do. If `n_fits` is less than 1 or
+                        `cells_per_fit` less than 2. If CyteArc cannot use the motif files. If no regulon is found.
         """
         from ..regulons import (
             fit_networks,
@@ -1046,6 +1047,9 @@ class DataStore(MappingDatastore):
 
         Returns:
             Pandas dataframe
+
+        Raises:
+            KeyError: If no regulons are stored under `label`.
         """
         assay = self._get_assay(from_assay)
         networks: Any = assay.z.get(f"regulons/{label}")
