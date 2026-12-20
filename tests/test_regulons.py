@@ -1,0 +1,672 @@
+"""`DataStore.run_regulon_inference` and `get_regulons`, on counts with known regulons.
+
+Factor A drives the genes a0 to a19, and B drives b0 to b19. Each has a motif that ranks these genes first. These genes
+and factors must not end up in a regulon:
+
+- `late` genes follow A, but its motif ranks them last.
+- `falling` genes are ranked first by the motif of A, but their counts fall when A rises.
+- `chance` genes follow no factor.
+- Factor C has a motif, but drives no gene.
+- Factor D follows B, but has no motif.
+"""
+
+import shutil
+from collections import Counter
+from pathlib import Path
+
+import cytearc.regulons
+import numpy as np
+import pandas as pd
+import polars as pl
+import pytest
+
+import scarf
+from scarf.regulons import recurring_targets
+
+TFS = ["TFA", "TFB", "TFC", "TFD"]
+REGULONS = {
+    "TFA(+)": {f"a{i}" for i in range(20)},
+    "TFB(+)": {f"b{i}" for i in range(20)},
+}
+LATE, FALLING = ["late0", "late1"], ["falling0", "falling1", "falling2"]
+CHANCE = [f"chance{i}" for i in range(6)]
+N_CELLS = 140
+
+
+def counts_of_known_regulons():
+    """Returns the counts, the gene names, and which cells are valid. The links of the others are reversed."""
+    rng = np.random.default_rng(0)
+    a, b = rng.gamma(1.5, 1.5, (2, N_CELLS)) * (rng.random((2, N_CELLS)) < 0.5)
+    valid = rng.random(N_CELLS) < 0.85
+    driven_by_a = np.where(valid, a, a.max() - a)
+    rates = {
+        "TFA": 3 * a + 0.3,
+        "TFB": 3 * b + 0.3,
+        "TFC": np.full(N_CELLS, 2.0),
+        "TFD": 3 * b + 0.3,
+        **dict.fromkeys([*REGULONS["TFA(+)"], *LATE], 3 * driven_by_a + 0.3),
+        **dict.fromkeys(REGULONS["TFB(+)"], 3 * b + 0.3),
+        **dict.fromkeys(FALLING, 9 / (1 + 3 * a)),
+        **dict.fromkeys(CHANCE, np.full(N_CELLS, 2.0)),
+        # No cell has a count of these, so they are not valid
+        **dict.fromkeys(["absent0", "absent1", "absent2"], np.zeros(N_CELLS)),
+    }
+    names = [str(x) for x in rng.permutation(sorted(rates))]
+    counts = np.column_stack([rng.poisson(rates[x]) for x in names])
+    return counts.astype(np.uint32), names, valid
+
+
+COUNTS, NAMES, VALID = counts_of_known_regulons()
+
+
+def write_rankings(path, first, names=NAMES, n_ranked=5100, n_motifs=40):
+    """Writes a file in which motif i ranks the genes `first[i]` first and the other ones of `names` last."""
+    rng = np.random.default_rng(1)
+    ranked = [*names, *(f"filler{i}" for i in range(n_ranked - len(names)))]
+    ranks = np.stack([rng.permutation(n_ranked) for _ in range(n_motifs)])
+    for motif, genes in enumerate(first):
+        others = [x for x in names if x not in genes]
+        order = [*genes, *rng.permutation(ranked[len(names) :]), *others]
+        ranks[motif, [ranked.index(x) for x in order]] = np.arange(n_ranked)
+    columns = {x: ranks[:, i].astype(np.int32) for i, x in enumerate(ranked)}
+    motifs = [f"m{i}" for i in range(n_motifs)]
+    pl.DataFrame({**columns, "motifs": motifs}).write_ipc(path)
+    return str(path)
+
+
+def write_motif_table(path, factors):
+    """Writes a file that assigns motif i to the i-th factor."""
+    pd.DataFrame(
+        {
+            "#motif_id": [f"m{i}" for i in range(len(factors))],
+            "gene_name": factors,
+            "motif_similarity_qvalue": 0.0,
+            "orthologous_identity": 1.0,
+            "description": "gene is directly annotated",
+        }
+    ).to_csv(path, sep="\t", index=False)
+    return str(path)
+
+
+# The genes that the motifs of A and B rank first
+FIRST = [[*sorted(REGULONS["TFA(+)"]), *FALLING], sorted(REGULONS["TFB(+)"])]
+
+
+@pytest.fixture(scope="module")
+def motif_files(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("motifs")
+    return {
+        "rankings": write_rankings(folder / "human.feather", FIRST),
+        "motif_table": write_motif_table(folder / "human.tbl", ["TFA", "TFB", "TFC"]),
+    }
+
+
+def new_store(path, counts=COUNTS, names=NAMES, valid=VALID, workspace=None):
+    """Opens a new store with the cells `I`, whose variable genes are all genes but the factors."""
+    n_cells = len(counts)
+    root = scarf.load_zarr(path, "w")
+    cells = np.array([f"c{i}" for i in range(n_cells)])
+    scarf.writers.create_cell_data(root, workspace, cells, cells)
+    scarf.writers.create_zarr_count_assay(
+        root, "RNA", workspace, (60, 25), n_cells, [f"id-{x}" for x in names], names
+    )[:] = counts
+    ds = open_store(path, workspace=workspace)
+    ds.cells.update_key(valid, "I")
+    ds.RNA.feats.insert("I__hvgs", ~np.isin(names, TFS) & ds.RNA.feats.fetch_all("I"))
+    ds.RNA.set_feature_stats("I")
+    return ds
+
+
+def open_store(path, **kwargs):
+    return scarf.DataStore(
+        str(path),
+        nthreads=1,
+        min_features_per_cell=0,
+        min_cells_per_feature=0,
+        **kwargs,
+    )
+
+
+@pytest.fixture(scope="module")
+def store(tmp_path_factory):
+    path = tmp_path_factory.mktemp("store") / "s.zarr"
+    new_store(path)
+    return path
+
+
+@pytest.fixture
+def copy_store(store, tmp_path):
+    """Returns a function that opens a new copy of the store."""
+
+    def _copy(name="s.zarr"):
+        return open_store(shutil.copytree(store, tmp_path / name))
+
+    return _copy
+
+
+@pytest.fixture
+def ds(copy_store):
+    return copy_store()
+
+
+SETTINGS = {
+    "cell_key": "I",
+    "feat_key": "hvgs",
+    "tfs": TFS,
+    "n_fits": 3,
+    "cells_per_fit": 70,
+}
+
+
+def quick_fit(
+    expression, gene_names, tf_names, *, targets, seed, nthreads, progress=None
+):
+    """Links by squared correlation, which take no time, with noise that depends on the seed."""
+    names = np.asarray(gene_names)
+    tf, target = (np.flatnonzero(np.isin(names, x)) for x in (tf_names, targets))
+    r = np.corrcoef(np.asarray(expression, dtype=float).T)[np.ix_(tf, target)]
+    noise = np.random.default_rng(seed).random(r.shape)
+    links = pd.DataFrame(
+        {
+            "TF": np.repeat(names[tf], len(target)),
+            "target": np.tile(names[target], len(tf)),
+            "importance": (100 * r**2 + noise).ravel(),
+            "correlation": r.ravel(),
+        }
+    )
+    progress(len(target), len(target))
+    return links[links["TF"] != links["target"]].sort_values(
+        "importance", ascending=False, ignore_index=True
+    )
+
+
+def record_fits(monkeypatch, fit):
+    """Makes `fit` the function that fits networks, and returns the list of its calls with their input and links."""
+    made = []
+
+    def recorded(expression, gene_names, tf_names, **kwargs):
+        links = fit(expression, gene_names, tf_names, **kwargs)
+        made.append(
+            {
+                "expression": np.array(expression),
+                "genes": list(gene_names),
+                "tfs": list(tf_names),
+                "links": links,
+                **kwargs,
+            }
+        )
+        return links
+
+    monkeypatch.setattr(cytearc.regulons, "infer_grn", recorded)
+    return made
+
+
+@pytest.fixture
+def fits(monkeypatch):
+    return record_fits(monkeypatch, quick_fit)
+
+
+def as_sets(regulons):
+    return regulons.groupby("source")["target"].agg(set).to_dict()
+
+
+def stored_files(ds):
+    root = Path(ds.z.store.root)
+    return {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def rows_of(expression, genes, counts=COUNTS, names=NAMES):
+    """The cells whose counts of `genes` are the rows of `expression`."""
+    cells = {
+        tuple(x): i for i, x in enumerate(counts[:, [names.index(g) for g in genes]])
+    }
+    assert len(cells) == len(counts)
+    return [cells[tuple(x)] for x in expression]
+
+
+@pytest.fixture(scope="module")
+def fitted(store, tmp_path_factory, motif_files):
+    """A store whose networks were fitted by CyteArc, and these fits."""
+    ds = open_store(shutil.copytree(store, tmp_path_factory.mktemp("fitted") / "s"))
+    with pytest.MonkeyPatch.context() as patch:
+        made = record_fits(patch, cytearc.regulons.infer_grn)
+        infer(ds, motif_files, n_fits=2)
+    return ds, made
+
+
+def test_the_known_regulons_are_found(fitted):
+    regulons = fitted[0].get_regulons()
+
+    assert as_sets(regulons) == REGULONS
+    assert set(zip(regulons["source"], regulons["TF"])) == {
+        ("TFA(+)", "TFA"),
+        ("TFB(+)", "TFB"),
+    }
+    assert regulons.columns.tolist() == ["source", "TF", "target", "weight", "votes"]
+    for _, regulon in regulons.groupby("source"):
+        assert regulon["weight"].is_monotonic_decreasing
+        assert regulon["weight"].min() > 0
+
+
+def test_their_activity_follows_what_drives_them(fitted):
+    ds = fitted[0]
+    ds.add_gene_set_assay(gene_sets=ds.get_regulons(), assay_label="ACTIVITY")
+
+    activity = ds.ACTIVITY.rawData.compute()[VALID]
+    for i, regulon in enumerate(("TFA(+)", "TFB(+)")):
+        assert ds.ACTIVITY.feats.fetch_all("names")[i] == regulon
+        share = COUNTS[:, np.isin(NAMES, list(REGULONS[regulon]))].sum(axis=1)
+        share = (share / COUNTS.sum(axis=1))[VALID]
+        both = np.corrcoef(activity.T, share)[2, :2]
+        assert both[i] > 0.6 and both[1 - i] < 0.2
+
+
+def assert_links_are_stored(ds, fits):
+    names = np.array(NAMES)
+    for i, fit in enumerate(fits):
+        stored = ds.zw[f"RNA/regulons/regulons/fit_{i}"]
+        assert names[stored["tf_index"][:]].tolist() == fit["links"]["TF"].tolist()
+        assert (
+            names[stored["target_index"][:]].tolist() == fit["links"]["target"].tolist()
+        )
+        for column in ("importance", "correlation"):
+            np.testing.assert_array_equal(stored[column][:], fit["links"][column])
+
+
+def test_the_links_of_cytearc_are_stored(fitted):
+    ds, fits = fitted
+
+    assert len(fits) == 2 and min(len(x["links"]) for x in fits) > 100
+    assert_links_are_stored(ds, fits)
+
+
+def test_each_network_gets_raw_counts_of_its_own_cells(ds, fits, motif_files):
+    ds.RNA.sf = 7
+    infer(ds, motif_files, nthreads=3)
+
+    valid = set(np.flatnonzero(VALID))
+    drawn = [rows_of(x["expression"], x["genes"]) for x in fits]
+    assert [len(x) for x in drawn] == [70] * 3
+    assert all(len(set(x)) == 70 and set(x) <= valid for x in drawn)
+    assert len({tuple(sorted(x)) for x in drawn}) == 3
+    assert [x["seed"] for x in fits] == [4466, 4467, 4468]
+    for fit in fits:
+        assert fit["nthreads"] == 3
+        assert sorted(fit["tfs"]) == TFS
+        assert sorted(fit["genes"]) == sorted(x for x in NAMES if "absent" not in x)
+        assert set(fit["targets"]) == set(fit["genes"]) - set(TFS)
+    assert_links_are_stored(ds, fits)
+
+
+def test_all_cells_are_used_if_there_are_fewer(ds, fits, motif_files):
+    infer(ds, motif_files, n_fits=1, cells_per_fit=10_000)
+
+    cells = rows_of(fits[0]["expression"], fits[0]["genes"])
+    assert sorted(cells) == np.flatnonzero(VALID).tolist()
+    assert len(fits) == 1
+    regulons = ds.get_regulons()
+    assert as_sets(regulons) == REGULONS
+    assert set(regulons["votes"]) == {1}
+
+
+def test_targets_are_those_of_half_of_the_networks(ds, fits, motif_files, tmp_path):
+    """Each network is pruned here, and its pairs are counted one by one."""
+    from cytearc.regulons import (
+        RankingDatabase,
+        modules_from_adjacencies,
+        prune_modules,
+        read_motif_annotations,
+        regulons_from_motifs,
+    )
+
+    # Only some of the networks have a target that follows a factor by chance
+    path = write_rankings(tmp_path / "r.feather", [[*FIRST[0], *CHANCE], FIRST[1]])
+    infer(ds, motif_files, rankings=path, n_fits=5, cells_per_fit=30)
+
+    pairs, weights = Counter(), Counter()
+    for fit in fits:
+        motifs = prune_modules(
+            modules_from_adjacencies(fit["links"]),
+            [RankingDatabase(path)],
+            read_motif_annotations(motif_files["motif_table"]),
+        )
+        for row in regulons_from_motifs(motifs).itertuples():
+            pairs[row.source, row.target] += 1
+            weights[row.source, row.target] += row.weight
+    kept = {x: n for x, n in pairs.items() if n >= 3}
+    assert {2, 3} <= set(pairs.values())
+    found = ds.get_regulons()
+    assert dict(zip(zip(found["source"], found["target"]), found["votes"])) == kept
+    for row in found.itertuples():
+        pair = row.source, row.target
+        assert row.weight == pytest.approx(weights[pair] / pairs[pair], rel=1e-12)
+
+
+@pytest.mark.parametrize("n_networks", range(1, 8))
+def test_a_vote_is_a_count_of_pairs(n_networks):
+    rng = np.random.default_rng(n_networks)
+    networks, held = [], []
+    for i in range(n_networks):
+        pairs = {(f"F{x}", f"g{y}") for x, y in rng.integers(0, 6, (9, 2))}
+        # A network can be without any supported target
+        pairs = sorted(pairs) if i != 1 else []
+        held.append({pair: float(w) for pair, w in zip(pairs, rng.random(len(pairs)))})
+        rows = [(f"{f}(+)", f, g, w) for (f, g), w in held[-1].items()]
+        networks.append(
+            pd.DataFrame(rows, columns=["source", "TF", "target", "weight"])
+        )
+
+    found = recurring_targets(networks)
+
+    expected = {}
+    for pair in {x for pairs in held for x in pairs}:
+        own = [pairs[pair] for pairs in held if pair in pairs]
+        if len(own) >= n_networks / 2:
+            expected[pair] = (len(own), pytest.approx(sum(own) / len(own)))
+    got = {(x.TF, x.target): (x.votes, x.weight) for x in found.itertuples()}
+    assert got == expected and len(found) == len(expected)
+    order = list(zip(found["source"], -found["weight"]))
+    assert order == sorted(order)
+
+
+def infer(ds, motif_files, **changes):
+    ds.run_regulon_inference(**SETTINGS | motif_files | changes)
+
+
+def change_cells(ds):
+    ds.cells.update_key(np.arange(N_CELLS) != np.flatnonzero(VALID)[0], "I")
+
+
+def change_genes(ds):
+    ds.RNA.feats.insert(
+        "I__hvgs",
+        ds.RNA.feats.fetch_all("I__hvgs") & (np.array(NAMES) != "b3"),
+        overwrite=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "prepare, changes, n_made",
+    [
+        (None, {}, 0),
+        (None, {"nthreads": 2}, 0),
+        (None, {"n_fits": 2}, 0),
+        (None, {"n_fits": 5}, 2),
+        (None, {"random_seed": 4467}, 3),
+        (None, {"cells_per_fit": 71}, 3),
+        (None, {"tfs": TFS[:3]}, 3),
+        (None, {"feat_key": "I"}, 3),
+        (None, {"label": "other"}, 3),
+        (change_cells, {}, 3),
+        (change_genes, {}, 3),
+    ],
+)
+def test_networks_are_used_again_only_for_the_same_input(
+    ds, copy_store, fits, motif_files, prepare, changes, n_made
+):
+    infer(ds, motif_files)
+    assert len(fits) == 3
+    if prepare is not None:
+        prepare(ds)
+
+    infer(ds, motif_files, **changes)
+
+    assert len(fits) == 3 + n_made
+    # The regulons are those of a store that never held others
+    new = copy_store("new.zarr")
+    if prepare is not None:
+        prepare(new)
+    infer(new, motif_files, **changes)
+    label = changes.get("label", "regulons")
+    pd.testing.assert_frame_equal(
+        ds.get_regulons(label=label), new.get_regulons(label=label)
+    )
+
+
+def test_other_motif_files_need_no_new_network(ds, fits, motif_files, tmp_path):
+    infer(ds, motif_files)
+    first = [sorted(REGULONS["TFA(+)"])[:15], sorted(REGULONS["TFB(+)"])]
+    fewer = write_rankings(tmp_path / "fewer.feather", first)
+
+    infer(ds, motif_files, rankings=[fewer])
+    assert as_sets(ds.get_regulons()) == {
+        "TFA(+)": set(first[0]),
+        "TFB(+)": set(first[1]),
+    }
+    record = ds.zw["RNA/regulons/regulons/targets"].attrs["made_from"]
+    assert list(record["rankings"]) == ["fewer.feather"]
+
+    # A target needs the support of one of several files
+    infer(ds, motif_files, rankings=[fewer, motif_files["rankings"]])
+    assert as_sets(ds.get_regulons()) == REGULONS
+    infer(
+        ds,
+        motif_files,
+        motif_table=write_motif_table(tmp_path / "b.tbl", ["TFX", "TFB"]),
+    )
+    assert list(as_sets(ds.get_regulons())) == ["TFB(+)"]
+    assert len(fits) == 3
+
+
+def test_a_motif_table_can_be_given_in_place_of_its_file(ds, fits, motif_files):
+    infer(ds, motif_files)
+    from_file, regulons = record_of(ds), ds.get_regulons()
+
+    table = cytearc.regulons.read_motif_annotations(motif_files["motif_table"])
+    infer(ds, motif_files, motif_table=table)
+    pd.testing.assert_frame_equal(ds.get_regulons(), regulons)
+    assert record_of(ds) == from_file
+
+    infer(ds, motif_files, motif_table=table[table["TF"] != "TFA"])
+    assert list(as_sets(ds.get_regulons())) == ["TFB(+)"]
+    assert record_of(ds)["motif_table"] != from_file["motif_table"]
+
+
+def record_of(ds):
+    return ds.zw["RNA/regulons/regulons/targets"].attrs["made_from"]
+
+
+class Stopped(BaseException):
+    """An interruption, which no `except Exception` holds up."""
+
+
+@pytest.mark.parametrize(
+    "module, function, call, n_left",
+    [
+        ("cytearc.regulons", "infer_grn", 1, 3),
+        ("cytearc.regulons", "infer_grn", 3, 1),
+        # The second array of the second network, and the last network's last one
+        ("scarf.regulons", "create_zarr_obj_array", 6, 2),
+        ("scarf.regulons", "create_zarr_obj_array", 12, 1),
+        ("cytearc.regulons", "modules_from_adjacencies", 2, 0),
+        # The fourth of the five arrays that hold the regulons
+        ("scarf.datastore.datastore", "create_zarr_obj_array", 4, 0),
+    ],
+)
+def test_a_stopped_run_goes_on_with_the_next_network(
+    ds, copy_store, fits, motif_files, monkeypatch, module, function, call, n_left
+):
+    # Regulons of a former run must not be taken for those of the stopped one
+    infer(ds, motif_files, random_seed=1)
+    del fits[:]
+
+    with monkeypatch.context() as patch:
+        real, calls = getattr(__import__(module, fromlist=["x"]), function), []
+
+        def stopping(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == call:
+                raise Stopped
+            return real(*args, **kwargs)
+
+        patch.setattr(f"{module}.{function}", stopping)
+        with pytest.raises(Stopped):
+            infer(ds, motif_files)
+    with pytest.raises(KeyError, match="no regulons 'regulons'"):
+        ds.get_regulons()
+
+    del fits[:]
+    later = open_store(ds.z.store.root)
+    infer(later, motif_files)
+    assert len(fits) == n_left
+    new = copy_store("new.zarr")
+    infer(new, motif_files)
+    pd.testing.assert_frame_equal(later.get_regulons(), new.get_regulons())
+
+
+def test_wrong_input_is_refused_before_a_network_is_fitted(
+    ds, fits, motif_files, tmp_path, subtests
+):
+    infer(ds, motif_files)
+    del fits[:]
+    before = stored_files(ds)
+    mouse = [x.capitalize() for x in NAMES]
+    table = cytearc.regulons.read_motif_annotations(motif_files["motif_table"])
+    cases = [
+        ({"tfs": None}, ValueError, "`tfs`, `rankings` and `motif_table`"),
+        ({"rankings": None}, ValueError, "`tfs`, `rankings` and `motif_table`"),
+        ({"motif_table": None}, ValueError, "`tfs`, `rankings` and `motif_table`"),
+        ({"tfs": "TFA"}, TypeError, "`tfs` must be a list of names, not 'TFA'"),
+        ({"tfs": []}, ValueError, "names 0 of the valid genes"),
+        ({"tfs": ["Tfa", "Tfb", "TFC"]}, ValueError, "names 1 .* and 3 if upper"),
+        ({"tfs": [f"id-{x}" for x in TFS]}, ValueError, "such as 'id-TFA'"),
+        ({"n_fits": 0}, ValueError, "at least 1 .* not 0 and 70"),
+        ({"cells_per_fit": 1}, ValueError, "at least 2, not 3 and 1"),
+        ({"random_seed": -1}, ValueError, "non-negative"),
+        ({"label": "a/b"}, ValueError, "`label` must not hold a slash"),
+        ({"feat_key": "none"}, ValueError, "I__none does not exist"),
+        ({"rankings": str(tmp_path / "none.feather")}, FileNotFoundError, "none"),
+        ({"rankings": motif_files["motif_table"]}, ValueError, "Feather"),
+        ({"rankings": []}, ValueError, "ranking database"),
+        (
+            {"rankings": write_rankings(tmp_path / "mouse.feather", [], names=mouse)},
+            ValueError,
+            "mouse.feather ranks 0 of the 51 genes",
+        ),
+        (
+            {"rankings": write_rankings(tmp_path / "x.feather", [], n_ranked=900)},
+            ValueError,
+            "900 ranked features",
+        ),
+        (
+            {"motif_table": write_motif_table(tmp_path / "mouse.tbl", ["Tfa"])},
+            ValueError,
+            "no motif of the 4 factors .* such as 'Tfa'",
+        ),
+        ({"motif_table": table[["motif", "TF"]]}, ValueError, "annotations must"),
+    ]
+    for changes, error, message in cases:
+        with subtests.test(message), pytest.raises(error, match=message):
+            infer(ds, motif_files, **changes)
+    assert not fits
+    assert stored_files(ds) == before
+
+
+def test_an_assay_without_genes_is_refused(tmp_path, write_store, load_datastore):
+    path = write_store(
+        "s.zarr",
+        [f"c{i}" for i in range(9)],
+        {"ADT": (np.ones((9, 3), dtype=np.uint32), ["x", "y", "z"], ["x", "y", "z"])},
+    )
+    ds = load_datastore(path)
+
+    with pytest.raises(TypeError, match="ADT is not an RNA assay"):
+        ds.run_regulon_inference(
+            cell_key="I", feat_key="I", tfs=["x"], rankings="r", motif_table="t"
+        )
+
+
+def test_a_store_that_is_read_only_is_refused_and_read(ds, fits, motif_files):
+    infer(ds, motif_files)
+    regulons = ds.get_regulons()
+    del fits[:]
+    before = stored_files(ds)
+    reader = open_store(ds.z.store.root, zarr_mode="r")
+
+    for changes in ({}, {"random_seed": 1}, {"label": "other"}):
+        with pytest.raises(ValueError, match="read-only"):
+            infer(reader, motif_files, **changes)
+
+    assert not fits
+    assert stored_files(ds) == before
+    pd.testing.assert_frame_equal(reader.get_regulons(), regulons)
+
+
+def test_genes_that_share_a_name_are_left_out(
+    tmp_path, fits, motif_files, scarf_warnings
+):
+    names = NAMES.copy()
+    # Twins of a target and of a factor, and two genes whose name nothing here uses
+    for absent, name in (("absent0", "a7"), ("absent1", "TFD"), ("absent2", "late0")):
+        names[names.index(absent)] = name
+    counts = COUNTS.copy()
+    counts[0, [names.index(x) for x in ("a7", "TFD", "late0")]] += 1
+    for i, name in enumerate(names):
+        if names.count(name) == 2:
+            counts[:3, i] += 1
+    ds = new_store(tmp_path / "twins.zarr", counts=counts, names=names)
+    hvgs = ds.RNA.feats.fetch_all("I__hvgs") & (np.array(names) != "late0")
+    ds.RNA.feats.insert("I__hvgs", hvgs, overwrite=True)
+    del scarf_warnings[:]
+
+    infer(ds, motif_files)
+
+    assert len(scarf_warnings) == 1
+    assert "4 genes are left out" in scarf_warnings[0]
+    assert scarf_warnings[0].endswith(": TFD, a7")
+    for fit in fits:
+        assert sorted(fit["tfs"]) == ["TFA", "TFB", "TFC"]
+        assert not {"a7", "late0", "TFD"} & set(fit["genes"])
+    assert as_sets(ds.get_regulons())["TFA(+)"] == REGULONS["TFA(+)"] - {"a7"}
+
+
+def test_factors_need_counts_in_one_of_a_hundred_cells(tmp_path, fits, motif_files):
+    # 300 valid cells, of which 3 have a count of factor C and 2 one of D
+    counts = np.tile(COUNTS[VALID], (3, 1))[:310]
+    counts = counts + np.random.default_rng(0).integers(0, 2, counts.shape)
+    valid = np.arange(310) < 300
+    for name, n in (("TFC", 3), ("TFD", 2)):
+        counts[:, NAMES.index(name)] = (np.arange(310) < n) | ~valid
+    ds = new_store(tmp_path / "rare.zarr", counts.astype(np.uint32), valid=valid)
+
+    infer(ds, motif_files, n_fits=1)
+
+    assert sorted(fits[0]["tfs"]) == ["TFA", "TFB", "TFC"]
+    with pytest.raises(ValueError, match="Less than 1% of the 300 cells"):
+        infer(ds, motif_files, tfs=["TFD"])
+
+
+def test_cells_and_genes_of_the_latest_graph_are_used(ds, fits, motif_files):
+    ds.cells.insert("some", VALID & (np.arange(N_CELLS) < 120))
+    ds.RNA.feats.insert("some__hvgs", ds.RNA.feats.fetch_all("I__hvgs"))
+    with pytest.raises(KeyError, match="`cell_key` was not given"):
+        infer(ds, motif_files, cell_key=None, feat_key=None)
+    ds.make_graph(cell_key="some", feat_key="hvgs", k=3, dims=2, n_centroids=3)
+
+    infer(ds, motif_files, cell_key=None, feat_key=None)
+
+    cells = rows_of(fits[0]["expression"], fits[0]["genes"])
+    assert max(cells) < 120
+    assert "TFA" not in fits[0]["targets"] and "a1" in fits[0]["targets"]
+
+
+def test_nothing_that_recurs_is_an_error(ds, fits, motif_files, tmp_path):
+    infer(ds, motif_files)
+    none = write_rankings(tmp_path / "none.feather", [])
+
+    with pytest.raises(ValueError, match="half of the 3 networks, which have 0, 0, 0"):
+        infer(ds, motif_files, rankings=none)
+
+    with pytest.raises(KeyError, match="no regulons 'regulons'"):
+        ds.get_regulons()
+    with pytest.raises(KeyError, match="no regulons 'other'"):
+        ds.get_regulons(label="other")
+
+
+def test_regulons_of_a_workspace(tmp_path, fits, motif_files):
+    ds = new_store(tmp_path / "w.zarr", workspace="w")
+
+    infer(ds, motif_files)
+
+    assert as_sets(ds.get_regulons()) == REGULONS
+    assert "regulons" in ds.z["w/RNA"] and "RNA" not in ds.z

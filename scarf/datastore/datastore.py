@@ -9,7 +9,9 @@ from dask import array as daskarr
 from ..assay import Assay, ATACassay, RNAassay
 from ..feat_utils import hto_demux
 from ..stored_results import (
+    delete_result,
     digest,
+    find_result,
     latest_result,
     made_from,
     new_result,
@@ -901,6 +903,154 @@ class DataStore(MappingDatastore):
         self.cells.insert(
             phase_label, np.array(phase.values), key=cell_key, overwrite=True
         )
+
+    def run_regulon_inference(
+        self,
+        from_assay: str | None = None,
+        cell_key: str | None = None,
+        feat_key: str | None = None,
+        tfs: list[str] | None = None,
+        rankings: str | list[str] | None = None,
+        motif_table: str | pd.DataFrame | None = None,
+        n_fits: int = 6,
+        cells_per_fit: int = 1000,
+        random_seed: int = 4466,
+        label: str = "regulons",
+        nthreads: int | None = None,
+    ) -> None:
+        """Finds regulons, which are transcription factors with the genes that they are predicted to regulate.
+
+        The method follows SCENIC (Aibar et al. 2017, Nature Methods). The following steps are taken:
+
+        - For each gene, the factors whose raw counts help to predict its counts are found with GRNBoost2 (Moerman et
+          al. 2019, Bioinformatics). This is done `n_fits` times, each time on other randomly drawn cells.
+        - In each of these networks, the targets of a factor are kept that a motif of the factor supports: the motif
+          is enriched near the targets, and they are among the genes that it ranks highest.
+        - Targets that a factor has in at least half of the networks form its regulon. One network changes a lot with
+          the cells that it is fitted on, and the targets that recur change much less.
+
+        The calculations are done by CyteArc. `get_regulons` returns the regulons, and `add_gene_set_assay` scores
+        their activity in each cell.
+
+        The networks are stored below the assay. A run with the same cells, genes and seed uses them again, also when
+        an earlier run was stopped, when `n_fits` is larger, or with other motif files.
+
+        Args:
+            from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
+            cell_key: Cells to draw from. By default, the cell key of the latest graph of the assay is used.
+            feat_key: Genes to find factors for, such as 'hvgs'. By default, the features of the latest graph of the
+                      assay are used. Factors do not need to be among them.
+            tfs: Required parameter. A list of the names of transcription factors. Those that at least 1% of the cells
+                 have a count of are used.
+            rankings: Required parameter. Path of a file that ranks the genes by each motif, in the format of the
+                      cisTarget databases, or a list of such paths. It must be of the same species.
+            motif_table: Required parameter. Path of the cisTarget table that assigns the motifs to factors. A table
+                         that `read_motif_annotations` or `motif_annotations` of `cytearc.regulons` returns can be
+                         provided instead.
+            n_fits: Number of networks to fit. With 1, the regulons are those of a single network. (Default value: 6)
+            cells_per_fit: Number of cells that each network is fitted on. All cells are used if there are fewer.
+                           (Default value: 1000)
+            random_seed: Seeds the first network and its cells. Each network after it adds one. (Default value: 4466)
+            label: Name that the networks and the regulons are stored under. (Default value: 'regulons')
+            nthreads: Number of threads to use. (Default value: the number of threads of the DataStore)
+
+        Returns:
+
+        Raises:
+            TypeError: If `tfs` is not a list, or if the assay is not an RNA assay.
+            ValueError: If `tfs`, `rankings` or `motif_table` is not provided, or names other genes than the assay, as
+                        those of another species do. If `n_fits` is less than 1. If no regulon is found.
+        """
+        from ..regulons import (
+            fit_networks,
+            genes_to_fit,
+            read_motif_files,
+            recurring_targets,
+            supported_targets,
+        )
+
+        if tfs is None or rankings is None or motif_table is None:
+            raise ValueError(
+                "ERROR: Please provide values for parameters `tfs`, `rankings` and `motif_table`"
+            )
+        if not isinstance(tfs, list):
+            raise TypeError(f"`tfs` must be a list of names, not {tfs!r}")
+        if n_fits < 1 or cells_per_fit < 2:
+            raise ValueError(
+                f"`n_fits` must be at least 1 and `cells_per_fit` at least 2, not {n_fits} and {cells_per_fit}"
+            )
+        label = column_name(label, "label")
+        if nthreads is None:
+            nthreads = self.nthreads
+        from_assay, cell_key, feat_key = self._get_latest_keys(
+            from_assay, cell_key, feat_key
+        )
+        assay = self._get_assay(from_assay)
+        if not isinstance(assay, RNAassay):
+            raise TypeError(
+                f"Regulons are found from the counts of genes, and {assay.name} is not an RNA assay"
+            )
+        if feat_key != "I":
+            feat_key = f"{cell_key}__{feat_key}"
+        cell_idx, feat_idx = assay._get_cell_feat_idx(cell_key, feat_key)
+        genes = genes_to_fit(assay, cell_key, feat_idx, tfs)
+        databases, motif_table, files = read_motif_files(rankings, motif_table, genes)
+        n_cells = min(cells_per_fit, len(cell_idx))
+        cells = [
+            np.random.default_rng(random_seed + i).choice(
+                cell_idx, n_cells, replace=False
+            )
+            for i in range(n_fits)
+        ]
+
+        stored = assay.z.require_group("regulons").require_group(label)
+        # Dropped first, so that a run that stops leaves no regulons of a former one
+        delete_result(stored, "targets")
+        fit_networks(assay, stored, genes, cells, random_seed, nthreads)
+        networks = [
+            supported_targets(
+                assay, stored[f"fit_{i}"], databases, motif_table, nthreads
+            )
+            for i in tqdmbar(range(n_fits), desc="Looking for motifs")
+        ]
+        targets = recurring_targets(networks)
+        with new_result(stored, "targets", {"n_fits": n_fits, **files}) as result:
+            for name in targets:
+                values = targets[name]
+                dtype = None if values.dtype == object else values.dtype
+                create_zarr_obj_array(result, name, values.to_numpy(), dtype)
+        logger.info(
+            f"Found {targets['source'].nunique()} regulons with {len(targets)} targets in {n_fits} networks of "
+            f"{n_cells} cells"
+        )
+
+    def get_regulons(
+        self, from_assay: str | None = None, label: str = "regulons"
+    ) -> pd.DataFrame:
+        """Returns the regulons that `run_regulon_inference` found.
+
+        The table has one row for each target of a regulon. The column `source` holds the name of the regulon, such as
+        'PAX5(+)' for the genes that increase with the factor in column `TF`, and `target` holds the name of the gene.
+        `weight` tells how much the factor helps to predict the gene, and `votes` how many networks have the target.
+        The targets of a regulon are sorted by their weight.
+
+        Args:
+            from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
+            label: Name that the regulons were stored under. (Default value: 'regulons')
+
+        Returns:
+            Pandas dataframe
+        """
+        assay = self._get_assay(from_assay)
+        networks: Any = assay.z.get(f"regulons/{label}")
+        stored = find_result(networks, "targets")
+        if stored is None:
+            raise KeyError(
+                f"ERROR: {assay.name} has no regulons '{label}'. Please make sure that `run_regulon_inference` has "
+                f"finished with the same value of `label`"
+            )
+        columns = ("source", "TF", "target", "weight", "votes")
+        return pd.DataFrame({x: stored[x][:] for x in columns})
 
     def _drop_totals(self, assay_label: str) -> None:
         """Drops the cell columns that `_ini_cell_props` fills, so that it calculates them for a replaced assay."""
