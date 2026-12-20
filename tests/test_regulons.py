@@ -149,6 +149,21 @@ def ds(copy_store):
     return copy_store()
 
 
+@pytest.fixture(scope="module")
+def inferred(store, tmp_path_factory, motif_files):
+    """The store after a run with quick fits."""
+    path = shutil.copytree(store, tmp_path_factory.mktemp("inferred") / "s.zarr")
+    with pytest.MonkeyPatch.context() as patch:
+        record_fits(patch, quick_fit)
+        infer(open_store(path), motif_files)
+    return path
+
+
+@pytest.fixture
+def ds_inferred(inferred, tmp_path):
+    return open_store(shutil.copytree(inferred, tmp_path / "inferred.zarr"))
+
+
 SETTINGS = {
     "cell_key": "I",
     "feat_key": "hvgs",
@@ -402,16 +417,15 @@ def change_genes(ds):
     ],
 )
 def test_networks_are_used_again_only_for_the_same_input(
-    ds, copy_store, fits, motif_files, prepare, changes, n_made
+    ds_inferred, copy_store, fits, motif_files, prepare, changes, n_made
 ):
-    infer(ds, motif_files)
-    assert len(fits) == 3
+    ds = ds_inferred
     if prepare is not None:
         prepare(ds)
 
     infer(ds, motif_files, **changes)
 
-    assert len(fits) == 3 + n_made
+    assert len(fits) == n_made
     # The regulons are those of a store that never held others
     new = copy_store("new.zarr")
     if prepare is not None:
@@ -423,8 +437,10 @@ def test_networks_are_used_again_only_for_the_same_input(
     )
 
 
-def test_other_motif_files_need_no_new_network(ds, fits, motif_files, tmp_path):
-    infer(ds, motif_files)
+def test_other_motif_files_need_no_new_network(
+    ds_inferred, fits, motif_files, tmp_path
+):
+    ds = ds_inferred
     first = [sorted(REGULONS["TFA(+)"])[:15], sorted(REGULONS["TFB(+)"])]
     fewer = write_rankings(tmp_path / "fewer.feather", first)
 
@@ -445,11 +461,13 @@ def test_other_motif_files_need_no_new_network(ds, fits, motif_files, tmp_path):
         motif_table=write_motif_table(tmp_path / "b.tbl", ["TFX", "TFB"]),
     )
     assert list(as_sets(ds.get_regulons())) == ["TFB(+)"]
-    assert len(fits) == 3
+    assert not fits
 
 
-def test_a_motif_table_can_be_given_in_place_of_its_file(ds, fits, motif_files):
-    infer(ds, motif_files)
+def test_a_motif_table_can_be_given_in_place_of_its_file(
+    ds_inferred, fits, motif_files
+):
+    ds = ds_inferred
     from_file, regulons = record_of(ds), ds.get_regulons()
 
     table = cytearc.regulons.read_motif_annotations(motif_files["motif_table"])
@@ -484,12 +502,18 @@ class Stopped(BaseException):
     ],
 )
 def test_a_stopped_run_goes_on_with_the_next_network(
-    ds, copy_store, fits, motif_files, monkeypatch, module, function, call, n_left
+    ds_inferred,
+    copy_store,
+    fits,
+    motif_files,
+    monkeypatch,
+    module,
+    function,
+    call,
+    n_left,
 ):
     # Regulons of a former run must not be taken for those of the stopped one
-    infer(ds, motif_files, random_seed=1)
-    del fits[:]
-
+    ds = ds_inferred
     with monkeypatch.context() as patch:
         real, calls = getattr(__import__(module, fromlist=["x"]), function), []
 
@@ -501,24 +525,23 @@ def test_a_stopped_run_goes_on_with_the_next_network(
 
         patch.setattr(f"{module}.{function}", stopping)
         with pytest.raises(Stopped):
-            infer(ds, motif_files)
+            infer(ds, motif_files, random_seed=1)
     with pytest.raises(KeyError, match="no regulons 'regulons'"):
         ds.get_regulons()
 
     del fits[:]
     later = open_store(ds.z.store.root)
-    infer(later, motif_files)
+    infer(later, motif_files, random_seed=1)
     assert len(fits) == n_left
     new = copy_store("new.zarr")
-    infer(new, motif_files)
+    infer(new, motif_files, random_seed=1)
     pd.testing.assert_frame_equal(later.get_regulons(), new.get_regulons())
 
 
 def test_wrong_input_is_refused_before_a_network_is_fitted(
-    ds, fits, motif_files, tmp_path, subtests
+    ds_inferred, fits, motif_files, tmp_path, subtests
 ):
-    infer(ds, motif_files)
-    del fits[:]
+    ds = ds_inferred
     before = stored_files(ds)
     mouse = [x.capitalize() for x in NAMES]
     table = cytearc.regulons.read_motif_annotations(motif_files["motif_table"])
@@ -576,10 +599,9 @@ def test_an_assay_without_genes_is_refused(tmp_path, write_store, load_datastore
         )
 
 
-def test_a_store_that_is_read_only_is_refused_and_read(ds, fits, motif_files):
-    infer(ds, motif_files)
+def test_a_store_that_is_read_only_is_refused_and_read(ds_inferred, fits, motif_files):
+    ds = ds_inferred
     regulons = ds.get_regulons()
-    del fits[:]
     before = stored_files(ds)
     reader = open_store(ds.z.store.root, zarr_mode="r")
 
@@ -596,11 +618,11 @@ def test_genes_that_share_a_name_are_left_out(
     tmp_path, fits, motif_files, scarf_warnings
 ):
     names = NAMES.copy()
-    # Twins of a target and of a factor, and two genes whose name nothing here uses
+    # Twins of a target, of a factor, and of a gene that is neither
     for absent, name in (("absent0", "a7"), ("absent1", "TFD"), ("absent2", "late0")):
         names[names.index(absent)] = name
     counts = COUNTS.copy()
-    counts[0, [names.index(x) for x in ("a7", "TFD", "late0")]] += 1
+    # The twins of the genes named absent need counts to be valid
     for i, name in enumerate(names):
         if names.count(name) == 2:
             counts[:3, i] += 1
@@ -652,8 +674,8 @@ def test_cells_and_genes_of_the_latest_graph_are_used(ds, fits, motif_files):
     assert not {"TFA", "b2"} & set(fits[0]["targets"])
 
 
-def test_nothing_that_recurs_is_an_error(ds, fits, motif_files, tmp_path):
-    infer(ds, motif_files)
+def test_nothing_that_recurs_is_an_error(ds_inferred, motif_files, tmp_path):
+    ds = ds_inferred
     none = write_rankings(tmp_path / "none.feather", [])
 
     with pytest.raises(ValueError, match="half of the 3 networks, which have 0, 0, 0"):

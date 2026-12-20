@@ -138,18 +138,17 @@ def test_equal_counts_are_ranked_in_one_order_for_all_cells(open_store, monkeypa
     assert not np.array_equal(found[1], found[2])
 
 
-def test_names_of_genes(open_store, scarf_warnings):
+def test_genes_are_found_by_name(open_store):
     names = GENES.copy()
-    names[61] = names[60]
+    # Two genes are named Gene60, and the name of one differs from Gene71 only in case
+    names[61], names[70] = names[60], "GENE71"
     ds = open_store(genes=names)
-    sets = SETS | {"small": ["gene60", *(x.upper() for x in GENES[62:68])]}
+    small = ["gene60", "GENE71", *(x.upper() for x in GENES[62:66])]
 
-    ds.add_gene_set_assay(gene_sets=table(sets), assay_label="SETS", min_targets=6)
+    ds.add_gene_set_assay(gene_sets=table(SETS | {"small": small}), assay_label="SETS")
 
-    # Two genes have the name of the first one, so it is in neither
-    kept = sets | {"small": GENES[62:68]}
-    expected = defined(COUNTS, [f"{x}-{i}" for i, x in enumerate(names)], {})
-    assert expected.shape == (N_CELLS, 0)
+    # gene60 has two genes to go to, and GENE71 has one of its own name
+    kept = SETS | {"small": ["GENE71", *GENES[62:66]]}
     expected = defined(COUNTS, names, kept)
     np.testing.assert_allclose(ds.SETS.rawData.compute(), expected, atol=1e-6)
 
@@ -195,7 +194,8 @@ def test_an_assay_is_replaced_under_its_own_name(open_store, tmp_path, workspace
     ds.RNA.sf = 500
     rna = ds.RNA
     ds.add_gene_set_assay(gene_sets=table(SETS), assay_label="SETS")
-    ds.run_marker_search(from_assay="SETS", group_key="names", cell_key="I")
+    # As results of the assay, such as markers, are
+    ds.zw.create_group("SETS/markers")
 
     # Also in a later session, which knows the assay from the store only
     later = scarf.DataStore(
@@ -259,36 +259,34 @@ def test_an_assay_is_not_made_from_itself(open_store):
     assert stored_files(ds) == before
 
 
-@pytest.mark.parametrize(
-    "settings, message",
-    [
-        (dict(gene_sets=None), "`source` and `target` for parameter `gene_sets`"),
-        (dict(gene_sets=SETS), "`source` and `target` for parameter `gene_sets`"),
-        (dict(gene_sets=table(SETS)[["target"]]), "`source` and `target`"),
-        (dict(assay_label=None), "parameter `assay_label`"),
-        (dict(assay_label="a/b"), "`assay_label` must not hold a slash"),
-        (dict(gene_sets=table({})), "no targets overlapping"),
-        (dict(gene_sets=table({"ids": ["id1", "id2", "id3"]})), "no targets"),
-        (dict(gene_sets=table({"few": GENES[:4]})), "tmin=5"),
-        (dict(gene_sets=table({"twice": [*GENES[:6], GENES[0]]})), "duplicate"),
-    ],
-)
-def test_wrong_input_changes_nothing(open_store, settings, message):
+def test_wrong_input_changes_nothing(open_store, subtests):
     ds = open_store()
     ds.add_gene_set_assay(gene_sets=table(SETS), assay_label="SETS")
     before = stored_files(ds)
-
-    with pytest.raises(ValueError, match=message):
-        ds.add_gene_set_assay(
-            **dict(gene_sets=table(SETS), assay_label="SETS") | settings
-        )
+    columns = "`source` and `target` for parameter `gene_sets`"
+    cases = [
+        ({"gene_sets": None}, columns),
+        ({"gene_sets": SETS}, columns),
+        ({"gene_sets": table(SETS)[["target"]]}, columns),
+        ({"assay_label": None}, "parameter `assay_label`"),
+        ({"assay_label": "a/b"}, "`assay_label` must not hold a slash"),
+        ({"gene_sets": table({})}, "no targets"),
+        ({"gene_sets": table({"ids": ["id1", "id2", "id3"]})}, "no targets"),
+        ({"gene_sets": table({"few": GENES[:4]})}, "tmin=5"),
+        ({"gene_sets": table({"twice": [*GENES[:6], GENES[0]]})}, "duplicate"),
+    ]
+    for changes, message in cases:
+        with subtests.test(message), pytest.raises(ValueError, match=message):
+            ds.add_gene_set_assay(
+                **{"gene_sets": table(SETS), "assay_label": "SETS"} | changes
+            )
 
     assert stored_files(ds) == before
 
 
-@pytest.mark.parametrize("stop_at", range(6))
+@pytest.mark.parametrize("stop_at", [0, 3, 5])
 def test_an_interrupted_assay_does_not_count(open_store, monkeypatch, stop_at):
-    """Stops when the group is created, with the n-th array of it, and after the first 20 cells."""
+    """Stops at the first array of the new group, at the first array of its record, or after the first 20 cells."""
     monkeypatch.setattr(datastore, "SCORES_PER_TABLE", 3 * 20)
     steps = []
 

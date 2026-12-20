@@ -1263,8 +1263,8 @@ class DataStore(MappingDatastore):
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
             gene_sets: Required parameter. A table with one row for each gene of each set, as `get_regulons` returns
                        it. The column `source` holds the name of the set and the column `target` the name of the gene.
-                       Upper and lower case count as the same in gene names, and a gene whose name several valid
-                       genes have is left out.
+                       A gene is found by its name, or by a name that differs only in upper and lower case if no valid
+                       gene has its name. A gene whose name several valid genes have is left out.
             assay_label: Required parameter. A name for the new assay. An assay that this method added under the same
                          name is replaced.
             min_targets: Gene sets with fewer valid genes than this in the assay are left out. (Default value: 5)
