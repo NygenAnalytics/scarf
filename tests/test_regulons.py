@@ -638,7 +638,8 @@ def test_factors_need_counts_in_one_of_a_hundred_cells(tmp_path, fits, motif_fil
 
 def test_cells_and_genes_of_the_latest_graph_are_used(ds, fits, motif_files):
     ds.cells.insert("some", VALID & (np.arange(N_CELLS) < 120))
-    ds.RNA.feats.insert("some__hvgs", ds.RNA.feats.fetch_all("I__hvgs"))
+    hvgs = ds.RNA.feats.fetch_all("I__hvgs")
+    ds.RNA.feats.insert("some__hvgs", hvgs & (np.array(NAMES) != "b2"))
     with pytest.raises(KeyError, match="`cell_key` was not given"):
         infer(ds, motif_files, cell_key=None, feat_key=None)
     ds.make_graph(cell_key="some", feat_key="hvgs", k=3, dims=2, n_centroids=3)
@@ -647,7 +648,8 @@ def test_cells_and_genes_of_the_latest_graph_are_used(ds, fits, motif_files):
 
     cells = rows_of(fits[0]["expression"], fits[0]["genes"])
     assert max(cells) < 120
-    assert "TFA" not in fits[0]["targets"] and "a1" in fits[0]["targets"]
+    assert "a1" in fits[0]["targets"]
+    assert not {"TFA", "b2"} & set(fits[0]["targets"])
 
 
 def test_nothing_that_recurs_is_an_error(ds, fits, motif_files, tmp_path):

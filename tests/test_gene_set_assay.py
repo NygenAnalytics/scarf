@@ -77,13 +77,15 @@ def test_scores_follow_the_definition(
     open_store, monkeypatch, chunk_size, cells_per_table, nthreads
 ):
     monkeypatch.setattr(datastore, "SCORES_PER_TABLE", 3 * cells_per_table)
-    calls = []
-    compute = cytearc.regulons.compute_aucell
-    monkeypatch.setattr(
-        cytearc.regulons,
-        "compute_aucell",
-        lambda *args, **kwargs: calls.append(compute(*args, **kwargs)) or calls[-1],
-    )
+    compute, lengths = cytearc.regulons.compute_aucell, []
+
+    def recorded(*args, **kwargs):
+        assert kwargs["nthreads"] == nthreads
+        scores = compute(*args, **kwargs)
+        lengths.append(len(scores))
+        return scores
+
+    monkeypatch.setattr(cytearc.regulons, "compute_aucell", recorded)
     ds = open_store(chunk_size=chunk_size)
     ds.nthreads = nthreads
     # Cells that a filter left out are scored too
@@ -95,10 +97,10 @@ def test_scores_follow_the_definition(
     assert (expected > 0).any(axis=0).all() and (expected < 1).any(axis=0).all()
     np.testing.assert_allclose(ds.SETS.rawData.compute(), expected, atol=1e-6)
     assert ds.SETS.feats.fetch_all("names").tolist() == SCORED
-    # A table holds whole chunks of cells, and no more than the limit if one chunk is below it
+    # A table holds as many whole chunks of cells as the limit allows, and at least one
     longest = max(chunk_size[0], cells_per_table // chunk_size[0] * chunk_size[0])
-    assert [len(x) for x in calls[:-1]] == [longest] * (len(calls) - 1)
-    assert sum(map(len, calls)) == N_CELLS
+    starts = range(0, N_CELLS, longest)
+    assert lengths == [min(longest, N_CELLS - x) for x in starts]
 
 
 def test_only_valid_genes_are_ranked(open_store):
