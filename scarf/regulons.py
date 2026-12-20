@@ -86,7 +86,8 @@ def read_motif_files(
 
     Args:
         rankings: One ranking file of genes by motifs, or several.
-        motif_table: The file that assigns motifs to factors, or the table that CyteArc reads it into.
+        motif_table: The file that assigns motifs to factors, of which the direct annotations are used, or a table
+            that CyteArc reads such a file into.
         genes: The genes of the networks, from `genes_to_fit`.
 
     Returns:
@@ -107,7 +108,7 @@ def read_motif_files(
     with cytearc_output():
         databases = [RankingDatabase(x) for x in rankings]
         if not isinstance(motif_table, pd.DataFrame):
-            motif_table = read_motif_annotations(motif_table)
+            motif_table = read_motif_annotations(motif_table, categories=["direct"])
     for database in databases:
         n_ranked = targets.isin(database.featureNames).sum()
         if 2 * n_ranked < len(targets):

@@ -944,12 +944,16 @@ class DataStore(MappingDatastore):
                  have a count of are used.
             rankings: Required parameter. Path of a file that ranks the genes by each motif, in the format of the
                       cisTarget databases, or a list of such paths. It must be of the same species.
-            motif_table: Required parameter. Path of the cisTarget table that assigns the motifs to factors. A table
-                         that `read_motif_annotations` or `motif_annotations` of `cytearc.regulons` returns can be
-                         provided instead.
+            motif_table: Required parameter. Path of the cisTarget table that assigns the motifs to factors. Only
+                         its direct annotations are used, in which the source of a motif names the factor itself. The
+                         others name factors with a similar motif, or orthologous factors of another species, and let
+                         more regulons pass by chance. To use them too, provide the table that
+                         `read_motif_annotations(path)` of `cytearc.regulons` returns instead. A table of
+                         `motif_annotations` works as well.
             n_fits: Number of networks to fit. With 1, the regulons are those of a single network. (Default value: 6)
-            cells_per_fit: Number of cells that each network is fitted on. All cells are used if there are fewer.
-                           (Default value: 1000)
+            cells_per_fit: Number of cells that each network is fitted on. With fewer than twice as many cells, each
+                           of several networks takes half of them, so that the networks differ, and a single network
+                           takes all of them. (Default value: 1000)
             random_seed: Seeds the first network and its cells. Each network after it adds one. (Default value: 4466)
             label: Name that the networks and the regulons are stored under. (Default value: 'regulons')
             nthreads: Number of threads to use. (Default value: the number of threads of the DataStore)
@@ -995,7 +999,9 @@ class DataStore(MappingDatastore):
         cell_idx, feat_idx = assay._get_cell_feat_idx(cell_key, feat_key)
         genes = genes_to_fit(assay, cell_key, feat_idx, tfs)
         databases, motif_table, files = read_motif_files(rankings, motif_table, genes)
-        n_cells = min(cells_per_fit, len(cell_idx))
+        n_cells = min(
+            cells_per_fit, len(cell_idx) // 2 if n_fits > 1 else len(cell_idx)
+        )
         cells = [
             np.random.default_rng(random_seed + i).choice(
                 cell_idx, n_cells, replace=False
@@ -1288,7 +1294,9 @@ class DataStore(MappingDatastore):
                 "ERROR: Please provide a table with the columns `source` and `target` for parameter `gene_sets`"
             )
         if assay_label is None:
-            raise ValueError("ERROR: Please provide a value for parameter `assay_label`")
+            raise ValueError(
+                "ERROR: Please provide a value for parameter `assay_label`"
+            )
         assay = self._get_assay(from_assay)
         assay_label = column_name(assay_label, "assay_label")
         if assay_label in self.zw:

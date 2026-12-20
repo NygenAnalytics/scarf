@@ -74,16 +74,15 @@ def write_rankings(path, first, names=NAMES, n_ranked=5100, n_motifs=40):
     return str(path)
 
 
-def write_motif_table(path, factors):
-    """Writes a file that assigns motif i to the i-th factor."""
-    pd.DataFrame(
-        {
-            "#motif_id": [f"m{i}" for i in range(len(factors))],
-            "gene_name": factors,
-            "motif_similarity_qvalue": 0.0,
-            "orthologous_identity": 1.0,
-            "description": "gene is directly annotated",
-        }
+def write_motif_table(path, factors, similar=()):
+    """Writes a file that assigns motif i to the i-th factor directly, and the motifs of `similar` by similarity.
+
+    `similar` holds pairs of a motif number and a factor.
+    """
+    direct = [(f"m{i}", x, "gene is directly annotated") for i, x in enumerate(factors)]
+    rows = direct + [(f"m{i}", x, "motif similar to m0") for i, x in similar]
+    pd.DataFrame(rows, columns=["#motif_id", "gene_name", "description"]).assign(
+        motif_similarity_qvalue=0.0, orthologous_identity=1.0
     ).to_csv(path, sep="\t", index=False)
     return str(path)
 
@@ -97,7 +96,10 @@ def motif_files(tmp_path_factory):
     folder = tmp_path_factory.mktemp("motifs")
     return {
         "rankings": write_rankings(folder / "human.feather", FIRST),
-        "motif_table": write_motif_table(folder / "human.tbl", ["TFA", "TFB", "TFC"]),
+        # D follows B, and a motif similar to that of B is not a direct annotation of D
+        "motif_table": write_motif_table(
+            folder / "human.tbl", ["TFA", "TFB", "TFC"], similar=[(1, "TFD")]
+        ),
     }
 
 
@@ -169,7 +171,7 @@ SETTINGS = {
     "feat_key": "hvgs",
     "tfs": TFS,
     "n_fits": 3,
-    "cells_per_fit": 70,
+    "cells_per_fit": 50,
 }
 
 
@@ -301,8 +303,8 @@ def test_each_network_gets_raw_counts_of_its_own_cells(ds, fits, motif_files):
 
     valid = set(np.flatnonzero(VALID))
     drawn = [rows_of(x["expression"], x["genes"]) for x in fits]
-    assert [len(x) for x in drawn] == [70] * 3
-    assert all(len(set(x)) == 70 and set(x) <= valid for x in drawn)
+    assert [len(x) for x in drawn] == [50] * 3
+    assert all(len(set(x)) == 50 and set(x) <= valid for x in drawn)
     assert len({tuple(sorted(x)) for x in drawn}) == 3
     assert [x["seed"] for x in fits] == [4466, 4467, 4468]
     for fit in fits:
@@ -313,7 +315,7 @@ def test_each_network_gets_raw_counts_of_its_own_cells(ds, fits, motif_files):
     assert_links_are_stored(ds, fits)
 
 
-def test_all_cells_are_used_if_there_are_fewer(ds, fits, motif_files):
+def test_one_network_takes_all_cells_if_there_are_fewer(ds, fits, motif_files):
     infer(ds, motif_files, n_fits=1, cells_per_fit=10_000)
 
     cells = rows_of(fits[0]["expression"], fits[0]["genes"])
@@ -322,6 +324,17 @@ def test_all_cells_are_used_if_there_are_fewer(ds, fits, motif_files):
     regulons = ds.get_regulons()
     assert as_sets(regulons) == REGULONS
     assert set(regulons["votes"]) == {1}
+
+
+@pytest.mark.parametrize("cells_per_fit", [10_000, VALID.sum() // 2 + 1])
+def test_several_networks_take_half_of_fewer_cells(
+    ds, fits, motif_files, cells_per_fit
+):
+    infer(ds, motif_files, cells_per_fit=cells_per_fit)
+
+    drawn = [rows_of(x["expression"], x["genes"]) for x in fits]
+    assert [len(set(x)) for x in drawn] == [VALID.sum() // 2] * 3
+    assert len({tuple(sorted(x)) for x in drawn}) == 3
 
 
 def test_targets_are_those_of_half_of_the_networks(ds, fits, motif_files, tmp_path):
@@ -343,7 +356,7 @@ def test_targets_are_those_of_half_of_the_networks(ds, fits, motif_files, tmp_pa
         motifs = prune_modules(
             modules_from_adjacencies(fit["links"]),
             [RankingDatabase(path)],
-            read_motif_annotations(motif_files["motif_table"]),
+            read_motif_annotations(motif_files["motif_table"], categories=["direct"]),
         )
         for row in regulons_from_motifs(motifs).itertuples():
             pairs[row.source, row.target] += 1
@@ -408,7 +421,7 @@ def change_genes(ds):
         (None, {"n_fits": 2}, 0),
         (None, {"n_fits": 5}, 2),
         (None, {"random_seed": 4467}, 3),
-        (None, {"cells_per_fit": 71}, 3),
+        (None, {"cells_per_fit": 51}, 3),
         (None, {"tfs": TFS[:3]}, 3),
         (None, {"feat_key": "I"}, 3),
         (None, {"label": "other"}, 3),
@@ -464,20 +477,22 @@ def test_other_motif_files_need_no_new_network(
     assert not fits
 
 
-def test_a_motif_table_can_be_given_in_place_of_its_file(
-    ds_inferred, fits, motif_files
-):
+def test_a_file_means_its_direct_annotations(ds_inferred, fits, motif_files):
     ds = ds_inferred
     from_file, regulons = record_of(ds), ds.get_regulons()
+    path = motif_files["motif_table"]
 
-    table = cytearc.regulons.read_motif_annotations(motif_files["motif_table"])
-    infer(ds, motif_files, motif_table=table)
+    direct = cytearc.regulons.read_motif_annotations(path, categories=["direct"])
+    infer(ds, motif_files, motif_table=direct)
     pd.testing.assert_frame_equal(ds.get_regulons(), regulons)
     assert record_of(ds) == from_file
 
-    infer(ds, motif_files, motif_table=table[table["TF"] != "TFA"])
-    assert list(as_sets(ds.get_regulons())) == ["TFB(+)"]
+    # D, which follows B, gets the targets that the motif of B supports
+    every = cytearc.regulons.read_motif_annotations(path)
+    infer(ds, motif_files, motif_table=every)
+    assert as_sets(ds.get_regulons()) == REGULONS | {"TFD(+)": REGULONS["TFB(+)"]}
     assert record_of(ds)["motif_table"] != from_file["motif_table"]
+    assert not fits
 
 
 def record_of(ds):
@@ -553,7 +568,7 @@ def test_wrong_input_is_refused_before_a_network_is_fitted(
         ({"tfs": []}, ValueError, "names 0 of the valid genes"),
         ({"tfs": ["Tfa", "Tfb", "TFC"]}, ValueError, "names 1 .* and 3 if upper"),
         ({"tfs": [f"id-{x}" for x in TFS]}, ValueError, "such as 'id-TFA'"),
-        ({"n_fits": 0}, ValueError, "at least 1 .* not 0 and 70"),
+        ({"n_fits": 0}, ValueError, "at least 1 .* not 0 and 50"),
         ({"cells_per_fit": 1}, ValueError, "at least 2, not 3 and 1"),
         ({"random_seed": -1}, ValueError, "non-negative"),
         ({"label": "a/b"}, ValueError, "`label` must not hold a slash"),
