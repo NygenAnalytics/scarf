@@ -55,7 +55,7 @@ def genes_to_fit(
     repeated = names.duplicated(keep=False) & (is_tf | is_target)
     if repeated.any():
         logger.warning(
-            f"{repeated.sum()} genes are left out because others have the same name: "
+            "Genes that share their name with another gene are left out: "
             f"{', '.join(sorted(set(names[repeated])))}"
         )
 

@@ -633,9 +633,9 @@ def test_genes_that_share_a_name_are_left_out(
 
     infer(ds, motif_files)
 
-    assert len(scarf_warnings) == 1
-    assert "4 genes are left out" in scarf_warnings[0]
-    assert scarf_warnings[0].endswith(": TFD, a7")
+    assert scarf_warnings == [
+        "Genes that share their name with another gene are left out: TFD, a7"
+    ]
     for fit in fits:
         assert sorted(fit["tfs"]) == ["TFA", "TFB", "TFC"]
         assert not {"a7", "late0", "TFD"} & set(fit["genes"])
