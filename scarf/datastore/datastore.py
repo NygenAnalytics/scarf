@@ -1,4 +1,5 @@
-from typing import Iterable, List, Literal, Optional, Tuple, Union
+from itertools import islice
+from typing import Any, Iterable, List, Literal, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -18,6 +19,7 @@ from ..utils import (
     ZARRLOC,
     column_name,
     controlled_compute,
+    cytearc_output,
     group_members,
     logger,
     member_name,
@@ -29,6 +31,9 @@ from ..writers import create_zarr_dataset, create_zarr_obj_array
 from .mapping_datastore import MappingDatastore
 
 __all__ = ["DataStore"]
+
+# The scores that `add_gene_set_assay` holds in memory at a time, which take 4 bytes each
+SCORES_PER_TABLE = 2**26
 
 
 class DataStore(MappingDatastore):
@@ -1084,6 +1089,127 @@ class DataStore(MappingDatastore):
 
         self._load_assays(min_cells=10, custom_assay_types={assay_label: assay_type})
         self._ini_cell_props(min_features=0, mito_pattern=None, ribo_pattern=None)
+
+    def add_gene_set_assay(
+        self,
+        from_assay: str | None = None,
+        gene_sets: pd.DataFrame | None = None,
+        assay_label: str | None = None,
+        min_targets: int = 5,
+        random_seed: int = 4466,
+    ) -> None:
+        """Add a new assay that holds the activity of gene sets, such as regulons, in each cell.
+
+        The activity is an AUCell score (Aibar et al. 2017, Nature Methods). The valid genes of a cell are ranked by
+        their raw counts, and the score tells how many genes of the set are among the first 5%, and how early they
+        come. It is 0 if none of them is, and 1 if they come before all other genes. The calculation is done by
+        `compute_aucell` of CyteArc.
+
+        The new assay has all the cells and one feature for each gene set. Methods such as `run_marker_search`,
+        `plot_layout` and `make_graph` use it when its name is given as `from_assay`. Its group `gene_sets` in the Zarr
+        file keeps the gene sets and the settings that the scores were made with.
+
+        Args:
+            from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
+            gene_sets: Required parameter. A table with one row for each gene of each set, as `get_regulons` returns
+                       it. The column `source` holds the name of the set and the column `target` the name of the gene.
+                       Upper and lower case count as the same in gene names, and a gene whose name several valid
+                       genes have is left out.
+            assay_label: Required parameter. A name for the new assay. An assay that this method added under the same
+                         name is replaced.
+            min_targets: Gene sets with fewer valid genes than this in the assay are left out. (Default value: 5)
+            random_seed: Seeds the order in which genes with equal counts are ranked, which is the same in all cells.
+                         (Default value: 4466)
+
+        Returns:
+
+        Raises:
+            ValueError: If `gene_sets` or `assay_label` is not provided, or if `gene_sets` is not such a table, repeats
+                        a gene within a set, or has no set with enough valid genes. If `assay_label` is the name of
+                        something else in the Zarr file.
+        """
+        from cytearc.regulons import compute_aucell
+
+        from ..writers import create_zarr_count_assay, refuse_taken_name
+
+        columns = ["source", "target"]
+        if not isinstance(gene_sets, pd.DataFrame) or set(columns) - set(gene_sets):
+            raise ValueError(
+                "ERROR: Please provide a table with the columns `source` and `target` for parameter `gene_sets`"
+            )
+        if assay_label is None:
+            raise ValueError("ERROR: Please provide a value for parameter `assay_label`")
+        assay = self._get_assay(from_assay)
+        assay_label = column_name(assay_label, "assay_label")
+        if assay_label in self.zw:
+            former: Any = self.zw[assay_label]
+            # `is_assay` is False when an interrupted run left it
+            replaceable = "gene_sets" in former or former.attrs.get("is_assay") is False
+            if not replaceable or assay_label == assay.name:
+                raise ValueError(
+                    f"ERROR: `{assay_label}` already exists, and the gene set assay would replace it. "
+                    f"Please choose another `assay_label`"
+                )
+        refuse_taken_name(self.z, assay_label, self.workspace)
+
+        feat_idx = assay.feats.active_index("I")
+        names = assay.feats.fetch_all("names")[feat_idx]
+        n_up = max(2, int(np.ceil(0.05 * len(feat_idx))))
+        n_sets = gene_sets["source"].nunique()
+        n_cells, chunk_size = assay.cells.N, assay.rawData.chunksize
+        blocks = (
+            controlled_compute(
+                assay.rawData[i : i + chunk_size[0], :][:, feat_idx], self.nthreads
+            )
+            for i in tqdmbar(range(0, n_cells, chunk_size[0]), desc="Scoring gene sets")
+        )
+        n_blocks = max(1, SCORES_PER_TABLE // (max(1, n_sets) * chunk_size[0]))
+        for start in range(0, n_cells, n_blocks * chunk_size[0]):
+            with cytearc_output():
+                scores = compute_aucell(
+                    islice(blocks, n_blocks),
+                    gene_names=names,
+                    net=gene_sets,
+                    tmin=min_targets,
+                    n_up=n_up,
+                    tie_seed=random_seed,
+                    nthreads=self.nthreads,
+                )
+            if start == 0:
+                self._drop_totals(assay_label)
+                stored = create_zarr_count_assay(
+                    z=self.z,
+                    assay_name=assay_label,
+                    workspace=self.workspace,
+                    chunk_size=chunk_size,  # type: ignore
+                    n_cells=n_cells,
+                    feat_ids=scores.columns,
+                    feat_names=scores.columns,
+                    dtype="float32",
+                    is_assay=False,
+                )
+                record = self.zw.create_group(f"{assay_label}/gene_sets")
+                for column in columns:
+                    create_zarr_obj_array(record, column, gene_sets[column].to_numpy())
+                set_attrs(
+                    record,
+                    {
+                        "from_assay": assay.name,
+                        "min_targets": min_targets,
+                        "n_up": n_up,
+                        "random_seed": random_seed,
+                    },
+                )
+            stored[start : start + len(scores)] = scores.to_numpy()
+        set_attrs(self.zw[assay_label], {"is_assay": True})
+        if stored.shape[1] < n_sets:
+            logger.info(
+                f"{n_sets - stored.shape[1]} of the {n_sets} gene sets have fewer than {min_targets} valid genes in "
+                f"{assay.name} and are left out"
+            )
+
+        self._load_assays(min_cells=0, custom_assay_types={assay_label: "Assay"})
+        self._ini_cell_props(min_features=0, mito_pattern="", ribo_pattern="")
 
     def make_bulk(
         self,

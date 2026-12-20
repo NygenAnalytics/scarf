@@ -334,6 +334,7 @@ def create_zarr_count_assay(
     feat_ids: Union[np.ndarray, List[str]],
     feat_names: Union[np.ndarray, List[str]],
     dtype: str = "uint32",
+    is_assay: bool = True,
 ) -> zarr.Array:
     """Creates and returns a Zarr array with name 'counts'.
 
@@ -350,6 +351,8 @@ def create_zarr_count_assay(
         feat_ids (Union[np.ndarray, List[str]]):
         feat_names (Union[np.ndarray, List[str]]):
         dtype (str = 'uint32'):
+        is_assay: Whether the store lists the assay at once. With False it does when the caller sets the
+                  attribute `is_assay` of the assay's group to True, once all counts are written.
 
     Returns:
         A Zarr array.
@@ -359,7 +362,7 @@ def create_zarr_count_assay(
     path = f"{workspace_path(workspace)}{assay_name}"
     # Without a group to replace, `overwrite` would delete files of the caller
     g = z.create_group(path, overwrite=path in z)
-    set_attrs(g, {"is_assay": True, "misc": {}})
+    set_attrs(g, {"is_assay": is_assay, "misc": {}})
     # Ids that repeat break merges, which match features by id.
     feat_ids = unique_feature_ids(feat_ids, f"Feature ids of the {assay_name} assay")
     create_zarr_obj_array(g, "featureData/ids", feat_ids)

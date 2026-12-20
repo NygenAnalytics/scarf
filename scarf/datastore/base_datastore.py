@@ -148,14 +148,15 @@ class BaseDataStore:
     def assay_names(self) -> List[str]:
         """Load all assay names present in the Zarr file. Zarr writers create
         an 'is_assay' attribute in the assay level and this function looks for
-        presence of those attributes to load assay names.
+        presence of those attributes to load assay names. The attribute is
+        False while the counts of an assay are still being written.
 
         Returns:
             Names of assays present in a Zarr file
         """
         assays = []
         for i, node in group_members(self.zw):
-            if isinstance(node, zarr.Group) and "is_assay" in node.attrs:
+            if isinstance(node, zarr.Group) and node.attrs.get("is_assay"):
                 sanitize_hierarchy(self.z, i, self.workspace)
                 assays.append(i)
         return assays
