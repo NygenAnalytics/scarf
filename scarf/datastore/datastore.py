@@ -1,3 +1,4 @@
+import uuid
 from itertools import islice
 from typing import Any, Iterable, List, Literal, Optional, Tuple, Union
 
@@ -927,8 +928,9 @@ class DataStore(MappingDatastore):
           al. 2019, Bioinformatics). This is done `n_fits` times, each time on other randomly drawn cells.
         - In each of these networks, the targets of a factor are kept that a motif of the factor supports: the motif
           is enriched near the targets, and they are among the genes that it ranks highest.
-        - Targets that a factor has in at least half of the networks form its regulon. One network changes a lot with
-          the cells that it is fitted on, and the targets that recur change much less.
+        - Targets that a factor has in at least half of the networks, and in two or more unless there is only one,
+          form its regulon. One network changes a lot with the cells that it is fitted on, and the targets that recur
+          change much less.
 
         The calculations are done by CyteArc. `get_regulons` returns the regulons, and `add_gene_set_assay` scores
         their activity in each cell.
@@ -944,18 +946,19 @@ class DataStore(MappingDatastore):
             tfs: Required parameter. A list of the names of transcription factors. Those that at least 1% of the cells
                  have a count of are used.
             rankings: Required parameter. Path of a file that ranks the genes by each motif, in the format of the
-                      cisTarget databases, or a list of such paths. It must be of the same species.
-            motif_table: Required parameter. Path of the cisTarget table that assigns the motifs to factors. Only
-                         its direct annotations are used, in which the source of a motif names the factor itself. The
-                         others name factors with a similar motif, or orthologous factors of another species, and let
-                         more regulons pass by chance. To use them too, provide the table that
-                         `read_motif_annotations(path)` of `cytearc.regulons` returns instead. A table of
-                         `motif_annotations` works as well.
+                      cisTarget databases, or a list of such paths. It must be of the same species. Only genes that
+                      each file ranks can become targets.
+            motif_table: Required parameter. Path of the cisTarget table that assigns the motifs to factors, of the
+                         same version as the rankings. Only its direct annotations are used, in which the source of a
+                         motif names the factor itself. The others name factors with a similar motif, or orthologous
+                         factors of another species, and let more regulons pass by chance. To use them too, provide
+                         the table that `read_motif_annotations(path)` of `cytearc.regulons` returns instead. A table
+                         of `motif_annotations` works as well.
             n_fits: Number of networks to fit. With 1, the regulons are those of a single network. (Default value: 6)
             cells_per_fit: Number of cells that each network is fitted on. With fewer than twice as many cells, each
                            of several networks takes half of them, so that the networks differ, and a single network
                            takes all of them. (Default value: 1000)
-            random_seed: Seeds the first network and its cells. Each network after it adds one. (Default value: 4466)
+            random_seed: Seeds the networks and the cells that are drawn for them. (Default value: 4466)
             label: Name that the networks and the regulons are stored under. (Default value: 'regulons')
             nthreads: Number of threads to use. (Default value: the number of threads of the DataStore)
 
@@ -964,9 +967,11 @@ class DataStore(MappingDatastore):
         Raises:
             TypeError: If `tfs` is not a list, or if the assay is not an RNA assay.
             ValueError: If `tfs`, `rankings` or `motif_table` is not provided, or if one of them names other genes
-                        than the assay, as those of another species do. If `n_fits` is not an integer of at least
-                        1, `cells_per_fit` not one of at least 2, or `random_seed` not one of at least 0. If CyteArc
-                        cannot use the motif files. If no regulon is found.
+                        than the assay, as those of another species do. If `n_fits` or `nthreads` is not an integer
+                        of at least 1, `cells_per_fit` not one of at least 2, or `random_seed` not one of at least 0.
+                        If there are too few cells, or no genes to find factors for. If the motif files name
+                        different motifs, or CyteArc cannot use them. If no regulon is found.
+            RuntimeError: If another run with the same `label` started meanwhile.
         """
         from ..regulons import (
             fit_networks,
@@ -981,13 +986,16 @@ class DataStore(MappingDatastore):
                 "ERROR: Please provide values for parameters `tfs`, `rankings` and `motif_table`"
             )
         if not isinstance(tfs, list):
-            raise TypeError(f"`tfs` must be a list of names, not {tfs!r}")
+            raise TypeError(
+                f"`tfs` must be a list of names, not a {type(tfs).__name__}"
+            )
         n_fits = integer_argument(n_fits, "n_fits", 1)
         cells_per_fit = integer_argument(cells_per_fit, "cells_per_fit", 2)
         random_seed = integer_argument(random_seed, "random_seed", 0)
         label = column_name(label, "label")
-        if nthreads is None:
-            nthreads = self.nthreads
+        nthreads = integer_argument(
+            self.nthreads if nthreads is None else nthreads, "nthreads", 1
+        )
         from_assay, cell_key, feat_key = self._get_latest_keys(
             from_assay, cell_key, feat_key
         )
@@ -999,34 +1007,43 @@ class DataStore(MappingDatastore):
         if feat_key != "I":
             feat_key = f"{cell_key}__{feat_key}"
         cell_idx, feat_idx = assay._get_cell_feat_idx(cell_key, feat_key)
-        genes = genes_to_fit(assay, cell_key, feat_idx, tfs)
-        databases, motif_table, files = read_motif_files(rankings, motif_table, genes)
         n_cells = min(
             cells_per_fit, len(cell_idx) // 2 if n_fits > 1 else len(cell_idx)
         )
-        cells = [
-            np.random.default_rng(random_seed + i).choice(
-                cell_idx, n_cells, replace=False
+        if n_cells < 2:
+            raise ValueError(
+                f"Cell key '{cell_key}' selects {len(cell_idx)} cells, which are too few to fit {n_fits} networks"
             )
+        genes = genes_to_fit(assay, cell_key, feat_idx, tfs)
+        databases, motif_table, ranked, files = read_motif_files(
+            rankings, motif_table, genes
+        )
+        # Drawn from both numbers, so that runs with neighbouring seeds have no network in common
+        seeds = [
+            int(np.random.SeedSequence([random_seed, i]).generate_state(1)[0])
             for i in range(n_fits)
+        ]
+        cells = [
+            np.random.default_rng(x).choice(cell_idx, n_cells, replace=False)
+            for x in seeds
         ]
 
         stored = assay.z.require_group("regulons").require_group(label)
         # Dropped first, so that a run that stops leaves no regulons of a former one
         delete_result(stored, "targets")
-        fit_networks(assay, stored, genes, cells, random_seed, nthreads)
+        # An older run that still uses these networks stops when it finds the name of another run
+        set_attrs(stored, {"run": uuid.uuid4().hex})
+        fit_networks(assay, stored, genes, cells, seeds, nthreads)
         networks = [
             supported_targets(
-                assay, stored[f"fit_{i}"], databases, motif_table, nthreads
+                assay, stored[f"fit_{i}"], databases, motif_table, ranked, nthreads
             )
             for i in tqdmbar(range(n_fits), desc="Looking for motifs")
         ]
         targets = recurring_targets(networks)
         with new_result(stored, "targets", {"n_fits": n_fits, **files}) as result:
-            for name in targets:
-                values = targets[name]
-                dtype = None if values.dtype == object else values.dtype
-                create_zarr_obj_array(result, name, values.to_numpy(), dtype)
+            for name, values in targets.items():
+                create_zarr_obj_array(result, name, values.to_numpy(), values.dtype)
         logger.info(
             f"Found {targets['source'].nunique()} regulons with {len(targets)} targets in {n_fits} networks of "
             f"{n_cells} cells"

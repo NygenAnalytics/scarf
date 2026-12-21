@@ -13,7 +13,7 @@ import zarr
 
 from .assay import RNAassay
 from .stored_results import digest, new_result, reusable_result
-from .utils import controlled_compute, cytearc_output, logger, tqdmbar
+from .utils import cytearc_output, logger, show_dask_progress, tqdmbar
 from .writers import create_zarr_obj_array
 
 
@@ -40,7 +40,7 @@ def genes_to_fit(
         A table with the columns `name`, `is_tf` and `is_target`.
 
     Raises:
-        ValueError: If no factor can be used, or if `tfs` looks like the factors of another species.
+        ValueError: If no gene or no factor can be used, or if `tfs` looks like the factors of another species.
     """
     valid = assay.feats.active_index("I")
     names = pd.Series(assay.feats.fetch_all("names")[valid].astype(str), index=valid)
@@ -58,11 +58,16 @@ def genes_to_fit(
             "Genes that share their name with another gene are left out: "
             f"{', '.join(sorted(set(names[repeated])))}"
         )
+    is_target &= ~repeated
+    if not is_target.any():
+        raise ValueError(
+            f"`feat_key` selects no valid gene of {assay.name}, so there is nothing to fit"
+        )
 
     assay.set_feature_stats(cell_key)
-    stats: Any = assay.z[assay._get_summary_stats_loc(cell_key)[1]]
+    counted_in = assay.feats.fetch_all(f"{assay._load_stats_loc(cell_key)}_normed_n")
     n_cells = assay.cells.active_index(cell_key).size
-    is_tf &= ~repeated & (stats["normed_n"][:][valid] >= 0.01 * n_cells)
+    is_tf &= ~repeated & (counted_in[valid] >= 0.01 * n_cells)
     if not is_tf.any():
         raise ValueError(
             f"Less than 1% of the {n_cells} cells of cell key '{cell_key}' have a count of any factor in `tfs`"
@@ -71,9 +76,7 @@ def genes_to_fit(
         f"Using the {is_tf.sum()} of {len(tfs)} factors in `tfs` that are valid genes of {assay.name} and that at "
         f"least 1% of the cells have a count of"
     )
-    genes = pd.DataFrame(
-        {"name": names, "is_tf": is_tf, "is_target": is_target & ~repeated}
-    )
+    genes = pd.DataFrame({"name": names, "is_tf": is_tf, "is_target": is_target})
     return genes[genes["is_tf"] | genes["is_target"]]
 
 
@@ -81,7 +84,7 @@ def read_motif_files(
     rankings: str | os.PathLike | list,
     motif_table: str | os.PathLike | pd.DataFrame,
     genes: pd.DataFrame,
-) -> tuple[list, pd.DataFrame, dict[str, Any]]:
+) -> tuple[list, pd.DataFrame, pd.Series, dict[str, Any]]:
     """Opens the files that tell which genes have which motif, and which factors bind it.
 
     Args:
@@ -91,10 +94,11 @@ def read_motif_files(
         genes: The genes of the networks, from `genes_to_fit`.
 
     Returns:
-        The opened rankings, the table, and what tells the content of both.
+        The opened rankings, the rows of the table whose motif they hold, the names of the target genes that all of
+        them rank, and what tells the content of the files.
 
     Raises:
-        ValueError: If the files name other genes or factors, or if CyteArc cannot use them.
+        ValueError: If the files name other genes, motifs or factors, or if CyteArc cannot use them.
     """
     from cytearc.regulons import (
         RankingDatabase,
@@ -109,72 +113,48 @@ def read_motif_files(
         databases = [RankingDatabase(x) for x in rankings]
         if not isinstance(motif_table, pd.DataFrame):
             motif_table = read_motif_annotations(motif_table, categories=["direct"])
+    is_ranked = pd.Series(True, index=targets.index)
     for database in databases:
-        n_ranked = targets.isin(database.featureNames).sum()
-        if 2 * n_ranked < len(targets):
+        in_file = targets.isin(database.featureNames)
+        if 2 * in_file.sum() < len(targets):
             raise ValueError(
-                f"{database.name} ranks {n_ranked} of the {len(targets)} genes that networks are fitted for. It has "
-                f"names such as {examples(database.featureNames)}, and the assay has {examples(targets)}. Provide "
-                f"rankings of the same species, with the same kind of gene names."
+                f"{database.name} ranks {in_file.sum()} of the {len(targets)} genes that networks are fitted for. It "
+                f"has names such as {examples(database.featureNames)}, and the assay has {examples(targets)}. "
+                f"Provide rankings of the same species, with the same kind of gene names."
             )
-    # CyteArc checks the files on one module of all genes, so that its errors come before the fits
-    module = {"source": "", "TF": "", "direction": "", "context": "", "weight": 1.0}
+        is_ranked &= in_file
+    ranked = targets[is_ranked]
+    # CyteArc checks the files on one module of all ranked genes, so that its errors come before the fits
+    module = pd.DataFrame({"target": ranked}).assign(
+        source="", TF="", direction="", context="", weight=1.0
+    )
     with cytearc_output():
-        prune_modules(
-            pd.DataFrame({"target": targets, **module}), databases, motif_table
-        )
-    if not factors.isin(motif_table["TF"]).any():
+        prune_modules(module, databases, motif_table)
+    motifs = np.concatenate([x.rowNames for x in databases])
+    usable = motif_table[motif_table["motif"].isin(motifs)]
+    if usable.empty:
         raise ValueError(
-            f"`motif_table` has no motif of the {len(factors)} factors that are used. It has factors such as "
-            f"{examples(motif_table['TF'])}, and the assay has {examples(factors)}. Provide the table of the same "
+            f"The rankings hold no motif of `motif_table`. They have motifs such as {examples(motifs)}, and "
+            f"`motif_table` has {examples(motif_table['motif'])}. Provide files of the same version of one motif "
+            f"collection."
+        )
+    if not factors.isin(usable["TF"]).any():
+        raise ValueError(
+            f"The rankings hold no motif of the {len(factors)} factors that are used. `motif_table` has factors such "
+            f"as {examples(usable['TF'])}, and the assay has {examples(factors)}. Provide the table of the same "
             f"species."
         )
+    logger.info(
+        f"The rankings hold {len(ranked)} of the {len(targets)} genes that networks are fitted for, and only these "
+        f"can become targets. They hold a motif of {usable['TF'].nunique()} of the {motif_table['TF'].nunique()} "
+        f"factors in `motif_table`, which should be nearly all if the files are of the same version."
+    )
     content = {}
     for database in databases:
         with open(database.path, "rb") as file:
             content[database.name] = hashlib.file_digest(file, "sha256").hexdigest()
     rows = digest(pd.util.hash_pandas_object(motif_table, index=False))
-    return databases, motif_table, {"rankings": content, "motif_table": rows}
-
-
-def fit_network(
-    counts: np.ndarray, genes: pd.DataFrame, seed: int, nthreads: int, name: str
-) -> pd.DataFrame:
-    """Finds the factors whose counts help to predict those of each target gene.
-
-    Args:
-        counts: Raw counts, with a row for each cell and a column for each row of `genes`.
-        genes: The genes of the network, from `genes_to_fit`.
-        seed: Seeds the fit.
-        nthreads: Number of threads that fit genes.
-        name: What the progress bar is called.
-
-    Returns:
-        A table with one row for each link of a factor and a target, which are given by their positions in the assay.
-    """
-    from cytearc.regulons import infer_grn
-
-    names = genes["name"].to_numpy()
-    targets = names[genes["is_target"]]
-    with tqdmbar(total=len(targets), desc=name) as bar, cytearc_output():
-        links = infer_grn(
-            counts,
-            names,
-            names[genes["is_tf"]],
-            targets=targets,
-            seed=seed,
-            nthreads=nthreads,
-            progress=lambda done, _: bar.update(done - bar.n),
-        )
-    position = pd.Series(genes.index, index=names)
-    return pd.DataFrame(
-        {
-            "tf_index": position[links["TF"]].to_numpy(),
-            "target_index": position[links["target"]].to_numpy(),
-            "importance": links["importance"],
-            "correlation": links["correlation"],
-        }
-    )
+    return databases, usable, ranked, {"rankings": content, "motif_table": rows}
 
 
 def fit_networks(
@@ -182,11 +162,12 @@ def fit_networks(
     stored: zarr.Group,
     genes: pd.DataFrame,
     cells: list[np.ndarray],
-    random_seed: int,
+    seeds: list[int],
     nthreads: int,
 ) -> None:
-    """Fits a network on each selection of cells, and stores its links as `fit_0`, `fit_1` and so on.
+    """Finds the factors whose raw counts help to predict those of each target gene, in each selection of cells.
 
+    The links of a factor and a target, by their positions in the assay, are stored as `fit_0`, `fit_1` and so on.
     Networks that are stored already are used again if they were made from the same cells, genes and seed.
 
     Args:
@@ -194,17 +175,19 @@ def fit_networks(
         stored: The group that holds the networks.
         genes: The genes of the networks, from `genes_to_fit`.
         cells: Positions of the cells of each network.
-        random_seed: Seeds the first network. Each network after it adds one.
-        nthreads: Number of threads that fit genes.
+        seeds: The seed of each network.
+        nthreads: Number of threads that read the counts and fit genes.
     """
+    from cytearc.regulons import infer_grn
+
     inputs = [
         {
             "cells": digest(x),
             "targets": digest(genes.index[genes["is_target"]]),
             "tfs": digest(genes.index[genes["is_tf"]]),
-            "random_seed": random_seed + i,
+            "random_seed": seed,
         }
-        for i, x in enumerate(cells)
+        for x, seed in zip(cells, seeds)
     ]
     missing = [
         i
@@ -219,23 +202,35 @@ def fit_networks(
         return
     # Read together, since the cells of one network are spread over all chunks
     read = np.unique(np.concatenate([cells[i] for i in missing]))
-    counts = controlled_compute(
+    counts = show_dask_progress(
         assay.rawData[:, genes.index.to_numpy()][read, :].astype(np.float32),
-        assay.nthreads,
+        "Reading the counts of the drawn cells",
+        nthreads,
     )
+    names = genes["name"].to_numpy()
+    targets = names[genes["is_target"]]
+    position = pd.Series(genes.index, index=names)
     for i in missing:
-        links = fit_network(
-            counts[np.searchsorted(read, cells[i])],
-            genes,
-            random_seed + i,
-            nthreads,
-            f"Fitting network {i + 1} of {len(cells)}",
-        )
+        title = f"Fitting network {i + 1} of {len(cells)}"
+        with tqdmbar(total=len(targets), desc=title) as bar, cytearc_output():
+            links = infer_grn(
+                counts[np.searchsorted(read, cells[i])],
+                names,
+                names[genes["is_tf"]],
+                targets=targets,
+                seed=seeds[i],
+                nthreads=nthreads,
+                progress=lambda done, _: bar.update(done - bar.n),
+            )
+        columns = {
+            "tf_index": position[links["TF"]],
+            "target_index": position[links["target"]],
+            "importance": links["importance"],
+            "correlation": links["correlation"],
+        }
         with new_result(stored, f"fit_{i}", inputs[i]) as fit:
-            for name in links:
-                create_zarr_obj_array(
-                    fit, name, links[name].to_numpy(), links[name].dtype
-                )
+            for name, values in columns.items():
+                create_zarr_obj_array(fit, name, values.to_numpy(), values.dtype)
 
 
 def supported_targets(
@@ -243,9 +238,14 @@ def supported_targets(
     fit: Any,
     databases: list,
     motif_table: pd.DataFrame,
+    ranked: pd.Series,
     nthreads: int,
 ) -> pd.DataFrame:
-    """Returns the targets of each factor that a motif of the factor supports, in the network that `fit` holds."""
+    """Returns the targets of each factor that a motif of the factor supports, in the network that `fit` holds.
+
+    Only the genes in `ranked` can be targets. CyteArc would drop a whole group of targets if a fifth of it had no
+    rank.
+    """
     from cytearc.regulons import (
         modules_from_adjacencies,
         prune_modules,
@@ -261,6 +261,7 @@ def supported_targets(
             "correlation": fit["correlation"][:],
         }
     )
+    links = links[links["target"].isin(ranked)]
     with cytearc_output():
         motifs = prune_modules(
             modules_from_adjacencies(links), databases, motif_table, nthreads=nthreads
@@ -271,7 +272,8 @@ def supported_targets(
 def recurring_targets(networks: list[pd.DataFrame]) -> pd.DataFrame:
     """Returns the targets that a factor has in at least half of the networks, the strongest first.
 
-    `weight` is the mean weight in the networks that have the target, and `votes` is the number of them.
+    Two networks or more must have a target, unless there is only one. `weight` is the mean weight in the networks
+    that have the target, and `votes` is the number of them.
 
     Raises:
         ValueError: If there are none.
@@ -282,11 +284,14 @@ def recurring_targets(networks: list[pd.DataFrame]) -> pd.DataFrame:
         .agg(weight="mean", votes="size")
         .reset_index()
     )
-    targets = targets[2 * targets["votes"] >= len(networks)]
+    needed = min(len(networks), max(2, (len(networks) + 1) // 2))
+    targets = targets[targets["votes"] >= needed]
     if targets.empty:
         raise ValueError(
-            f"No target of a factor is supported by a motif in at least half of the {len(networks)} networks, which "
-            f"have {', '.join(str(len(x)) for x in networks)} such targets. Use more genes or more cells."
+            f"No target of a factor is supported by a motif in {needed} of the {len(networks)} networks, which have "
+            f"{', '.join(str(len(x)) for x in networks)} such targets. The log tells how many of the genes are ranked "
+            f"and how many of the factors have a motif. If these are few, use motif files that fit the data better. "
+            f"Otherwise, use more genes or more cells."
         )
     return targets.sort_values(
         ["source", "weight", "target"], ascending=[True, False, True], ignore_index=True
