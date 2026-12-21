@@ -462,6 +462,22 @@ def column_name(name: Any, argument: str) -> str:
     return name
 
 
+def integer_argument(value: Any, argument: str, minimum: int) -> int:
+    """Returns `value` as an `int`, and refuses one that is not an integer of at least `minimum`.
+
+    NumPy integers count as integers, and booleans do not.
+    """
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, np.integer))
+        or value < minimum
+    ):
+        raise ValueError(
+            f"{argument} must be an integer of at least {minimum}, got {value!r}"
+        )
+    return int(value)
+
+
 # Held while attributes are read and written back, as threads can share a store.
 # Code that calculates an attribute from its stored value holds it around both.
 attrs_lock = threading.RLock()

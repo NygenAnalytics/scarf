@@ -23,6 +23,7 @@ from ..utils import (
     controlled_compute,
     cytearc_output,
     group_members,
+    integer_argument,
     logger,
     member_name,
     member_names,
@@ -963,8 +964,9 @@ class DataStore(MappingDatastore):
         Raises:
             TypeError: If `tfs` is not a list, or if the assay is not an RNA assay.
             ValueError: If `tfs`, `rankings` or `motif_table` is not provided, or if one of them names other genes
-                        than the assay, as those of another species do. If `n_fits` is less than 1 or
-                        `cells_per_fit` less than 2. If CyteArc cannot use the motif files. If no regulon is found.
+                        than the assay, as those of another species do. If `n_fits` is not an integer of at least
+                        1, `cells_per_fit` not one of at least 2, or `random_seed` not one of at least 0. If CyteArc
+                        cannot use the motif files. If no regulon is found.
         """
         from ..regulons import (
             fit_networks,
@@ -980,10 +982,9 @@ class DataStore(MappingDatastore):
             )
         if not isinstance(tfs, list):
             raise TypeError(f"`tfs` must be a list of names, not {tfs!r}")
-        if n_fits < 1 or cells_per_fit < 2:
-            raise ValueError(
-                f"`n_fits` must be at least 1 and `cells_per_fit` at least 2, not {n_fits} and {cells_per_fit}"
-            )
+        n_fits = integer_argument(n_fits, "n_fits", 1)
+        cells_per_fit = integer_argument(cells_per_fit, "cells_per_fit", 2)
+        random_seed = integer_argument(random_seed, "random_seed", 0)
         label = column_name(label, "label")
         if nthreads is None:
             nthreads = self.nthreads
@@ -1284,10 +1285,10 @@ class DataStore(MappingDatastore):
         Returns:
 
         Raises:
-            TypeError: If `min_targets` or `random_seed` is not an integer.
             ValueError: If `gene_sets` or `assay_label` is not provided, or if `gene_sets` is not such a table, repeats
                         a gene within a set, or has no set with enough valid genes. If `assay_label` is the name of
-                        something else in the Zarr file. If `min_targets` is less than 1 or `random_seed` less than 0.
+                        something else in the Zarr file. If `min_targets` is not an integer of at least 1, or
+                        `random_seed` not one of at least 0.
         """
         from cytearc.regulons import compute_aucell
 
@@ -1303,14 +1304,8 @@ class DataStore(MappingDatastore):
                 "ERROR: Please provide a value for parameter `assay_label`"
             )
         # Checked here, so that the errors name these parameters rather than those of CyteArc
-        for name, value, least in (
-            ("min_targets", min_targets, 1),
-            ("random_seed", random_seed, 0),
-        ):
-            if not isinstance(value, (int, np.integer)):
-                raise TypeError(f"`{name}` must be an integer, not {value!r}")
-            if value < least:
-                raise ValueError(f"`{name}` must be at least {least}, not {value}")
+        min_targets = integer_argument(min_targets, "min_targets", 1)
+        random_seed = integer_argument(random_seed, "random_seed", 0)
         assay = self._get_assay(from_assay)
         assay_label = column_name(assay_label, "assay_label")
         if assay_label in self.zw:

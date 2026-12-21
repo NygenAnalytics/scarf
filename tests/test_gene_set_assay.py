@@ -170,8 +170,12 @@ def test_the_store_tells_what_the_scores_were_made_from(open_store):
     ds = open_store()
     gene_sets = table(SETS).assign(weight=1.5).sample(frac=1, random_state=0)
 
+    # NumPy integers are taken as integers
     ds.add_gene_set_assay(
-        gene_sets=gene_sets, assay_label="SETS", min_targets=7, random_seed=3
+        gene_sets=gene_sets,
+        assay_label="SETS",
+        min_targets=np.int64(7),
+        random_seed=np.int64(3),
     )
 
     record = ds.zw["SETS/gene_sets"]
@@ -265,34 +269,22 @@ def test_wrong_input_changes_nothing(open_store, subtests):
     before = stored_files(ds)
     columns = "`source` and `target` for parameter `gene_sets`"
     cases = [
-        (ValueError, {"gene_sets": None}, columns),
-        (ValueError, {"gene_sets": SETS}, columns),
-        (ValueError, {"gene_sets": table(SETS)[["target"]]}, columns),
-        (ValueError, {"assay_label": None}, "parameter `assay_label`"),
-        (ValueError, {"assay_label": "a/b"}, "`assay_label` must not hold a slash"),
-        (ValueError, {"gene_sets": table({})}, "no targets"),
-        (
-            ValueError,
-            {"gene_sets": table({"ids": ["id1", "id2", "id3"]})},
-            "no targets",
-        ),
-        (ValueError, {"gene_sets": table({"few": GENES[:4]})}, "tmin=5"),
-        (
-            ValueError,
-            {"gene_sets": table({"twice": [*GENES[:6], GENES[0]]})},
-            "duplicate",
-        ),
-        (TypeError, {"min_targets": 2.5}, "`min_targets` must be an integer, not 2.5"),
-        (
-            ValueError,
-            {"min_targets": np.int64(0)},
-            "`min_targets` must be at least 1, not 0",
-        ),
-        (TypeError, {"random_seed": "1"}, "`random_seed` must be an integer, not '1'"),
-        (ValueError, {"random_seed": -1}, "`random_seed` must be at least 0, not -1"),
+        ({"gene_sets": None}, columns),
+        ({"gene_sets": SETS}, columns),
+        ({"gene_sets": table(SETS)[["target"]]}, columns),
+        ({"assay_label": None}, "parameter `assay_label`"),
+        ({"assay_label": "a/b"}, "`assay_label` must not hold a slash"),
+        ({"gene_sets": table({})}, "no targets"),
+        ({"gene_sets": table({"ids": ["id1", "id2", "id3"]})}, "no targets"),
+        ({"gene_sets": table({"few": GENES[:4]})}, "tmin=5"),
+        ({"gene_sets": table({"twice": [*GENES[:6], GENES[0]]})}, "duplicate"),
+        ({"min_targets": 2.5}, "min_targets must be an integer of at least 1, got 2.5"),
+        ({"min_targets": 0}, "min_targets must be an integer of at least 1, got 0"),
+        ({"random_seed": "1"}, "random_seed must be an integer of at least 0, got '1'"),
+        ({"random_seed": -1}, "random_seed must be an integer of at least 0, got -1"),
     ]
-    for error, changes, message in cases:
-        with subtests.test(message), pytest.raises(error, match=message):
+    for changes, message in cases:
+        with subtests.test(message), pytest.raises(ValueError, match=message):
             ds.add_gene_set_assay(
                 **{"gene_sets": table(SETS), "assay_label": "SETS"} | changes
             )
