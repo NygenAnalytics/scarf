@@ -935,8 +935,8 @@ class DataStore(MappingDatastore):
         The calculations are done by CyteArc. `get_regulons` returns the regulons, and `add_gene_set_assay` scores
         their activity in each cell.
 
-        The networks are stored below the assay. A run with the same cells, genes and seed uses them again, also when
-        an earlier run was stopped, when `n_fits` is larger, or with other motif files.
+        The networks are stored below the assay. A run with the same label, cells, genes, factors and seed uses them
+        again, also when an earlier run was stopped, when `n_fits` is larger, or with other motif files.
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
@@ -955,11 +955,12 @@ class DataStore(MappingDatastore):
                          the table that `read_motif_annotations(path)` of `cytearc.regulons` returns instead. A table
                          of `motif_annotations` works as well.
             n_fits: Number of networks to fit. With 1, the regulons are those of a single network. (Default value: 6)
-            cells_per_fit: Number of cells that each network is fitted on. With fewer than twice as many cells, each
-                           of several networks takes half of them, so that the networks differ, and a single network
-                           takes all of them. (Default value: 1000)
+            cells_per_fit: Number of cells that each network is fitted on. If there are fewer than twice as many, each
+                           of several networks takes half of the cells, so that the networks differ. A single network
+                           takes all cells if there are fewer. (Default value: 1000)
             random_seed: Seeds the networks and the cells that are drawn for them. (Default value: 4466)
-            label: Name that the networks and the regulons are stored under. (Default value: 'regulons')
+            label: Name that the networks and the regulons are stored under. The regulons of an earlier run with the
+                   same name are replaced. (Default value: 'regulons')
             nthreads: Number of threads to use. (Default value: the number of threads of the DataStore)
 
         Returns:
@@ -1057,7 +1058,8 @@ class DataStore(MappingDatastore):
         The table has one row for each target of a regulon. The column `source` holds the name of the regulon, such as
         'PAX5(+)' for the genes that increase with the factor in column `TF`, and `target` holds the name of the gene.
         `weight` tells how much the factor helps to predict the gene, and `votes` how many networks have the target.
-        The targets of a regulon are sorted by their weight.
+        The targets of a regulon are sorted by their weight. A factor can be a target of its own regulon. It has the
+        weight 1 there, which is not a prediction.
 
         Args:
             from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
