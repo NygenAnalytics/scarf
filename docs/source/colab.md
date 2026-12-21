@@ -39,4 +39,5 @@ If Colab asks to restart the session when the installation ends, restart it and 
 - [Data import and export](https://colab.research.google.com/github/NygenAnalytics/scarf/blob/master/docs/source/vignettes/download_conversion.ipynb)
 - [Automated cell downsampling](https://colab.research.google.com/github/NygenAnalytics/scarf/blob/master/docs/source/vignettes/cell_subsampling_tutorial.ipynb), which also needs the packages in {ref}`topacedo_installation`
 - [Estimate cell-cycle phases](https://colab.research.google.com/github/NygenAnalytics/scarf/blob/master/docs/source/vignettes/cell_cycle.ipynb)
+- [Find regulons and their activity](https://colab.research.google.com/github/NygenAnalytics/scarf/blob/master/docs/source/vignettes/regulons.ipynb)
 - [Exploring MNIST dataset](https://colab.research.google.com/github/NygenAnalytics/scarf/blob/master/docs/source/vignettes/mnist.ipynb)
