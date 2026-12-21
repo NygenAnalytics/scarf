@@ -257,16 +257,20 @@ def test_messages_on_gene_names_come_once(open_store, monkeypatch, scarf_message
 
     ds.add_gene_set_assay(gene_sets=table(SETS | other_case), assay_label="SETS")
 
-    assert any("Gene60" in x for x in scarf_messages)
+    # On a name that two genes have, and on names in another case
+    for name in ("Gene60", "gene100"):
+        assert len([x for x in scarf_messages if name in x]) == 1
     assert len(scarf_messages) == len(set(scarf_messages))
 
 
 def test_the_store_tells_what_the_scores_were_made_from(open_store):
     ds = open_store()
+    ds.set_default_assay("ADT")
     gene_sets = table(SETS).assign(weight=1.5).sample(frac=1, random_state=0)
 
     # NumPy integers are taken as integers
     ds.add_gene_set_assay(
+        from_assay="RNA",
         gene_sets=gene_sets,
         assay_label="SETS",
         min_targets=np.int64(7),

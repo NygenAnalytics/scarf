@@ -125,7 +125,7 @@ no-binary-package = ["pcst-fast"]
 hnswlib = { HNSWLIB_NO_NATIVE = "1" }
 
 [tool.pytest.ini_options]
-minversion = "6.0"
+minversion = "9.0"
 # The two plugins apply to both test directories. They are imported from the
 # repository root, which `pythonpath` puts on the import path.
 addopts = "-ra -v -p tests.network -p tests.shards"

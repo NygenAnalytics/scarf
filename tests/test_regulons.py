@@ -497,6 +497,13 @@ def test_other_motif_files_need_no_new_network(
     # A target needs the support of one of several files
     infer(ds, motif_files, rankings=[fewer, motif_files["rankings"]])
     assert as_sets(ds.get_regulons()) == REGULONS
+    # One file has the motif of A, and another one that of B
+    other = write_rankings(tmp_path / "other.feather", FIRST, prefix="other")
+    table = cytearc.regulons.read_motif_annotations(motif_files["motif_table"])
+    table = table[table["TF"] != "TFD"].replace({"m1": "other1"})
+    files = [motif_files["rankings"], other]
+    infer(ds, motif_files, rankings=files, motif_table=table)
+    assert as_sets(ds.get_regulons()) == REGULONS
     infer(
         ds,
         motif_files,
@@ -527,9 +534,10 @@ def test_genes_without_a_rank_cost_only_themselves(
         return write_rankings(tmp_path / f"{name}.feather", first, names=ranked)
 
     files = [write(i, genes) for i, genes in enumerate(missing)]
-    # The rankings do not have the motif of C
+    # The rankings do not have the motif of C, and have two of A
     table = cytearc.regulons.read_motif_annotations(motif_files["motif_table"])
     table = table[table["TF"] != "TFD"].replace({"m2": "of C"})
+    table = pd.concat([table, table[table["TF"] == "TFA"].replace({"m0": "m5"})])
     del scarf_messages[:]
 
     infer(ds, motif_files, rankings=files, motif_table=table)
