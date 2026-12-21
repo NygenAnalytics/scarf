@@ -957,7 +957,7 @@ class DataStore(MappingDatastore):
             n_fits: Number of networks to fit. With 1, the regulons are those of a single network. (Default value: 6)
             cells_per_fit: Number of cells that each network is fitted on. If there are fewer than twice as many, each
                            of several networks takes half of the cells, so that the networks differ. A single network
-                           takes all cells if there are fewer. (Default value: 1000)
+                           takes all cells if there are fewer than `cells_per_fit`. (Default value: 1000)
             random_seed: Seeds the networks and the cells that are drawn for them. (Default value: 4466)
             label: Name that the networks and the regulons are stored under. The regulons of an earlier run with the
                    same name are replaced. (Default value: 'regulons')
