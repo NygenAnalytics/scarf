@@ -1284,9 +1284,10 @@ class DataStore(MappingDatastore):
         Returns:
 
         Raises:
+            TypeError: If `min_targets` or `random_seed` is not an integer.
             ValueError: If `gene_sets` or `assay_label` is not provided, or if `gene_sets` is not such a table, repeats
                         a gene within a set, or has no set with enough valid genes. If `assay_label` is the name of
-                        something else in the Zarr file.
+                        something else in the Zarr file. If `min_targets` is less than 1 or `random_seed` less than 0.
         """
         from cytearc.regulons import compute_aucell
 
@@ -1301,6 +1302,15 @@ class DataStore(MappingDatastore):
             raise ValueError(
                 "ERROR: Please provide a value for parameter `assay_label`"
             )
+        # Checked here, so that the errors name these parameters rather than those of CyteArc
+        for name, value, least in (
+            ("min_targets", min_targets, 1),
+            ("random_seed", random_seed, 0),
+        ):
+            if not isinstance(value, (int, np.integer)):
+                raise TypeError(f"`{name}` must be an integer, not {value!r}")
+            if value < least:
+                raise ValueError(f"`{name}` must be at least {least}, not {value}")
         assay = self._get_assay(from_assay)
         assay_label = column_name(assay_label, "assay_label")
         if assay_label in self.zw:
