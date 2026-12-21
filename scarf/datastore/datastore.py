@@ -36,7 +36,7 @@ from .mapping_datastore import MappingDatastore
 __all__ = ["DataStore"]
 
 # The scores that `add_gene_set_assay` holds in memory at a time, which take 4 bytes each
-SCORES_PER_TABLE = 2**26
+SCORES_PER_TABLE = 2**24
 
 
 class DataStore(MappingDatastore):
@@ -1288,10 +1288,11 @@ class DataStore(MappingDatastore):
             ValueError: If `gene_sets` or `assay_label` is not provided, or if `gene_sets` is not such a table, repeats
                         a gene within a set, or has no set with enough valid genes. If `assay_label` is the name of
                         something else in the Zarr file. If `min_targets` is not an integer of at least 1, or
-                        `random_seed` not one of at least 0.
+                        `random_seed` not one of at least 0. If the Zarr file is open only for reading.
         """
         from cytearc.regulons import compute_aucell
 
+        from ..regulons import examples
         from ..writers import create_zarr_count_assay, refuse_taken_name
 
         columns = ["source", "target"]
@@ -1308,6 +1309,14 @@ class DataStore(MappingDatastore):
         random_seed = integer_argument(random_seed, "random_seed", 0)
         assay = self._get_assay(from_assay)
         assay_label = column_name(assay_label, "assay_label")
+        if self.zw.read_only:
+            raise ValueError(
+                "ERROR: The store is open only for reading. Open it with mode 'r+' to add an assay"
+            )
+        deleting: Any = self.zw.attrs.get("deleting") or []
+        if assay_label in deleting:
+            # A run that replaced this assay was stopped while it deleted the former one
+            delete_result(self.zw, assay_label)
         if assay_label in self.zw:
             former: Any = self.zw[assay_label]
             # `is_assay` is False when an interrupted run left it
@@ -1320,9 +1329,29 @@ class DataStore(MappingDatastore):
         refuse_taken_name(self.z, assay_label, self.workspace)
 
         feat_idx = assay.feats.active_index("I")
-        names = assay.feats.fetch_all("names")[feat_idx]
+        names = pd.Series(assay.feats.fetch_all("names")[feat_idx]).astype(str)
+        gene_sets = gene_sets[columns]
+        sources, targets = (gene_sets[x].astype(str).str.strip() for x in columns)
+        # CyteArc finds a gene by its name, or in another case if no gene has it. A name that fits several is left out.
+        n_matches = targets.map(names.value_counts()).fillna(
+            targets.str.upper().map(names.str.upper().value_counts())
+        )
+        sizes = (n_matches == 1).groupby(sources).agg(["sum", "size"])
+        scored = sizes[sizes["sum"] >= min_targets]
+        if scored.empty:
+            raise ValueError(
+                f"ERROR: No gene set has {min_targets} valid genes in {assay.name}, the least that `min_targets` "
+                f"allows. The sets have genes such as {examples(targets)}, and {assay.name} has {examples(names)}"
+            )
+        few = scored[2 * scored["sum"] < scored["size"]]
+        if len(few):
+            shown = [f"'{x}' ({n} of {size})" for x, n, size in few.itertuples()]
+            logger.warning(
+                f"{len(few)} of the {len(sizes)} gene sets have less than half of their genes in {assay.name}, such "
+                f"as {', '.join(shown[:5])}"
+            )
+
         n_up = max(2, int(np.ceil(0.05 * len(feat_idx))))
-        n_sets = gene_sets["source"].nunique()
         n_cells, chunk_size = assay.cells.N, assay.rawData.chunksize
         blocks = (
             controlled_compute(
@@ -1330,9 +1359,10 @@ class DataStore(MappingDatastore):
             )
             for i in tqdmbar(range(0, n_cells, chunk_size[0]), desc="Scoring gene sets")
         )
-        n_blocks = max(1, SCORES_PER_TABLE // (max(1, n_sets) * chunk_size[0]))
+        n_blocks = max(1, SCORES_PER_TABLE // (len(scored) * chunk_size[0]))
         for start in range(0, n_cells, n_blocks * chunk_size[0]):
-            with cytearc_output():
+            # CyteArc tells the same about the names of the genes for each table
+            with cytearc_output(quiet=start > 0):
                 scores = compute_aucell(
                     islice(blocks, n_blocks),
                     gene_names=names,
@@ -1343,6 +1373,9 @@ class DataStore(MappingDatastore):
                     nthreads=self.nthreads,
                 )
             if start == 0:
+                if assay_label in self.zw:
+                    # No method of this session may read an assay that is being replaced
+                    vars(self).pop(assay_label, None)
                 self._drop_totals(assay_label)
                 stored = create_zarr_count_assay(
                     z=self.z,
@@ -1368,11 +1401,13 @@ class DataStore(MappingDatastore):
                     },
                 )
             stored[start : start + len(scores)] = scores.to_numpy()
+            # Freed before the next table is calculated
+            del scores
         set_attrs(self.zw[assay_label], {"is_assay": True})
-        if stored.shape[1] < n_sets:
+        if len(scored) < len(sizes):
             logger.info(
-                f"{n_sets - stored.shape[1]} of the {n_sets} gene sets have fewer than {min_targets} valid genes in "
-                f"{assay.name} and are left out"
+                f"{len(sizes) - len(scored)} of the {len(sizes)} gene sets have fewer than {min_targets} valid genes "
+                f"in {assay.name} and are left out"
             )
 
         self._load_assays(min_cells=0, custom_assay_types={assay_label: "Assay"})

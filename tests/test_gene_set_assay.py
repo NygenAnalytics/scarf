@@ -1,5 +1,7 @@
 """`DataStore.add_gene_set_assay`, against scores that are calculated here from the definition of AUCell."""
 
+import shutil
+import weakref
 from pathlib import Path
 
 import cytearc.regulons
@@ -8,7 +10,9 @@ import pandas as pd
 import pytest
 
 import scarf
-from scarf.datastore import datastore
+from scarf.assay import Assay
+from scarf.datastore import base_datastore, datastore
+from tests.test_interrupted_runs import Stops
 
 N_CELLS, N_GENES = 45, 200
 GENES = [f"Gene{i}" for i in range(N_GENES)]
@@ -60,8 +64,9 @@ def open_store(write_store, load_datastore):
     return _open
 
 
-def reopened(ds):
-    return scarf.DataStore(str(ds.z.store.root), default_assay="RNA", nthreads=1)
+def reopened(ds, **kwargs):
+    path = str(ds.z.store.root)
+    return scarf.DataStore(path, default_assay="RNA", nthreads=1, **kwargs)
 
 
 def stored_files(ds):
@@ -77,19 +82,23 @@ def test_scores_follow_the_definition(
     open_store, monkeypatch, chunk_size, cells_per_table, nthreads
 ):
     monkeypatch.setattr(datastore, "SCORES_PER_TABLE", 3 * cells_per_table)
-    compute, lengths = cytearc.regulons.compute_aucell, []
+    compute, lengths, tables = cytearc.regulons.compute_aucell, [], []
 
     def recorded(*args, **kwargs):
         assert kwargs["nthreads"] == nthreads
+        # The former table is freed before the next one takes memory
+        assert all(former() is None for former in tables)
         scores = compute(*args, **kwargs)
         lengths.append(len(scores))
+        tables.append(weakref.ref(scores))
         return scores
 
     monkeypatch.setattr(cytearc.regulons, "compute_aucell", recorded)
     ds = open_store(chunk_size=chunk_size)
     ds.nthreads = nthreads
-    # Cells that a filter left out are scored too
-    ds.cells.update_key(np.arange(N_CELLS) > 4, "I")
+    # Cells that a filter left out are scored too, and stay left out
+    selected = np.arange(N_CELLS) > 4
+    ds.cells.update_key(selected, "I")
 
     ds.add_gene_set_assay(gene_sets=table(SETS), assay_label="SETS")
 
@@ -97,6 +106,8 @@ def test_scores_follow_the_definition(
     assert (expected > 0).any(axis=0).all() and (expected < 1).any(axis=0).all()
     np.testing.assert_allclose(ds.SETS.rawData.compute(), expected, atol=1e-6)
     assert ds.SETS.feats.fetch_all("names").tolist() == SCORED
+    assert ds.cells.fetch_all("I").tolist() == selected.tolist()
+    assert ds.zw["SETS/counts"].chunks == chunk_size
     # A table holds as many whole chunks of cells as the limit allows, and at least one
     longest = max(chunk_size[0], cells_per_table // chunk_size[0] * chunk_size[0])
     starts = range(0, N_CELLS, longest)
@@ -118,6 +129,19 @@ def test_only_valid_genes_are_ranked(open_store):
         ds.SETS.rawData.compute(), defined(COUNTS[:, valid], genes, sets), atol=1e-6
     )
     assert ds.SETS.feats.fetch_all("names").tolist() == ["large", "last"]
+
+
+def test_few_genes_are_scored_by_the_two_highest(open_store):
+    """5% of 20 genes is one gene, and the area below its curve starts at the second."""
+    counts = COUNTS[:, :20]
+    ds = open_store(counts=counts, genes=GENES[:20])
+
+    ds.add_gene_set_assay(gene_sets=table({"half": GENES[:10]}), assay_label="SETS")
+
+    highest_is_in_set = counts.argmax(axis=1) < 10
+    assert 0 < highest_is_in_set.sum() < N_CELLS
+    scores = ds.SETS.rawData.compute()[:, 0]
+    np.testing.assert_array_equal(scores, highest_is_in_set)
 
 
 def test_equal_counts_are_ranked_in_one_order_for_all_cells(open_store, monkeypatch):
@@ -154,8 +178,9 @@ def test_genes_are_found_by_name(open_store):
 
 
 @pytest.mark.parametrize("min_targets, scored", [(6, 3), (7, 2), (21, 1)])
-def test_small_sets_are_left_out(open_store, min_targets, scored):
+def test_small_sets_are_left_out(open_store, scarf_messages, min_targets, scored):
     ds = open_store()
+    del scarf_messages[:]
 
     ds.add_gene_set_assay(
         gene_sets=table(SETS), assay_label="SETS", min_targets=min_targets
@@ -164,6 +189,76 @@ def test_small_sets_are_left_out(open_store, min_targets, scored):
     kept = [x for x in SCORED if len(SETS[x]) >= min_targets]
     assert len(kept) == scored
     assert ds.SETS.feats.fetch_all("names").tolist() == kept
+    left_out = f"of the 3 gene sets have fewer than {min_targets} valid genes in RNA"
+    assert scarf_messages == [f"{3 - scored} {left_out} and are left out"] * (
+        scored < 3
+    )
+
+
+def test_the_genes_of_each_set_are_counted_as_they_are_scored(
+    open_store, scarf_messages
+):
+    """Names in another case, names that two genes have, unknown names and repeated index labels, in random sets."""
+    rng = np.random.default_rng(5)
+    names = GENES.copy()
+    # Gene1 and GENE1, and two genes with the name Gene3
+    names[0], names[2] = "GENE1", "Gene3"
+    ds = open_store(genes=names)
+    pool = [*GENES[:9], *(x.upper() for x in GENES[:9]), *(f"no{i}" for i in range(18))]
+    n_warned = 0
+    for i in range(7):
+        sets, found = {}, {}
+        for j in range(4):
+            chosen = rng.choice(pool, rng.integers(3, 16), replace=False).tolist()
+            if j == 3:
+                # Just half of these are in the assay
+                chosen = [*GENES[10:14], *pool[-4:]]
+            # Without two names of one gene, which are refused
+            chosen = list({x.upper(): x for x in chosen}.values())
+            sets[f"s{j}"] = [f" {x} " if rng.random() < 0.2 else x for x in chosen]
+            hits = [
+                [n for n in names if n == x]
+                or [n for n in names if n.upper() == x.upper()]
+                for x in chosen
+            ]
+            found[f"s{j}"] = sum(len(x) == 1 for x in hits)
+        # Tables that are joined keep their index labels and their other columns
+        halves = [{x: sets[x] for x in y} for y in (("s0", "s1"), ("s2", "s3"))]
+        joined = pd.concat([table(halves[0]).assign(weight=1.0), table(halves[1])])
+        kept = [x for x in sets if found[x] >= 3]
+        few = [x for x in kept if 2 * found[x] < len(sets[x])]
+        n_warned += len(few)
+        del scarf_messages[:]
+        arguments = {"gene_sets": joined, "assay_label": f"A{i}", "min_targets": 3}
+        if not kept:
+            with pytest.raises(
+                ValueError, match="No gene set has 3 valid genes in RNA"
+            ):
+                ds.add_gene_set_assay(**arguments)
+            continue
+        ds.add_gene_set_assay(**arguments)
+        assert getattr(ds, f"A{i}").feats.fetch_all("names").tolist() == kept
+        told = [x for x in scarf_messages if "less than half of their genes" in x]
+        assert len(told) == bool(few)
+        for x in few:
+            assert f"'{x}' ({found[x]} of {len(sets[x])})" in told[0]
+        assert not few or told[0].startswith(f"{len(few)} of the 4 gene sets have")
+    assert n_warned > 3
+
+
+def test_messages_on_gene_names_come_once(open_store, monkeypatch, scarf_messages):
+    """One call of CyteArc scores 10 of the 45 cells."""
+    monkeypatch.setattr(datastore, "SCORES_PER_TABLE", 1)
+    names = GENES.copy()
+    names[61] = names[60]
+    ds = open_store(genes=names)
+    other_case = {"other": [x.lower() for x in GENES[100:120]]}
+    del scarf_messages[:]
+
+    ds.add_gene_set_assay(gene_sets=table(SETS | other_case), assay_label="SETS")
+
+    assert any("Gene60" in x for x in scarf_messages)
+    assert len(scarf_messages) == len(set(scarf_messages))
 
 
 def test_the_store_tells_what_the_scores_were_made_from(open_store):
@@ -274,9 +369,12 @@ def test_wrong_input_changes_nothing(open_store, subtests):
         ({"gene_sets": table(SETS)[["target"]]}, columns),
         ({"assay_label": None}, "parameter `assay_label`"),
         ({"assay_label": "a/b"}, "`assay_label` must not hold a slash"),
-        ({"gene_sets": table({})}, "no targets"),
-        ({"gene_sets": table({"ids": ["id1", "id2", "id3"]})}, "no targets"),
-        ({"gene_sets": table({"few": GENES[:4]})}, "tmin=5"),
+        ({"gene_sets": table({})}, "No gene set has 5 valid genes in RNA"),
+        (
+            {"gene_sets": table({"ids": [f"id{i}" for i in range(9)]})},
+            "`min_targets` allows. The sets have genes such as 'id0', .* RNA has 'Gene0'",
+        ),
+        ({"min_targets": 61}, "No gene set has 61 valid genes in RNA"),
         ({"gene_sets": table({"twice": [*GENES[:6], GENES[0]]})}, "duplicate"),
         ({"min_targets": 2.5}, "min_targets must be an integer of at least 1, got 2.5"),
         ({"min_targets": 0}, "min_targets must be an integer of at least 1, got 0"),
@@ -290,6 +388,165 @@ def test_wrong_input_changes_nothing(open_store, subtests):
             )
 
     assert stored_files(ds) == before
+
+
+def test_a_read_only_store_is_refused_before_the_scoring(open_store, monkeypatch):
+    ds = open_store()
+    before = stored_files(ds)
+    monkeypatch.setattr(cytearc.regulons, "compute_aucell", None)
+
+    with pytest.raises(ValueError, match="open only for reading.*'r\\+'"):
+        reopened(ds, zarr_mode="r").add_gene_set_assay(
+            gene_sets=table(SETS), assay_label="SETS"
+        )
+
+    assert stored_files(ds) == before
+
+
+@pytest.mark.parametrize("change", ["another assay", "reopened", "stopped"])
+def test_scores_filter_neither_cells_nor_sets(open_store, monkeypatch, change):
+    """The scores of the default assay are 0 for all sets in 10 cells, and one set has scores in 5 cells only."""
+    rng = np.random.default_rng(6)
+    counts = COUNTS.copy()
+    # The highest genes of the first cells are in no set, and those of the last cells are the rare set
+    counts[:10, 150:] += 1000
+    counts[:, 145:150] = 0
+    counts[40:, 145:150] = 1000
+    sets = {f"s{i:02}": rng.choice(GENES[:145], 40, replace=False) for i in range(25)}
+    sets["rare"] = GENES[145:150]
+    ds = open_store(counts=counts)
+
+    if change == "stopped":
+        real = base_datastore.show_dask_progress
+
+        def stopping(arrays, message, nthreads):
+            if message.startswith("(SETS) Computing nCells"):
+                raise KeyboardInterrupt
+            return real(arrays, message, nthreads)
+
+        monkeypatch.setattr(base_datastore, "show_dask_progress", stopping)
+        with pytest.raises(KeyboardInterrupt):
+            ds.add_gene_set_assay(gene_sets=table(sets), assay_label="SETS")
+        monkeypatch.undo()
+    else:
+        ds.add_gene_set_assay(gene_sets=table(sets), assay_label="SETS")
+    if change == "another assay":
+        ds.set_default_assay("SETS")
+        ds.add_gene_set_assay("RNA", table({"few": GENES[:5]}), "FEW")
+    else:
+        # With the filters that a store is opened with by default
+        ds = scarf.DataStore(str(ds.z.store.root), default_assay="SETS", nthreads=1)
+
+    n_sets = (ds.SETS.rawData.compute() > 0).sum(axis=1)
+    assert (n_sets[:10] == 0).all() and 10 < np.median(n_sets)
+    assert ds.cells.fetch_all("SETS_nFeatures").tolist() == n_sets.tolist()
+    assert ds.SETS.feats.fetch_all("nCells")[0] == 5
+    assert ds.cells.fetch_all("I").all()
+    assert ds.SETS.feats.fetch_all("I").all()
+
+
+def test_a_store_is_sound_after_each_step_of_a_replacement(
+    open_store, tmp_path, monkeypatch
+):
+    """A killed process leaves the store as it is after one of its writes or deletions."""
+    monkeypatch.setattr(datastore, "SCORES_PER_TABLE", 2 * 25)
+    ds = open_store(chunk_size=(25, 200))
+    # By the first of their sets
+    sets = {x: {x: SETS[x], "last": SETS["last"]} for x in ("large", "small")}
+    whole = {x: defined(COUNTS, GENES, sets[x]) for x in sets}
+    ds.add_gene_set_assay(gene_sets=table(sets["large"]), assay_label="SETS")
+    # Another result of the former assay
+    ds.zw.create_group("SETS/markers/of_the_former_assay")
+
+    with Stops(Path(ds.z.store.root), tmp_path, monkeypatch) as copies:
+        ds.add_gene_set_assay(gene_sets=table(sets["small"]), assay_label="SETS")
+    groups = [copy / "SETS" for copy in copies]
+    marks = [
+        x.read_bytes() if x.exists() else b"" for x in (g / ".zattrs" for g in groups)
+    ]
+    listed = []
+    for i, (copy, group) in enumerate(zip(copies, groups)):
+        # Where the mark of the assay changes, and some of the states between
+        if i % 6 and marks[i] == marks[i - 1]:
+            continue
+        if [x.name for x in group.glob("*")] == [".zgroup"]:
+            # Zarr writes the two files of a new group at the same time
+            continue
+        later = open_copy(copy)
+        listed.append("SETS" in later.assay_names)
+        if listed[-1]:
+            made_from = later.zw["SETS/gene_sets/source"][:].tolist()[0]
+            scores = later.SETS.rawData.compute()
+            np.testing.assert_allclose(scores, whole[made_from], atol=1e-6)
+        if len(listed) % 2:
+            later.add_gene_set_assay(gene_sets=table(sets["small"]), assay_label="SETS")
+            scores = later.SETS.rawData.compute()
+            np.testing.assert_allclose(scores, whole["small"], atol=1e-6)
+            assert not (group / "markers").exists()
+    # The former scores, then none, then the new ones
+    assert listed[0] and listed[-1] and listed.count(False) > 4
+
+
+@pytest.mark.parametrize(
+    "workspace, gone", [(None, "featureData"), ("w", ".zattrs"), ("w", ".zgroup")]
+)
+def test_a_half_deleted_assay_is_left_out_and_replaced(
+    open_store, tmp_path, workspace, gone
+):
+    """The file system decides which part of the former assay goes first."""
+    if workspace is None:
+        ds = open_store()
+    else:
+        ds = store_with_workspace(tmp_path / "w.zarr", workspace)
+    ds.add_gene_set_assay(gene_sets=table(SETS), assay_label="SETS")
+    ds.zw.create_group("SETS/markers")
+    scarf.utils.set_attrs(ds.zw, {"deleting": ["SETS"]})
+    path = Path(ds.z.store.root)
+    shutil.move(path / (workspace or "") / "SETS" / gone, tmp_path / "gone")
+
+    later = open_copy(path, workspace)
+    assert "SETS" not in later.assay_names
+    later.add_gene_set_assay(gene_sets=table(SETS), assay_label="SETS")
+
+    assert "SETS" in open_copy(path, workspace).assay_names
+    np.testing.assert_allclose(
+        later.SETS.rawData.compute(), defined(COUNTS, GENES, SETS), atol=1e-6
+    )
+    assert "markers" not in later.zw["SETS"]
+
+
+def open_copy(path, workspace=None):
+    return scarf.DataStore(
+        str(path),
+        nthreads=1,
+        default_assay="RNA",
+        workspace=workspace,
+        min_features_per_cell=0,
+        min_cells_per_feature=0,
+    )
+
+
+def test_an_assay_of_another_kind_survives_an_interrupted_deletion(open_store):
+    """The store still tells that the former gene set assay is being deleted when the name goes to another assay."""
+    ds = open_store()
+    ds.add_gene_set_assay(gene_sets=table(SETS), assay_label="OTHER")
+    ds.RNA.feats.insert("half", np.arange(N_GENES) % 2)
+    ds.z.create_group("SETS/markers")
+    scarf.utils.set_attrs(ds.z, {"deleting": ["SETS"]})
+    # Its own metadata was deleted first
+    shutil.move(Path(ds.z.store.root, "SETS/.zgroup"), Path(ds.z.store.root).parent)
+
+    ds.add_grouped_assay(group_key="half", assay_label="SETS")
+    grouped = ds.SETS.rawData.compute()
+    # Finishes interrupted deletions too
+    ds.add_gene_set_assay(gene_sets=table(SETS), assay_label="OTHER")
+
+    later = reopened(ds)
+    assert later.assay_names == ["ADT", "OTHER", "RNA", "SETS"]
+    np.testing.assert_array_equal(later.SETS.rawData.compute(), grouped)
+    assert "markers" not in later.zw["SETS"]
+    with pytest.raises(ValueError, match="`SETS` already exists"):
+        later.add_gene_set_assay(gene_sets=table(SETS), assay_label="SETS")
 
 
 @pytest.mark.parametrize("stop_at", [0, 3, 5])
@@ -332,6 +589,9 @@ def test_an_interrupted_assay_does_not_count(open_store, monkeypatch, stop_at):
         assert session.assay_names == ["ADT", "RNA"]
         with pytest.raises(ValueError, match="SETS not found"):
             session.get_assay("SETS")
+        # Neither the former scores nor zeros for the cells that were not scored yet
+        with pytest.raises(AttributeError, match="SETS"):
+            session.get_cell_vals("SETS", "I", "large")
 
     session.add_gene_set_assay(gene_sets=table(SETS), assay_label="SETS")
     np.testing.assert_allclose(
@@ -359,6 +619,13 @@ def test_existing_methods_take_the_assay(open_store):
     )
     values = ds.get_cell_vals("SETS", "I", "small")
     assert values[groups == "c"].min() > values[groups != "c"].max()
+    # The scores are used as they are, without a normalization, also later
+    for session in (ds, reopened(ds)):
+        assert type(session.SETS) is Assay
+        np.testing.assert_array_equal(
+            session.get_cell_vals("SETS", "I", "small"),
+            session.zw["SETS/counts"][:, SCORED.index("small")],
+        )
     ds.make_graph(from_assay="SETS", feat_key="I", k=3, dims=2, n_centroids=3)
     graph = ds.load_graph(
         from_assay="SETS", cell_key="I", feat_key="I", symmetric=True, upper_only=False
