@@ -88,6 +88,14 @@ The tests read the third-party files below, which are not part of the Scarf pack
 | --- | --- | --- |
 | `tests/data/seurat_assay5_synthetic.rds` | `tests/data/synthetic.rds` from <https://github.com/harryhaller001/readseurat> at commit 8a688b47df27f90e98a4c57ddd9e47c0e5ded01e, unmodified | MIT, Copyright (c) 2026 harryhaller001. The license text is under "readseurat" below. |
 
+## Tutorial files
+
+The tutorial on regulons downloads the files below, which are not part of the Scarf package.
+
+| Files | Source | License |
+| --- | --- | --- |
+| The list of human transcription factors `allTFs_hg38.txt`, the ranking file `hg38_10kbp_up_10kbp_down_full_tx_v10_clust.genes_vs_motifs.rankings.feather` and the motif table `motifs-v10nr_clust-nr.hgnc-m0.001-o0.0.tbl` | The cisTarget resources of the Stein Aerts lab, <https://resources.aertslab.org/cistarget/> | No license terms are stated. The v10 motif collection includes motifs from TRANSFAC Professional, a commercial database, so confirm the terms before commercial use. |
+
 ## License texts
 
 ### Scanpy

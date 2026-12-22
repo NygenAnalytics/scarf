@@ -1,4 +1,6 @@
-from typing import Iterable, List, Literal, Optional, Tuple, Union
+import uuid
+from itertools import islice
+from typing import Any, Iterable, List, Literal, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -8,7 +10,9 @@ from dask import array as daskarr
 from ..assay import Assay, ATACassay, RNAassay
 from ..feat_utils import hto_demux
 from ..stored_results import (
+    delete_result,
     digest,
+    find_result,
     latest_result,
     made_from,
     new_result,
@@ -18,7 +22,9 @@ from ..utils import (
     ZARRLOC,
     column_name,
     controlled_compute,
+    cytearc_output,
     group_members,
+    integer_argument,
     logger,
     member_name,
     member_names,
@@ -29,6 +35,9 @@ from ..writers import create_zarr_dataset, create_zarr_obj_array
 from .mapping_datastore import MappingDatastore
 
 __all__ = ["DataStore"]
+
+# The scores that `add_gene_set_assay` holds in memory at a time, which take 4 bytes each
+SCORES_PER_TABLE = 2**24
 
 
 class DataStore(MappingDatastore):
@@ -897,6 +906,182 @@ class DataStore(MappingDatastore):
             phase_label, np.array(phase.values), key=cell_key, overwrite=True
         )
 
+    def run_regulon_inference(
+        self,
+        from_assay: str | None = None,
+        cell_key: str | None = None,
+        feat_key: str | None = None,
+        tfs: list[str] | None = None,
+        rankings: str | list[str] | None = None,
+        motif_table: str | pd.DataFrame | None = None,
+        n_fits: int = 6,
+        cells_per_fit: int = 1000,
+        random_seed: int = 4466,
+        label: str = "regulons",
+        nthreads: int | None = None,
+    ) -> None:
+        """Finds regulons, which are transcription factors with the genes that they are predicted to regulate.
+
+        The method follows SCENIC (Aibar et al. 2017, Nature Methods). The following steps are taken:
+
+        - For each gene, the factors whose raw counts help to predict its counts are found with GRNBoost2 (Moerman et
+          al. 2019, Bioinformatics). This is done `n_fits` times, each time on other randomly drawn cells.
+        - In each of these networks, the targets of a factor are kept that a motif of the factor supports: the motif
+          is enriched near the targets, and they are among the genes that it ranks highest.
+        - Targets that a factor has in at least half of the networks, and in two or more unless there is only one,
+          form its regulon. One network changes a lot with the cells that it is fitted on, and the targets that recur
+          change much less.
+
+        The calculations are done by CyteArc. `get_regulons` returns the regulons, and `add_gene_set_assay` scores
+        their activity in each cell.
+
+        The networks are stored below the assay. A run with the same label, cells, genes, factors and seed uses them
+        again, also when an earlier run was stopped, when `n_fits` is larger, or with other motif files.
+
+        Args:
+            from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
+            cell_key: Cells to draw from. By default, the cell key of the latest graph of the assay is used.
+            feat_key: Genes to find factors for, such as 'hvgs'. By default, the features of the latest graph of the
+                      assay are used. Factors do not need to be among them.
+            tfs: Required parameter. A list of the names of transcription factors. Those that at least 1% of the cells
+                 have a count of are used.
+            rankings: Required parameter. Path of a file that ranks the genes by each motif, in the format of the
+                      cisTarget databases, or a list of such paths. It must be of the same species. Only genes that
+                      each file ranks can become targets.
+            motif_table: Required parameter. Path of the cisTarget table that assigns the motifs to factors, of the
+                         same version as the rankings. Only its direct annotations are used, in which the source of a
+                         motif names the factor itself. The others name factors with a similar motif, or orthologous
+                         factors of another species, and let more regulons pass by chance. To use them too, provide
+                         the table that `read_motif_annotations(path)` of `cytearc.regulons` returns instead. A table
+                         of `motif_annotations` works as well.
+            n_fits: Number of networks to fit. With 1, the regulons are those of a single network. (Default value: 6)
+            cells_per_fit: Number of cells that each network is fitted on. If there are fewer than twice as many, each
+                           of several networks takes half of the cells, so that the networks differ. A single network
+                           takes all cells if there are fewer than `cells_per_fit`. (Default value: 1000)
+            random_seed: Seeds the networks and the cells that are drawn for them. (Default value: 4466)
+            label: Name that the networks and the regulons are stored under. The regulons of an earlier run with the
+                   same name are replaced. (Default value: 'regulons')
+            nthreads: Number of threads to use. (Default value: the number of threads of the DataStore)
+
+        Returns:
+
+        Raises:
+            TypeError: If `tfs` is not a list, or if the assay is not an RNA assay.
+            ValueError: If `tfs`, `rankings` or `motif_table` is not provided, or if one of them names other genes
+                        than the assay, as those of another species do. If `n_fits` or `nthreads` is not an integer
+                        of at least 1, `cells_per_fit` not one of at least 2, or `random_seed` not one of at least 0.
+                        If there are too few cells, or no genes to find factors for. If the motif files name
+                        different motifs, or CyteArc cannot use them. If no regulon is found.
+            RuntimeError: If another run with the same `label` started meanwhile.
+        """
+        from ..regulons import (
+            fit_networks,
+            genes_to_fit,
+            read_motif_files,
+            recurring_targets,
+            supported_targets,
+        )
+
+        if tfs is None or rankings is None or motif_table is None:
+            raise ValueError(
+                "ERROR: Please provide values for parameters `tfs`, `rankings` and `motif_table`"
+            )
+        if not isinstance(tfs, list):
+            raise TypeError(
+                f"`tfs` must be a list of names, not a {type(tfs).__name__}"
+            )
+        n_fits = integer_argument(n_fits, "n_fits", 1)
+        cells_per_fit = integer_argument(cells_per_fit, "cells_per_fit", 2)
+        random_seed = integer_argument(random_seed, "random_seed", 0)
+        label = column_name(label, "label")
+        nthreads = integer_argument(
+            self.nthreads if nthreads is None else nthreads, "nthreads", 1
+        )
+        from_assay, cell_key, feat_key = self._get_latest_keys(
+            from_assay, cell_key, feat_key
+        )
+        assay = self._get_assay(from_assay)
+        if not isinstance(assay, RNAassay):
+            raise TypeError(
+                f"Regulons are found from the counts of genes, and {assay.name} is not an RNA assay"
+            )
+        if feat_key != "I":
+            feat_key = f"{cell_key}__{feat_key}"
+        cell_idx, feat_idx = assay._get_cell_feat_idx(cell_key, feat_key)
+        n_cells = min(
+            cells_per_fit, len(cell_idx) // 2 if n_fits > 1 else len(cell_idx)
+        )
+        if n_cells < 2:
+            raise ValueError(
+                f"Cell key '{cell_key}' selects {len(cell_idx)} cells, which are too few to fit {n_fits} networks"
+            )
+        genes = genes_to_fit(assay, cell_key, feat_idx, tfs)
+        databases, motif_table, ranked, files = read_motif_files(
+            rankings, motif_table, genes
+        )
+        # Drawn from both numbers, so that runs with neighbouring seeds have no network in common
+        seeds = [
+            int(np.random.SeedSequence([random_seed, i]).generate_state(1)[0])
+            for i in range(n_fits)
+        ]
+        cells = [
+            np.random.default_rng(x).choice(cell_idx, n_cells, replace=False)
+            for x in seeds
+        ]
+
+        stored = assay.z.require_group("regulons").require_group(label)
+        # Dropped first, so that a run that stops leaves no regulons of a former one
+        delete_result(stored, "targets")
+        # An older run that still uses these networks stops when it finds the name of another run
+        set_attrs(stored, {"run": uuid.uuid4().hex})
+        fit_networks(assay, stored, genes, cells, seeds, nthreads)
+        networks = [
+            supported_targets(
+                assay, stored[f"fit_{i}"], databases, motif_table, ranked, nthreads
+            )
+            for i in tqdmbar(range(n_fits), desc="Looking for motifs")
+        ]
+        targets = recurring_targets(networks)
+        with new_result(stored, "targets", {"n_fits": n_fits, **files}) as result:
+            for name, values in targets.items():
+                create_zarr_obj_array(result, name, values.to_numpy(), values.dtype)
+        logger.info(
+            f"Found {targets['source'].nunique()} regulons with {len(targets)} targets in {n_fits} networks of "
+            f"{n_cells} cells"
+        )
+
+    def get_regulons(
+        self, from_assay: str | None = None, label: str = "regulons"
+    ) -> pd.DataFrame:
+        """Returns the regulons that `run_regulon_inference` found.
+
+        The table has one row for each target of a regulon. The column `source` holds the name of the regulon, such as
+        'PAX5(+)' for the genes that increase with the factor in column `TF`, and `target` holds the name of the gene.
+        `weight` tells how much the factor helps to predict the gene, and `votes` how many networks have the target.
+        The targets of a regulon are sorted by their weight. A factor can be a target of its own regulon. It has the
+        weight 1 there, which is not a prediction.
+
+        Args:
+            from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
+            label: Name that the regulons were stored under. (Default value: 'regulons')
+
+        Returns:
+            Pandas dataframe
+
+        Raises:
+            KeyError: If no regulons are stored under `label`.
+        """
+        assay = self._get_assay(from_assay)
+        networks: Any = assay.z.get(f"regulons/{label}")
+        stored = find_result(networks, "targets")
+        if stored is None:
+            raise KeyError(
+                f"ERROR: {assay.name} has no regulons '{label}'. Please make sure that `run_regulon_inference` has "
+                f"finished with the same value of `label`"
+            )
+        columns = ("source", "TF", "target", "weight", "votes")
+        return pd.DataFrame({x: stored[x][:] for x in columns})
+
     def _drop_totals(self, assay_label: str) -> None:
         """Drops the cell columns that `_ini_cell_props` fills, so that it calculates them for a replaced assay."""
         for suffix in ("nCounts", "nFeatures", "percentMito", "percentRibo"):
@@ -1084,6 +1269,168 @@ class DataStore(MappingDatastore):
 
         self._load_assays(min_cells=10, custom_assay_types={assay_label: assay_type})
         self._ini_cell_props(min_features=0, mito_pattern=None, ribo_pattern=None)
+
+    def add_gene_set_assay(
+        self,
+        from_assay: str | None = None,
+        gene_sets: pd.DataFrame | None = None,
+        assay_label: str | None = None,
+        min_targets: int = 5,
+        random_seed: int = 4466,
+    ) -> None:
+        """Add a new assay that holds the activity of gene sets, such as regulons, in each cell.
+
+        The activity is an AUCell score (Aibar et al. 2017, Nature Methods). The valid genes of a cell are ranked by
+        their raw counts, and the score tells how many genes of the set are among the first 5%, and how early they
+        come. It is 0 if none of them is, and 1 if they come before all other genes. The calculation is done by
+        `compute_aucell` of CyteArc.
+
+        The new assay has all the cells and one feature for each gene set. Methods such as `run_marker_search`,
+        `plot_layout` and `make_graph` use it when its name is given as `from_assay`. Its group `gene_sets` in the Zarr
+        file keeps the gene sets and the settings that the scores were made with.
+
+        Args:
+            from_assay: Name of assay to be used. If no value is provided then the default assay will be used.
+            gene_sets: Required parameter. A table with one row for each gene of each set, as `get_regulons` returns
+                       it. The column `source` holds the name of the set and the column `target` the name of the gene.
+                       A gene is found by its name, or by a name that differs only in upper and lower case if no valid
+                       gene has its name. A gene whose name several valid genes have is left out.
+            assay_label: Required parameter. A name for the new assay. An assay that this method added under the same
+                         name is replaced.
+            min_targets: Gene sets with fewer valid genes than this in the assay are left out. (Default value: 5)
+            random_seed: Seeds the order in which genes with equal counts are ranked, which is the same in all cells.
+                         (Default value: 4466)
+
+        Returns:
+
+        Raises:
+            ValueError: If `gene_sets` or `assay_label` is not provided, or if `gene_sets` is not such a table, repeats
+                        a gene within a set, or has no set with enough valid genes. If `assay_label` is the name of
+                        something else in the Zarr file. If `min_targets` is not an integer of at least 1, or
+                        `random_seed` not one of at least 0. If the Zarr file is open only for reading.
+        """
+        from cytearc.regulons import compute_aucell
+
+        from ..regulons import examples
+        from ..writers import create_zarr_count_assay, refuse_taken_name
+
+        columns = ["source", "target"]
+        if not isinstance(gene_sets, pd.DataFrame) or set(columns) - set(gene_sets):
+            raise ValueError(
+                "ERROR: Please provide a table with the columns `source` and `target` for parameter `gene_sets`"
+            )
+        if assay_label is None:
+            raise ValueError(
+                "ERROR: Please provide a value for parameter `assay_label`"
+            )
+        # Checked here, so that the errors name these parameters rather than those of CyteArc
+        min_targets = integer_argument(min_targets, "min_targets", 1)
+        random_seed = integer_argument(random_seed, "random_seed", 0)
+        assay = self._get_assay(from_assay)
+        assay_label = column_name(assay_label, "assay_label")
+        if self.zw.read_only:
+            raise ValueError(
+                "ERROR: The store is open only for reading. Open it with mode 'r+' to add an assay"
+            )
+        deleting: Any = self.zw.attrs.get("deleting") or []
+        if assay_label in deleting:
+            # A run that replaced this assay was stopped while it deleted the former one
+            delete_result(self.zw, assay_label)
+        if assay_label in self.zw:
+            former: Any = self.zw[assay_label]
+            # `is_assay` is False when an interrupted run left it
+            replaceable = "gene_sets" in former or former.attrs.get("is_assay") is False
+            if not replaceable or assay_label == assay.name:
+                raise ValueError(
+                    f"ERROR: `{assay_label}` already exists, and the gene set assay would replace it. "
+                    f"Please choose another `assay_label`"
+                )
+        refuse_taken_name(self.z, assay_label, self.workspace)
+
+        feat_idx = assay.feats.active_index("I")
+        names = pd.Series(assay.feats.fetch_all("names")[feat_idx]).astype(str)
+        gene_sets = gene_sets[columns]
+        sources, targets = (gene_sets[x].astype(str).str.strip() for x in columns)
+        # CyteArc finds a gene by its name, or in another case if no gene has it. A name that fits several is left out.
+        n_matches = targets.map(names.value_counts()).fillna(
+            targets.str.upper().map(names.str.upper().value_counts())
+        )
+        sizes = (n_matches == 1).groupby(sources).agg(["sum", "size"])
+        scored = sizes[sizes["sum"] >= min_targets]
+        if scored.empty:
+            raise ValueError(
+                f"ERROR: No gene set has {min_targets} valid genes in {assay.name}, the least that `min_targets` "
+                f"allows. The sets have genes such as {examples(targets)}, and {assay.name} has {examples(names)}"
+            )
+        few = scored[2 * scored["sum"] < scored["size"]]
+        if len(few):
+            shown = [f"'{x}' ({n} of {size})" for x, n, size in few.itertuples()]
+            logger.warning(
+                f"{len(few)} of the {len(sizes)} gene sets have less than half of their genes in {assay.name}, such "
+                f"as {', '.join(shown[:5])}"
+            )
+
+        n_up = max(2, int(np.ceil(0.05 * len(feat_idx))))
+        n_cells, chunk_size = assay.cells.N, assay.rawData.chunksize
+        blocks = (
+            controlled_compute(
+                assay.rawData[i : i + chunk_size[0], :][:, feat_idx], self.nthreads
+            )
+            for i in tqdmbar(range(0, n_cells, chunk_size[0]), desc="Scoring gene sets")
+        )
+        n_blocks = max(1, SCORES_PER_TABLE // (len(scored) * chunk_size[0]))
+        for start in range(0, n_cells, n_blocks * chunk_size[0]):
+            # CyteArc tells the same about the names of the genes for each table
+            with cytearc_output(quiet=start > 0):
+                scores = compute_aucell(
+                    islice(blocks, n_blocks),
+                    gene_names=names,
+                    net=gene_sets,
+                    tmin=min_targets,
+                    n_up=n_up,
+                    tie_seed=random_seed,
+                    nthreads=self.nthreads,
+                )
+            if start == 0:
+                if assay_label in self.zw:
+                    # No method of this session may read an assay that is being replaced
+                    vars(self).pop(assay_label, None)
+                self._drop_totals(assay_label)
+                stored = create_zarr_count_assay(
+                    z=self.z,
+                    assay_name=assay_label,
+                    workspace=self.workspace,
+                    chunk_size=chunk_size,  # type: ignore
+                    n_cells=n_cells,
+                    feat_ids=scores.columns,
+                    feat_names=scores.columns,
+                    dtype="float32",
+                    is_assay=False,
+                )
+                record = self.zw.create_group(f"{assay_label}/gene_sets")
+                for column in columns:
+                    create_zarr_obj_array(record, column, gene_sets[column].to_numpy())
+                set_attrs(
+                    record,
+                    {
+                        "from_assay": assay.name,
+                        "min_targets": min_targets,
+                        "n_up": n_up,
+                        "random_seed": random_seed,
+                    },
+                )
+            stored[start : start + len(scores)] = scores.to_numpy()
+            # Freed before the next table is calculated
+            del scores
+        set_attrs(self.zw[assay_label], {"is_assay": True})
+        if len(scored) < len(sizes):
+            logger.info(
+                f"{len(sizes) - len(scored)} of the {len(sizes)} gene sets have fewer than {min_targets} valid genes "
+                f"in {assay.name} and are left out"
+            )
+
+        self._load_assays(min_cells=0, custom_assay_types={assay_label: "Assay"})
+        self._ini_cell_props(min_features=0, mito_pattern="", ribo_pattern="")
 
     def make_bulk(
         self,

@@ -34,6 +34,19 @@ def scarf_warnings():
 
 
 @pytest.fixture
+def scarf_messages():
+    """Collects the text of every message that Scarf's handler shows, also of those that CyteArc logs for it."""
+    messages = []
+    sink = logger.add(
+        lambda message: messages.append(message.record["message"]),
+        level="INFO",
+        filter=scarf.utils._scarf_record,
+    )
+    yield messages
+    logger.remove(sink)
+
+
+@pytest.fixture
 def write_h5ad(tmp_path):
     """Returns a function that writes an H5AD file with anndata below `tmp_path`.
 

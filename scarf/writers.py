@@ -32,6 +32,7 @@ from scipy.sparse import csr_matrix, coo_matrix
 from ._readers._text import unique_feature_identifiers
 from .readers import CrReader, H5adReader, NaboH5Reader, LoomReader, CSVReader
 from .readers import SeuratReader
+from .stored_results import delete_result
 from .utils import (
     controlled_compute,
     group_members,
@@ -43,7 +44,6 @@ from .utils import (
     location_in_use,
     location_name,
     member_name,
-    set_attrs,
     ZARRLOC,
 )
 
@@ -334,6 +334,7 @@ def create_zarr_count_assay(
     feat_ids: Union[np.ndarray, List[str]],
     feat_names: Union[np.ndarray, List[str]],
     dtype: str = "uint32",
+    is_assay: bool = True,
 ) -> zarr.Array:
     """Creates and returns a Zarr array with name 'counts'.
 
@@ -350,6 +351,8 @@ def create_zarr_count_assay(
         feat_ids (Union[np.ndarray, List[str]]):
         feat_names (Union[np.ndarray, List[str]]):
         dtype (str = 'uint32'):
+        is_assay: Whether the store lists the assay at once. With False it does when the caller sets the
+                  attribute `is_assay` of the assay's group to True, once all counts are written.
 
     Returns:
         A Zarr array.
@@ -357,9 +360,9 @@ def create_zarr_count_assay(
     assay_name = member_name(assay_name, "assay_name")
     refuse_taken_name(z, assay_name, workspace)
     path = f"{workspace_path(workspace)}{assay_name}"
-    # Without a group to replace, `overwrite` would delete files of the caller
-    g = z.create_group(path, overwrite=path in z)
-    set_attrs(g, {"is_assay": True, "misc": {}})
+    # The store notes the name until the former assay is gone, so that a stop leaves no half of it in use
+    delete_result(z if workspace is None else z.require_group(workspace), assay_name)
+    g = z.create_group(path, attributes={"is_assay": is_assay, "misc": {}})
     # Ids that repeat break merges, which match features by id.
     feat_ids = unique_feature_ids(feat_ids, f"Feature ids of the {assay_name} assay")
     create_zarr_obj_array(g, "featureData/ids", feat_ids)

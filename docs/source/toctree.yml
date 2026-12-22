@@ -39,6 +39,8 @@ subtrees:
         title: Automated cell downsampling
       - file: vignettes/cell_cycle
         title: Estimate cell-cycle phases
+      - file: vignettes/regulons
+        title: Find regulons and their activity
       - file: vignettes/mnist
         title: Exploring MNIST dataset
   - caption: Useful links

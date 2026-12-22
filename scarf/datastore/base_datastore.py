@@ -1,4 +1,4 @@
-from typing import List, Union, Optional
+from typing import Any, List, Union, Optional
 
 import numpy as np
 import zarr
@@ -148,14 +148,19 @@ class BaseDataStore:
     def assay_names(self) -> List[str]:
         """Load all assay names present in the Zarr file. Zarr writers create
         an 'is_assay' attribute in the assay level and this function looks for
-        presence of those attributes to load assay names.
+        presence of those attributes to load assay names. The attribute is
+        False while `add_gene_set_assay` writes the scores of an assay. An
+        assay whose deletion was interrupted is left out too.
 
         Returns:
             Names of assays present in a Zarr file
         """
         assays = []
+        deleting: Any = self.zw.attrs.get("deleting") or []
         for i, node in group_members(self.zw):
-            if isinstance(node, zarr.Group) and "is_assay" in node.attrs:
+            if i in deleting or not isinstance(node, zarr.Group):
+                continue
+            if node.attrs.get("is_assay"):
                 sanitize_hierarchy(self.z, i, self.workspace)
                 assays.append(i)
         return assays
@@ -298,7 +303,10 @@ class BaseDataStore:
                     workspace=self.workspace,
                     name=i,
                     cell_data=self.cells,
-                    min_cells_per_feature=min_cells,
+                    # A gene set that is active in a few cells only is no rare feature
+                    min_cells_per_feature=(
+                        0 if f"{i}/gene_sets" in self.zw else min_cells
+                    ),
                     nthreads=self.nthreads,
                 ),
             )
@@ -496,7 +504,8 @@ class BaseDataStore:
             for var_name, pattern in percent_features.items():
                 assay._save_percent_feature(pattern, var_name, computed.get(var_name))
 
-            if from_assay == self._defaultAssay:
+            # The scores of gene sets do not tell which cells are of low quality
+            if from_assay == self._defaultAssay and "gene_sets" not in assay.z:
                 v = self.cells.fetch(from_assay + "_nFeatures", key="I")
                 if min_features > np.median(v):
                     logger.warning(

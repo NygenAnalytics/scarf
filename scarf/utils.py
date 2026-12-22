@@ -184,14 +184,21 @@ def set_verbosity(level: Optional[str] = None, filepath: Optional[str] = None):
     _install_handler(level, _print_on_stdout if filepath is None else filepath)
 
 
-def cytearc_output() -> AbstractContextManager[None]:
+def cytearc_output(quiet: bool = False) -> AbstractContextManager[None]:
     """Shows the messages and progress bars of CyteArc as Scarf's own.
 
     Wrap each call into CyteArc with it. `set_verbosity` then decides about
     them too: their level, the file they go to, and whether bars are shown.
+
+    Args:
+        quiet: Whether nothing is shown, for a call that repeats the messages
+            of an earlier one.
     """
     from cytearc.utils import host_output
 
+    if quiet:
+        # No handler shows the messages of a library with this name
+        return host_output("nobody", progress=False)
     return host_output("scarf", progress=get_log_level() <= 20)
 
 
@@ -460,6 +467,22 @@ def column_name(name: Any, argument: str) -> str:
             f"of a column. Use another character, such as '_'."
         )
     return name
+
+
+def integer_argument(value: Any, argument: str, minimum: int) -> int:
+    """Returns `value` as an `int`, and refuses one that is not an integer of at least `minimum`.
+
+    NumPy integers count as integers, and booleans do not.
+    """
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, np.integer))
+        or value < minimum
+    ):
+        raise ValueError(
+            f"{argument} must be an integer of at least {minimum}, got {value!r}"
+        )
+    return int(value)
 
 
 # Held while attributes are read and written back, as threads can share a store.

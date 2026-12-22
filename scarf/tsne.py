@@ -13,6 +13,8 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import numpy as np
 from scipy.sparse import spmatrix
 
+from .utils import integer_argument
+
 __all__ = ["require_sgtsnepi", "run_sgtsne", "sgtsne_settings"]
 
 # The platform facts are those of sgtsnepi 0.7, the oldest version that the
@@ -39,18 +41,6 @@ def require_sgtsnepi() -> Callable[..., np.ndarray]:
     except ImportError as error:
         raise ImportError(SGTSNEPI_GUIDANCE) from error
     return sgtsnepi
-
-
-def _integer(value: object, name: str, minimum: int) -> int:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, np.integer))
-        or value < minimum
-    ):
-        raise ValueError(
-            f"{name} must be an integer of at least {minimum}, got {value!r}"
-        )
-    return int(value)
 
 
 def _positive_number(value: object, name: str) -> float:
@@ -90,11 +80,11 @@ def sgtsne_settings(
         ValueError: If a setting has the wrong type or is outside its range.
     """
     return {
-        "d": _integer(tsne_dims, "tsne_dims", 1),
+        "d": integer_argument(tsne_dims, "tsne_dims", 1),
         "lambda_par": _positive_number(lambda_scale, "lambda_scale"),
-        "max_iter": _integer(max_iter, "max_iter", 1),
-        "early_exag": _integer(early_iter, "early_iter", 0),
-        "alpha": _integer(alpha, "alpha", 1),
+        "max_iter": integer_argument(max_iter, "max_iter", 1),
+        "early_exag": integer_argument(early_iter, "early_iter", 0),
+        "alpha": integer_argument(alpha, "alpha", 1),
         "h": _positive_number(box_h, "box_h"),
     }
 
