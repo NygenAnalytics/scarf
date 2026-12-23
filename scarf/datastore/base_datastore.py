@@ -3,7 +3,7 @@ from typing import Any, List, Union, Optional
 import numpy as np
 import zarr
 
-from ..assay import RNAassay, ATACassay, ADTassay, Assay, cells_per_feature
+from ..assay import ASSAY_TYPES, RNAassay, ATACassay, ADTassay, Assay, cells_per_feature
 from ..metadata import MetaData
 from ..utils import (
     ZARRLOC,
@@ -149,8 +149,9 @@ class BaseDataStore:
         """Load all assay names present in the Zarr file. Zarr writers create
         an 'is_assay' attribute in the assay level and this function looks for
         presence of those attributes to load assay names. The attribute is
-        False while `add_gene_set_assay` writes the scores of an assay. An
-        assay whose deletion was interrupted is left out too.
+        False while a method that adds an assay, such as `add_gene_set_assay`,
+        writes its values. An assay whose deletion was interrupted is left out
+        too.
 
         Returns:
             Names of assays present in a Zarr file
@@ -231,16 +232,6 @@ class BaseDataStore:
         Returns:
         """
 
-        preset_assay_types = {
-            "RNA": RNAassay,
-            "ATAC": ATACassay,
-            "ADT": ADTassay,
-            "HTO": ADTassay,
-            "GeneActivity": RNAassay,
-            "GeneScores": RNAassay,
-            "URNA": RNAassay,
-            "Assay": Assay,
-        }
         caution_statement = (
             "%s was set as a generic Assay with no normalization. If this is unintended "
             "then please make sure that you provide a correct assay type for this assay using "
@@ -261,13 +252,13 @@ class BaseDataStore:
                 # Loaded before, with settings that the user may have changed since
                 continue
             if i in custom_assay_types:
-                if custom_assay_types[i] in preset_assay_types:
-                    assay = preset_assay_types[custom_assay_types[i]]
+                if custom_assay_types[i] in ASSAY_TYPES:
+                    assay = ASSAY_TYPES[custom_assay_types[i]]
                     assay_name = custom_assay_types[i]
                 else:
                     logger.warning(
                         f"{custom_assay_types[i]} is not a recognized assay type. Has to be one of "
-                        f"{', '.join(list(preset_assay_types.keys()))}\nPLease note that the names are"
+                        f"{', '.join(list(ASSAY_TYPES.keys()))}\nPLease note that the names are"
                         f" case-sensitive."
                     )
                     logger.warning(caution_statement % i)
@@ -279,10 +270,10 @@ class BaseDataStore:
                     z_attrs[i] = assay_name
                     logger.debug(f"Setting assay {i} to assay type: {assay.__name__}")
             elif i in z_attrs:
-                assay = preset_assay_types[z_attrs[i]]
+                assay = ASSAY_TYPES[z_attrs[i]]
             else:
-                if i in preset_assay_types:
-                    assay = preset_assay_types[i]
+                if i in ASSAY_TYPES:
+                    assay = ASSAY_TYPES[i]
                     assay_name = i
                 else:
                     logger.warning(caution_statement % i)

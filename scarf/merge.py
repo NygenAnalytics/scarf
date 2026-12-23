@@ -15,7 +15,7 @@ from dask.array import from_array
 from dask.array.core import Array as daskArrayType
 from scipy.sparse import coo_matrix
 
-from .assay import Assay
+from .assay import Assay, assay_type
 from .datastore.datastore import DataStore
 from .metadata import MetaData
 from .utils import (
@@ -135,6 +135,9 @@ class AssayMerge:
         seed: Seed for randomization of rows in the assays.
         feat_name_ids_same: If True, then feature names and feature ids are same in the assays. (Default value: False)
 
+    A DataStore loads the merged assay as the type that the assays were loaded as, such as ADT. Assays of different
+    types are not merged.
+
     Attributes:
         assays: List of assay objects to be merged. For example, [ds1.RNA, ds2.RNA].
         names: Names of each assay objects in the `assays` parameter.
@@ -165,6 +168,7 @@ class AssayMerge:
     ):
         self.assays = assays
         self.names = names
+        merged_type = assay_type(assays, merge_assay_name)
         self.inWorkspaces = in_workspaces
         self.outWorkspace = out_workspace
         self.merge_assay_name = merge_assay_name
@@ -228,6 +232,7 @@ class AssayMerge:
             feat_ids=np.array(self.mergedFeats_map["ids"]),
             feat_names=np.array(self.mergedFeats_map["names"]),
             dtype=dtype,
+            assay_type=merged_type,
         )
 
     def perform_randomization_rows(
@@ -686,6 +691,9 @@ class DatasetMerge:
                            this parameter to False. (Default value: True)
         seed: Seed for randomization of rows in the assays.
 
+    A DataStore loads each merged assay as the type that the datasets loaded it as, such as ADT. An assay that the
+    datasets loaded as different types is not merged, and then no assay is.
+
     Example:
         >>> # Assuming ds1, ds2 and ds3 are DataStore objects
         >>> # ds1 has RNA and ADT assays. ds2 has RNA assay. ds3 has ADT assay.
@@ -727,8 +735,12 @@ class DatasetMerge:
         self.seed = seed
         self.unique_assays = self.get_unique_assays()
         self.n_unique_assays = len(self.unique_assays)
+        # All assays are checked before the first one is written
+        for name in self.unique_assays:
+            assay_type(
+                [x.get_assay(name) for x in datasets if name in x.assay_names], name
+            )
         if location_in_use(zarr_path):
-            # All assays are checked before the first one is written
             open_to_merge(zarr_path, out_workspace, self.unique_assays, overwrite)
         self.merge_generators = self.create_merge_generators()
 

@@ -81,7 +81,8 @@ class MappingDatastore(GraphDataStore):
             exclude_missing: If set to True then only those features that are present in both reference and
                              target are used. If not all reference features from `feat_key` are present in target data
                              then a new graph will be created for reference and mapping will be done onto that graph.
-                             (Default value: False)
+                             If False, a feature that the target lacks takes, in every target cell, its mean among the
+                             reference cells, as an average reference cell has it. (Default value: False)
             filter_null: If True then those features that have a total sum of 0 in the target cells are removed.
                          This has an affect only when `exclude_missing` is True. (Default value: False)
             feat_scaling: If False then features from target cells are not scaled. Setting this to False is not
@@ -123,7 +124,7 @@ class MappingDatastore(GraphDataStore):
         normed, reduction, *_ = self._results_at(knn_loc)
         # The target is projected with the loadings of the graph, so it needs its features
         self._check_inputs_of_graph(normed, cell_key, features=True)
-        feat_idx = align_features(
+        feat_idx, lacking = align_features(
             source_assay,
             target_assay,
             cell_key,
@@ -238,6 +239,9 @@ class MappingDatastore(GraphDataStore):
                     self.nthreads,
                 )
                 ann_obj.sigma = clean_array(sigma, 1)
+                # A feature that the target lacks has the same value in every target cell, so its standard deviation
+                # is 0, which counts as 1. Computed from the data, it would measure rounding.
+                ann_obj.sigma[lacking] = 1
         if "projections" not in source_assay.z:
             source_assay.z.create_group("projections")
         cells = {"cells": digest(self.cells.active_index(cell_key))}
