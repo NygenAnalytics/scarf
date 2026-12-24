@@ -1,3 +1,4 @@
+import os
 import uuid
 from collections.abc import Callable
 from itertools import islice
@@ -1100,6 +1101,292 @@ class DataStore(MappingDatastore):
         columns = ("source", "TF", "target", "weight", "votes")
         return pd.DataFrame({x: stored[x][:] for x in columns})
 
+    def add_receptors(
+        self,
+        paths: str | os.PathLike | list | None = None,
+        barcode_prefix: str | list | None = None,
+        barcode_suffix: str | list | None = None,
+        barcode_pattern: str | list | None = None,
+        productive_only: bool = True,
+        overwrite: bool = False,
+    ) -> None:
+        """Adds the T and B cell receptor chains of the cells, from the contigs of V(D)J libraries.
+
+        A V(D)J library, such as 10x Genomics Chromium Single Cell Immune Profiling, assembles the receptor transcripts
+        of each cell into contigs, one for each chain. CyteArc reads Cell Ranger's contig annotations, such as
+        `filtered_contig_annotations.csv`, and AIRR Rearrangement files with a `cell_id` field, such as Cell Ranger's
+        `airr_rearrangement.tsv`. It joins each contig to the cell that its barcode names, and ranks the chains of
+        each cell as scirpy does (Sturm et al. 2020, Bioinformatics). A contig counts as a chain when it is
+        productive, unless `productive_only` is False, and has a locus and a junction. The first two chains of each
+        arm fill the slots `VJ_1`, `VJ_2`, `VDJ_1` and `VDJ_2` of the cell: the VJ arm holds alpha, gamma, kappa and
+        lambda chains, and the VDJ arm beta, delta and heavy chains.
+
+        The cell metadata table gets the columns `receptor_type` ('TCR', 'BCR', 'ambiguous', 'multichain' or 'no IR'
+        for a cell without a chain), `receptor_subtype`, such as 'TRA+TRB', and `chain_pairing`, such as
+        'single pair' or 'orphan VDJ'. `get_receptors` returns the chains of each cell, and `run_clonotypes` groups
+        the cells into clonotypes. `SubsetZarr` copies the receptors of the cells that it keeps.
+
+        The ID of a cell is its barcode with `barcode_prefix` before it and `barcode_suffix` after it. `DatasetMerge`
+        names the cells of each sample with the name of the sample and two underscores before the barcode, such as
+        `sample1__AAACCTGAGCGATAGC-1`, so pass the files of each sample with its own prefix. Barcodes that name no
+        cell are counted in a warning, with examples.
+
+        Args:
+            paths: Required parameter. Path of a contig file, plain or gzip-compressed, or a list of paths. Pass the
+                   TCR and BCR files of a library together, so that a cell with both kinds of chain is found.
+            barcode_prefix: Text before each barcode in the cell IDs, such as `sample1__`: one for all files, or one
+                            for each file. (Default value: None)
+            barcode_suffix: Text after each barcode in the cell IDs: one for all files, or one for each file.
+                            (Default value: None)
+            barcode_pattern: A regular expression whose group named `barcode` is the part of each barcode that names
+                             the cell, such as r'^(?P<barcode>[ACGT]{16})' for cell IDs without Cell Ranger's '-1'.
+                             One for all files, or one for each file. (Default value: None)
+            productive_only: Whether only productive contigs count as chains. (Default value: True)
+            overwrite: Whether receptors that the store holds, and the clonotypes made from them, are replaced. The
+                       receptors of an import that stopped are replaced without it. (Default value: False)
+
+        Returns:
+
+        Raises:
+            ValueError: If `paths` is not provided, if the store is open only for reading, or if it holds receptors,
+                        or cell columns of their names, and `overwrite` is False. If the files hold no contig, if no
+                        barcode of theirs names a cell, or if none of their contigs counts as a chain of a cell. If
+                        CyteArc refuses the files, as when a file is neither format, lacks a needed column or repeats
+                        a contig ID.
+            FileNotFoundError: If a file does not exist.
+            MemoryError: If CyteArc finds that reading the files would not fit its memory budget: 75% of the
+                         machine's memory or of the container's limit, or the size that the environment variable
+                         CYTEARC_MEM_BUDGET sets, such as '16G'.
+        """
+        from cytearc.readers import read_receptors
+
+        from ..receptors import GROUP, LABELS, write_receptors
+
+        if paths is None:
+            raise ValueError("ERROR: Please provide a value for parameter `paths`")
+        if self.zw.read_only:
+            raise ValueError(
+                "ERROR: The store is open only for reading. Open it with mode 'r+' to add receptors"
+            )
+        listed = [paths] if isinstance(paths, (str, os.PathLike)) else list(paths)
+        # The receptors of an import that stopped are replaced without `overwrite`
+        former: Any = self.zw.get(GROUP)
+        finished = find_result(self.zw, GROUP)
+        taken = [x for x in LABELS if x in self.cells.columns]
+        if (finished is not None or taken) and not overwrite:
+            held = (
+                f"the receptors of {', '.join(finished.attrs.get('paths', []))}"
+                if finished is not None
+                else f"the cell columns {', '.join(taken)}"
+            )
+            raise ValueError(
+                f"ERROR: The store holds {held}. Pass the TCR and BCR files of a library in one call, or set "
+                f"`overwrite` to True to replace them"
+            )
+        ids = self.cells.fetch_all("ids")
+        with cytearc_output():
+            receptors = read_receptors(
+                listed,
+                ids,
+                barcode_prefix=barcode_prefix,
+                barcode_suffix=barcode_suffix,
+                barcode_pattern=barcode_pattern,
+                productive_only=productive_only,
+            )
+        counts = receptors.diagnostics
+        if counts["fileBarcodes"] == 0:
+            raise ValueError(
+                "ERROR: The files hold no contig. Please pass the contig files of a V(D)J library, such as Cell "
+                "Ranger's filtered_contig_annotations.csv"
+            )
+        if counts["unmatchedBarcodes"] == counts["fileBarcodes"]:
+            examples = ", ".join(counts["unmatchedBarcodeExamples"][:2])
+            raise ValueError(
+                f"ERROR: No barcode of the files names a cell of the store. The files have barcodes such as "
+                f"{examples}, and the store has cells such as {', '.join(ids[:2])}. Please pass the "
+                f"`barcode_prefix`, `barcode_suffix` or `barcode_pattern` that makes the barcodes into cell IDs"
+            )
+        if counts["cellsWithChain"] == 0:
+            raise ValueError(
+                "ERROR: No contig of the files counts as a chain of a cell of the store. A contig counts as a chain "
+                "when its locus is a T or B cell receptor locus, it has a junction amino-acid sequence, it is not "
+                "flagged False in `is_cell` or `high_confidence`, and it is productive or `productive_only` is False"
+            )
+        # The store changes only once the files are read. Clonotypes of the former receptors are dropped first.
+        for name in [
+            *LABELS,
+            *(former.attrs.get("clonotype_columns", []) if former is not None else []),
+        ]:
+            if name in self.cells.columns:
+                self.cells.drop(name)
+        write_receptors(
+            self.zw,
+            receptors.cells,
+            {
+                "files": receptors.sources,
+                "productive_only": productive_only,
+                "cells": digest(ids),
+            },
+            {
+                "paths": [os.fspath(x) for x in listed],
+                "diagnostics": receptors.diagnostics,
+            },
+        )
+        for name in LABELS:
+            self.cells.insert(
+                name, receptors.cells[name].astype(str).to_numpy(), overwrite=True
+            )
+        types = receptors.cells["receptor_type"].value_counts()
+        logger.info(
+            f"Added the receptors of {len(ids) - types.get('no IR', 0)} of {len(ids)} cells: "
+            + ", ".join(
+                f"{n} {name}" for name, n in types.items() if n and name != "no IR"
+            )
+        )
+
+    def run_clonotypes(
+        self,
+        cell_key: str = "I",
+        within: str | list[str] | None = None,
+        sequence: str = "nt",
+        receptor_arms: str = "all",
+        dual_ir: str = "any",
+        same_v_gene: bool = False,
+        same_j_gene: bool = False,
+        metric: str = "identity",
+        max_distance: int | None = None,
+        label: str = "clonotype",
+    ) -> None:
+        """Groups the cells that share their receptor into clonotypes.
+
+        The cells of a clone descend from one T or B cell and keep its receptor. CyteArc defines clonotypes as
+        scirpy's `define_clonotypes` does (Sturm et al. 2020, Bioinformatics): two cells share a clonotype when the
+        junctions of their chains are identical, under rules for which arms and chains must agree, and clonotypes are
+        the connected groups that these links form. With a distance `metric`, chains link when their junctions differ
+        by at most `max_distance`, and the groups are clonotype clusters, such as the B cells of one clone despite
+        somatic mutations. Cells of different receptor types never share a clonotype, and neither do cells with
+        different labels in the `within` columns, such as two donors with the same receptor.
+
+        Clonotypes are numbered by size, so 'clonotype_1' is the largest. The cell metadata column `<label>` holds the
+        clonotype of each cell, empty for a cell without one, and `<label>_size` the number of cells of its clonotype,
+        NaN for a cell without one. Their names start with `<cell_key>_` when `cell_key` is not 'I'. Only the cells of
+        `cell_key` get a clonotype, so define clonotypes after filtering cells. A new import of receptors drops these
+        columns.
+
+        Args:
+            cell_key: The cells to group. (Default value: 'I')
+            within: A cell metadata column, or a list of them, whose labels keep clonotypes apart, such as the sample
+                    of each cell of a store that `DatasetMerge` made. (Default value: None)
+            sequence: 'nt' to compare the nucleotides of the junctions, or 'aa' to compare their amino acids.
+                      (Default value: 'nt')
+            receptor_arms: The arms that must agree: 'all' (both arms when both cells have both, else the one arm
+                           that each has), 'any' (one arm is enough), 'VJ' or 'VDJ'. (Default value: 'all')
+            dual_ir: The chains of an arm that must agree: 'any' (one chain of each cell), 'all' (every chain, so both
+                     cells need as many) or 'primary_only' (the first chains alone). (Default value: 'any')
+            same_v_gene: Whether matched chains must share their V gene too. (Default value: False)
+            same_j_gene: Whether matched chains must share their J gene too. (Default value: False)
+            metric: 'identity', or a distance between junctions: 'hamming' (substitutions between junctions of one
+                    length), 'normalized_hamming' (substitutions as a percentage of the length) or 'levenshtein'
+                    (substitutions, insertions and deletions). (Default value: 'identity')
+            max_distance: The largest distance of linked chains for a distance `metric`, such as 1 or 2 edits or 15
+                          percent. (Default value: None)
+            label: The name of the column of the clonotypes. It must not hold a slash. (Default value: 'clonotype')
+
+        Returns:
+
+        Raises:
+            KeyError: If the store holds no receptors, or a `within` column does not exist.
+            RuntimeError: If the import of the receptors stopped before it finished.
+            ValueError: If the store is open only for reading, or the receptors were stored for other cells than it
+                        holds now. If CyteArc refuses the settings, as a distance `metric` without `max_distance`, or
+                        a `within` column without a label for a cell with a receptor.
+            MemoryError: If CyteArc finds that the clonotype clusters would not fit in memory.
+        """
+        from cytearc.repertoire import compute_clonotypes
+
+        from ..receptors import note_clonotype_columns, receptor_table, stored_receptors
+
+        if self.zw.read_only:
+            raise ValueError(
+                "ERROR: The store is open only for reading. Open it with mode 'r+' to define clonotypes"
+            )
+        label = column_name(label, "label")
+        ids = self.cells.fetch_all("ids")
+        group = stored_receptors(self.zw, ids)
+        table = receptor_table(group, self.cells.active_index(cell_key), ids)
+        columns = [within] if isinstance(within, str) else list(within or [])
+        labels = (
+            pd.DataFrame(
+                {x: self.cells.fetch(x, key=cell_key) for x in columns},
+                index=table.index,
+            )
+            if columns
+            else None
+        )
+        with cytearc_output():
+            clonotypes = compute_clonotypes(
+                table,
+                within=labels,
+                sequence=sequence,
+                receptor_arms=receptor_arms,
+                dual_ir=dual_ir,
+                same_v_gene=same_v_gene,
+                same_j_gene=same_j_gene,
+                metric=metric,
+                max_distance=max_distance,
+            )
+        name = label if cell_key == "I" else f"{cell_key}_{label}"
+        names = [name, f"{name}_size"]
+        # Dropped and recorded first, so that a run that stops leaves neither half of a former result nor a column
+        # that a new import would not know to drop
+        for column in names:
+            if column in self.cells.columns:
+                self.cells.drop(column)
+        note_clonotype_columns(group, names)
+        found = clonotypes.cells
+        has = found["clonotype"].notna().to_numpy()
+        values = np.where(has, found["clonotype"].astype(object).to_numpy(), "").astype(
+            str
+        )
+        sizes = np.where(
+            has, found["clone_size"].to_numpy(dtype=np.float64, na_value=np.nan), np.nan
+        )
+        self.cells.insert(names[0], values, key=cell_key, fill_value="", overwrite=True)
+        self.cells.insert(names[1], sizes, key=cell_key, overwrite=True)
+        n_clonotypes = len(np.unique(values[has]))
+        logger.info(
+            f"Defined {n_clonotypes} clonotypes of {int(has.sum())} of the {len(values)} cells of cell key "
+            f"'{cell_key}'; the largest holds {int(np.nanmax(sizes, initial=0))} cells"
+        )
+
+    def get_receptors(self, cell_key: str = "I") -> pd.DataFrame:
+        """Returns the T and B cell receptor chains of each cell, which `add_receptors` stored.
+
+        The table has one row for each cell of `cell_key`, indexed by the cell IDs. Its columns are those of CyteArc's
+        table of the cells: `receptor_type`, `receptor_subtype` and `chain_pairing`, the counts of chains and contigs
+        of each cell, and the fields of each slot, such as `VDJ_1_junction_aa`. The slots `VJ_1` and `VJ_2` hold the
+        first two chains of the VJ arm (TRA, TRG, IGK or IGL) and `VDJ_1` and `VDJ_2` those of the VDJ arm (TRB, TRD or
+        IGH). Text is categorical, and text and counts are missing where a slot is empty. The table is the one that
+        `read_receptors` of CyteArc reads from the files, and CyteArc's functions, such as `compute_gene_usage` of
+        `cytearc.repertoire`, take it.
+
+        Args:
+            cell_key: The cells to return. (Default value: 'I')
+
+        Returns:
+            Pandas dataframe
+
+        Raises:
+            KeyError: If the store holds no receptors.
+            RuntimeError: If an import stopped before it finished.
+            ValueError: If the receptors were stored for other cells than the store holds now.
+        """
+        from ..receptors import receptor_table, stored_receptors
+
+        ids = self.cells.fetch_all("ids")
+        group = stored_receptors(self.zw, ids)
+        return receptor_table(group, self.cells.active_index(cell_key), ids)
+
     def _drop_totals(self, assay_label: str) -> None:
         """Drops the cell columns that `_ini_cell_props` fills, so that it calculates them for a replaced assay."""
         for suffix in ("nCounts", "nFeatures", "percentMito", "percentRibo"):
@@ -1853,6 +2140,72 @@ class DataStore(MappingDatastore):
             show_fig=show_fig,
         )
         return None
+
+    def plot_cells_composition(
+        self,
+        group_key: str | None = None,
+        color_by: str | None = None,
+        cell_key: str = "I",
+        cmap: str | None = None,
+        color_key: dict | None = None,
+        width: float = 6,
+        height: float = 4,
+        label_size: float = 12,
+        legend_size: float = 10,
+        savename: str | None = None,
+        save_dpi: int = 300,
+        ax=None,
+        show_fig: bool = True,
+    ):
+        """Shows how the cells of each group divide among the values of a cell metadata column, as stacked bars.
+
+        Each bar is a group of `group_key`, such as a cluster, and its parts are the shares of its cells that have each
+        value of `color_by`, such as a receptor type. The values have the colours that `plot_layout` gives them. A
+        cell without a value, or with empty text, counts as 'NA'.
+
+        Args:
+            group_key: Required parameter. A column of the cell metadata table that groups the cells.
+            color_by: Required parameter. A column of the cell metadata table whose values divide each group.
+            cell_key: The cells to count. (Default value: 'I')
+            cmap: A matplotlib colormap for the values. (Default value: the colours of `plot_layout`)
+            color_key: The colour of each value, which overrides `cmap`.
+            width: Figure width. (Default value: 6)
+            height: Figure height. (Default value: 4)
+            label_size: Font size of the axis labels. (Default value: 12)
+            legend_size: Font size of the legend. (Default value: 10)
+            savename: Path of a file that the figure is saved to. Its extension sets the format. (Default value: None)
+            save_dpi: Resolution of the saved figure. (Default value: 300)
+            ax: An existing Matplotlib Axes to draw on. (Default value: None)
+            show_fig: Whether to show the figure. (Default value: True)
+
+        Returns:
+            The Axes, if `show_fig` is False.
+
+        Raises:
+            ValueError: If `group_key` or `color_by` is not provided.
+        """
+        from ..plots import plot_composition
+
+        if group_key is None or color_by is None:
+            raise ValueError(
+                "ERROR: Please provide values for parameters `group_key` and `color_by`"
+            )
+        groups = pd.Series(self.cells.fetch(group_key, key=cell_key), name=group_key)
+        values = pd.Series(self.cells.fetch(color_by, key=cell_key), name=color_by)
+        return plot_composition(
+            groups,
+            values,
+            cmap,
+            color_key,
+            width,
+            height,
+            label_size,
+            legend_size,
+            savename,
+            save_dpi,
+            ax,
+            show_fig,
+        )
 
     def plot_layout(
         self,

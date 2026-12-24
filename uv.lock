@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.13"
 
 [[package]]
@@ -533,7 +533,7 @@ wheels = [
 
 [[package]]
 name = "cytearc"
-version = "1.7.0"
+version = "1.8.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "h5py" },
@@ -556,9 +556,9 @@ dependencies = [
     { name = "zarr" },
     { name = "zstandard" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e7/d5/3fa821a6756753255f88677e55c483164a3019df30d2d69b45e18dc09132/cytearc-1.7.0.tar.gz", hash = "sha256:d25fcea1da127de4b1c715ed68e8d6dd2e1ac1be0e69c9964e866785f6c99ca6", size = 3422333, upload-time = "2026-12-22T08:27:36.811Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c7/da/827228a8bb5665736c03af9d3af8593267a5421cc8a2bd7dcf50475759d9/cytearc-1.8.0.tar.gz", hash = "sha256:e27931f0c910dec150fc4a42ee064256d67743984ccc2dfb7f0e6e25e005db8e", size = 3441033, upload-time = "2026-12-26T00:56:26.706Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/85/0f/4ced818b7105a91520719ff6a708df236ec96281ebee7beb3a076e00020d/cytearc-1.7.0-py3-none-any.whl", hash = "sha256:a10e0f4d9da6115b37ec99cb00eb48f3b1b5d045e0a3b8073212133bc2c2a2ca", size = 3231367, upload-time = "2026-12-22T08:27:34.953Z" },
+    { url = "https://files.pythonhosted.org/packages/7c/11/00226bd337f8e9735bcbb6bac841ce5a5df1e181dfc0ec86fb752cb6ab6b/cytearc-1.8.0-py3-none-any.whl", hash = "sha256:5aa9cddac830e63422061c44c2c2648b08317ce7ba623046e6c0b30fffc0b259", size = 3250836, upload-time = "2026-12-26T00:56:24.776Z" },
 ]
 
 [package.optional-dependencies]
@@ -2689,7 +2689,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cytearc", extras = ["regulons"], specifier = ">=1.7.0,<2" },
+    { name = "cytearc", extras = ["regulons"], specifier = ">=1.8.0,<2" },
     { name = "dask", extras = ["array"], specifier = ">=2024.4.2,<=2024.7.1" },
     { name = "datashader", marker = "extra == 'extra'" },
     { name = "fsspec", specifier = ">=2025.9.0" },

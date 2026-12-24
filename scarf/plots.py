@@ -339,6 +339,66 @@ def plot_qc(
         return fig
 
 
+def plot_composition(
+    groups: pd.Series,
+    values: pd.Series,
+    cmap: str | None,
+    color_key: dict | None,
+    width: float,
+    height: float,
+    label_size: float,
+    legend_size: float,
+    savename: str | None,
+    dpi: int,
+    ax,
+    show_fig: bool,
+):
+    """Shows the share of each value among the cells of each group, as a stacked bar for each group.
+
+    Values get the colours that `plot_scatter` gives them. A cell without a value, or with empty text, counts as 'NA',
+    which a legend could not name otherwise.
+
+    Returns:
+        The axes, if `show_fig` is False.
+    """
+    values = values.astype(object)
+    values = values.where(values.notna() & (values != ""), "NA").astype("category")
+    _, color_key = _scatter_make_colors(values, cmap, color_key, "k", "NA")
+    shares = pd.crosstab(groups, values.astype(object), normalize="index")
+    if ax is None:
+        _, ax = plt.subplots(figsize=(width, height))
+    positions = np.arange(len(shares))
+    below = np.zeros(len(shares))
+    for value in shares.columns:
+        ax.bar(
+            positions,
+            shares[value],
+            bottom=below,
+            color=color_key[value],
+            label=str(value),
+            width=0.8,
+        )
+        below += shares[value].to_numpy()
+    ax.set_xticks(positions, [str(x) for x in shares.index], rotation=90)
+    ax.set_xlabel(groups.name, fontsize=label_size)
+    ax.set_ylabel("Share of cells", fontsize=label_size)
+    ax.set_ylim(0, 1)
+    ax.legend(
+        title=values.name,
+        bbox_to_anchor=(1.01, 1),
+        loc="upper left",
+        frameon=False,
+        fontsize=legend_size,
+    )
+    _scatter_cleanup(ax, 0.5, "k", ("bottom", "left"))
+    if savename:
+        plt.savefig(savename, dpi=dpi, bbox_inches="tight")
+    if show_fig:
+        plt.show()
+    else:
+        return ax
+
+
 def plot_mean_var(
     nzm: np.ndarray,
     fv: np.ndarray,

@@ -1557,7 +1557,8 @@ class SubsetZarr:
         overwrite_cell_data: If True, then overwrites cell columns that a store object already holds
                              (Default value: False)
 
-    A DataStore loads each assay of the subset as the type that its source was loaded as, such as ADT.
+    A DataStore loads each assay of the subset as the type that its source was loaded as, such as ADT. The T and B
+    cell receptors that `add_receptors` stored are copied for the cells of the subset.
     """
 
     def __init__(
@@ -1711,8 +1712,19 @@ class SubsetZarr:
                 assay_type=assay_type([assay], assay.name),
             )
 
+    def _prep_receptors(self) -> None:
+        # The receptors module imports these writers
+        from .receptors import copy_receptors
+
+        root = self.assays[0].root
+        source = root if self.inWorkspace is None else root[self.inWorkspace]
+        target = self.z if self.outWorkspace is None else self.z[self.outWorkspace]
+        ids = source["cellData/ids"][:][self.cellIdx]
+        copy_receptors(source, target, self.cellIdx, ids)
+
     def dump(self):
         self._prep_cell_data()
+        self._prep_receptors()
         self._prep_counts()
         for assay in self.assays:
             raw_data = assay.rawData[self.cellIdx]

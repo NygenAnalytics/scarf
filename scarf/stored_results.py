@@ -5,7 +5,8 @@ A result is used again only if it is finished and was made from the same inputs 
 attribute `run` names the run that makes the result, so that a run notices when another one replaced it meanwhile.
 
 Results of Scarf 0.36.0 and earlier have neither. They are finished when no chunk is missing, and `made_from` returns
-what their other attributes tell.
+what their other attributes tell. A group of a kind that those releases did not store, such as a regulon fit, is
+finished only when it has `made_from`.
 """
 
 import hashlib
@@ -30,9 +31,11 @@ REDUCTION_PARAM_DEFAULTS: dict[str, dict[str, bool]] = {
     "custom": {},
 }
 
-# The arrays that a result holds, by the start of its name or by the name of the group above it
+# The kinds of result that Scarf 0.36.0 stored as groups, by the start of their name or by the name of the group above
+# them, and the arrays that each holds. The ANN index is a file, which `make_graph` checks as it loads it.
 RESULT_ARRAYS = {
     "reduction__": ("reduction",),
+    "ann__": (),
     "kmeans__": ("cluster_centers", "cluster_labels"),
     "knn__": ("indices", "distances"),
     "graph__": ("edges", "weights"),
@@ -217,7 +220,8 @@ def made_from(
 def _older_is_whole(parent: zarr.Group, node: Any) -> bool:
     """Returns whether a result of Scarf 0.36.0 or earlier was stored to its end.
 
-    Those releases stored every chunk of an array, also one of zeros, and the hash of normalized data last.
+    Those releases stored every chunk of an array, also one of zeros, and the hash of normalized data last. A group of
+    a kind that they did not store is no result of theirs, but one of a run that stopped before it wrote attributes.
     """
     name = node.basename
     if name.startswith("normed__"):
@@ -229,6 +233,8 @@ def _older_is_whole(parent: zarr.Group, node: Any) -> bool:
         arrays = []
     else:
         kinds = [x for x in RESULT_ARRAYS if x == parent.basename or name.startswith(x)]
+        if not kinds:
+            return False
         arrays = [node.get(x) for kind in kinds for x in RESULT_ARRAYS[kind]]
     if any(x is None or x.nchunks_initialized != x.nchunks for x in arrays):
         return False

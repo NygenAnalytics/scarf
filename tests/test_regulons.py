@@ -23,6 +23,7 @@ import pytest
 
 import scarf
 from scarf.regulons import recurring_targets
+from tests.test_interrupted_runs import Stops
 
 TFS = ["TFA", "TFB", "TFC", "TFD"]
 REGULONS = {
@@ -629,6 +630,41 @@ def test_a_stopped_run_goes_on_with_the_next_network(
     new = copy_store("new.zarr")
     infer(new, motif_files, random_seed=1)
     pd.testing.assert_frame_equal(later.get_regulons(), new.get_regulons())
+
+
+FITTED = "RNA/regulons/regulons"
+
+
+def made_without_attributes(copies, name, folder):
+    """The store as a run leaves it that stops once the group `name` exists, before its attributes are written."""
+    first = next(x for x in copies if Path(x, FITTED, name, ".zgroup").exists())
+    copy = Path(shutil.copytree(first, folder / f"{name}.zarr"))
+    # Zarr writes the two files of a new group in either order
+    Path(copy, FITTED, name, ".zattrs").unlink(missing_ok=True)
+    return copy
+
+
+@pytest.mark.slow
+def test_a_run_stopped_after_any_write_is_completed_by_the_next(
+    ds, copy_store, fits, motif_files, tmp_path
+):
+    whole = copy_store("whole.zarr")
+    infer(whole, motif_files, random_seed=1)
+    # Its own patches, as leaving `Stops` undoes them all
+    with (
+        pytest.MonkeyPatch.context() as patch,
+        Stops(Path(ds.z.store.root), tmp_path / "stops", patch) as copies,
+    ):
+        infer(ds, motif_files, random_seed=1)
+    states = copies[::5] + [
+        made_without_attributes(copies, x, tmp_path)
+        for x in ("fit_0", "fit_2", "targets")
+    ]
+
+    for copy in states:
+        later = open_store(copy)
+        infer(later, motif_files, random_seed=1)
+        pd.testing.assert_frame_equal(later.get_regulons(), whole.get_regulons())
 
 
 def test_a_run_stops_when_another_one_takes_its_networks(
