@@ -19,6 +19,8 @@ subtrees:
     entries: 
       - file: vignettes/multiple_modalities
         title: Transcriptome + Surface Proteome
+      - file: vignettes/immune_repertoires
+        title: Immune receptors and clonotypes
   - caption: Data integration tutorials
     entries:
       - file: vignettes/data_projection

@@ -20,7 +20,7 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
-    "cytearc[regulons]>=1.7.0,<2",
+    "cytearc[regulons]>=1.8.0,<2",
     # plot_marker_heatmap needs dask 2024.4.2 on Python 3.13. Since 2024.8 dask regroups
     # the chunks of a selection, which takes up to 4 times the memory in mark_hvgs.
     "dask[array]>=2024.4.2,<=2024.7.1",

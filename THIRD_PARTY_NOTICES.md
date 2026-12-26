@@ -87,13 +87,16 @@ The tests read the third-party files below, which are not part of the Scarf pack
 | File | Source | License |
 | --- | --- | --- |
 | `tests/data/seurat_assay5_synthetic.rds` | `tests/data/synthetic.rds` from <https://github.com/harryhaller001/readseurat> at commit 8a688b47df27f90e98a4c57ddd9e47c0e5ded01e, unmodified | MIT, Copyright (c) 2026 harryhaller001. The license text is under "readseurat" below. |
+| `tests/data/receptors/pbmc10k_tcr_contigs.csv` and `tests/data/receptors/pbmc10k_bcr_contigs.csv` | The rows of 300 cells, unmodified, of the filtered contig annotations of the TCR and BCR libraries of "Human PBMC from a Healthy Donor, 10k cells (v2)", 10x Genomics, Cell Ranger 5.0.0, <https://www.10xgenomics.com/datasets/human-pbmc-from-a-healthy-donor-10-k-cells-v-2-2-standard-5-0-0> | CC BY 4.0 |
+| `tests/data/receptors/pbmc10k_scirpy.csv` | The receptor type, receptor subtype, chain pairing and clonotype that scirpy 0.26.1 (<https://github.com/scverse/scirpy>) gives these cells with `read_10x_vdj`, `merge_airr`, `index_chains`, `chain_qc` and `define_clonotypes(receptor_arms="all", dual_ir="any")` | Output of scirpy, which is licensed under BSD-3-Clause |
 
 ## Tutorial files
 
-The tutorial on regulons downloads the files below, which are not part of the Scarf package.
+The tutorials download the files below, which are not part of the Scarf package.
 
 | Files | Source | License |
 | --- | --- | --- |
+| The files that the tutorial on immune receptors downloads from 10x Genomics: the filtered feature-barcode matrix and the filtered contig annotations of the TCR and BCR libraries of two samples | "Human PBMC from a Healthy Donor, 10k cells (v2)", 10x Genomics, Cell Ranger 5.0.0, <https://www.10xgenomics.com/datasets/human-pbmc-from-a-healthy-donor-10-k-cells-v-2-2-standard-5-0-0>, and "Human PBMC from a Healthy Donor, 1k cells (v2)", 10x Genomics, <https://www.10xgenomics.com/datasets/human-pbmc-from-a-healthy-donor-1-k-cells-v-2-2-standard-4-0-0>, the page of this sample's Cell Ranger 4.0.0 run; the tutorial downloads the files of its Cell Ranger 5.0.0 run | CC BY 4.0 |
 | The list of human transcription factors `allTFs_hg38.txt`, the ranking file `hg38_10kbp_up_10kbp_down_full_tx_v10_clust.genes_vs_motifs.rankings.feather` and the motif table `motifs-v10nr_clust-nr.hgnc-m0.001-o0.0.tbl` | The cisTarget resources of the Stein Aerts lab, <https://resources.aertslab.org/cistarget/> | No license terms are stated. The v10 motif collection includes motifs from TRANSFAC Professional, a commercial database, so confirm the terms before commercial use. |
 
 ## License texts
