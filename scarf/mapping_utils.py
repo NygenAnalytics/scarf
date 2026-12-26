@@ -4,9 +4,11 @@ from typing import Tuple
 
 import numpy as np
 import pandas as pd
+import zarr
+from dask.array import from_zarr
 
 from .assay import Assay
-from .stored_results import made_from
+from .stored_results import find_result, made_from
 from .utils import controlled_compute, logger, tqdmbar
 
 __all__ = ["align_features"]
@@ -62,6 +64,17 @@ def _order_features(
     return s_idx.values, t_re_idx
 
 
+def _reference_means(normed: zarr.Group, nthreads: int) -> np.ndarray:
+    """Returns the mean of each feature in the normalized data of the reference cells.
+
+    `make_graph` stores it beside the data for a PCA, whose projection centres the target cells with it.
+    """
+    stored = find_result(normed, "mu")
+    if stored is not None:
+        return stored[:]
+    return controlled_compute(from_zarr(normed["data"]).mean(axis=0), nthreads)
+
+
 def align_features(
     source_assay: Assay,
     target_assay: Assay,
@@ -72,20 +85,14 @@ def align_features(
     filter_null: bool,
     exclude_missing: bool,
     nthreads: int,
-) -> np.ndarray:
-    """Aligns target features to source features.
+) -> tuple[np.ndarray, np.ndarray]:
+    """Writes the normalized values of the target cells in the order of the features of the reference.
 
-    Args:
-        source_assay ():
-        target_assay ():
-        source_cell_key ():
-        source_feat_key ():
-        target_feat_key ():
-        filter_null ():
-        exclude_missing ():
-        nthreads ():
+    A feature that the target lacks takes, in every target cell, its mean among the reference cells: the value that
+    an average reference cell has.
 
     Returns:
+        The index of each written feature in the reference, and whether the target lacks it.
     """
     from .writers import create_zarr_dataset
 
@@ -101,11 +108,18 @@ def align_features(
         nthreads,
         target_cell_key,
     )
-    logger.info(f"{(t_idx == -1).sum()} features missing in target data")
-    normed_loc = f"normed__{source_cell_key}__{source_feat_key}"
-    known = made_from(source_assay.z[normed_loc])
+    lacking = t_idx == -1
+    normed = source_assay.z[f"normed__{source_cell_key}__{source_feat_key}"]
+    filled = np.zeros(0)
+    if lacking.any():
+        logger.info(
+            f"The target lacks {lacking.sum()} of the {len(t_idx)} features. Each takes its mean among the "
+            "reference cells."
+        )
+        filled = _reference_means(normed, nthreads)[lacking]
+    known = made_from(normed)
     norm_params = {x: known[x] for x in ("log_transform", "renormalize_subset")}
-    sorted_t_idx = np.array(sorted(t_idx[t_idx != -1]))
+    sorted_t_idx = np.array(sorted(t_idx[~lacking]))
 
     normed_data = target_assay.normed(
         target_assay.cells.active_index(target_cell_key), sorted_t_idx, **norm_params
@@ -116,17 +130,16 @@ def align_features(
         target_assay.root, loc, (1000,), "float64", (normed_data.shape[0], len(t_idx))
     )
     pos_start, pos_end = 0, 0
-    unsorter_idx = np.argsort(np.argsort(t_idx[t_idx != -1]))
+    unsorter_idx = np.argsort(np.argsort(t_idx[~lacking]))
     for i in tqdmbar(
         normed_data.blocks,
         total=normed_data.numblocks[0],
         desc=f"({target_assay.name}) Writing aligned data to {loc.split('/')[1]}",
     ):
         pos_end += i.shape[0]
-        a = np.ones((i.shape[0], len(t_idx)))
-        a[:, np.where(t_idx != -1)[0]] = controlled_compute(i, nthreads)[
-            :, unsorter_idx
-        ]
+        a = np.empty((i.shape[0], len(t_idx)))
+        a[:, lacking] = filled
+        a[:, ~lacking] = controlled_compute(i, nthreads)[:, unsorter_idx]
         og[pos_start:pos_end, :] = a
         pos_start = pos_end
-    return s_idx
+    return s_idx, lacking

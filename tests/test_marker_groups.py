@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from scarf.utils import member_names
+from scarf.writers import create_zarr_obj_array
 
 N_CELLS = 12
 GENES = [f"g{i}" for i in range(4)]
@@ -71,3 +72,53 @@ def test_labels_that_are_not_text_are_no_empty_labels(ds, labels):
 
     found = member_names(ds.z["RNA/markers/I__other"])
     assert found == sorted({str(x) for x in labels})
+
+
+def test_markers_that_scarf_0_22_stored_ask_for_a_new_search(ds, tmp_path):
+    """Scarf 0.22 and earlier stored the ids and the scores of the markers of each group only."""
+    slot = ds.zw["RNA/markers/I__group"]
+    for name in member_names(slot):
+        group = slot.create_group(name, overwrite=True)
+        create_zarr_obj_array(group, "names", np.array(GENES[:2]))
+        create_zarr_obj_array(group, "scores", np.array([0.9, 0.5]))
+    csv = tmp_path / "markers.csv"
+
+    for call in (
+        lambda: ds.get_markers(group_key="group"),
+        lambda: ds.plot_marker_heatmap(group_key="group", show_fig=False),
+        lambda: ds.export_markers_to_csv(
+            group_key="group", cell_key="I", csv_filename=str(csv)
+        ),
+    ):
+        with pytest.raises(
+            ValueError, match="Scarf 0.22 or earlier.*Run `run_marker_search` again"
+        ):
+            call()
+
+    assert not csv.exists()
+    ds.run_marker_search(group_key="group")
+    markers = ds.get_markers(group_key="group", min_score=0, min_frac_exp=0)
+    assert set(markers["group_id"]) == {"a", "b", "c"}
+
+
+def test_a_label_that_the_search_did_not_see_has_no_markers(ds):
+    labels = np.array(["a", "b", "c", "d"])[np.arange(N_CELLS) % 4]
+    ds.cells.insert("group", labels, overwrite=True)
+
+    markers = ds.get_markers(group_key="group", min_score=0, min_frac_exp=0)
+
+    assert set(markers["group_id"]) == {"a", "b", "c"}
+    ds.plot_marker_heatmap(group_key="group", show_fig=False)
+
+
+def test_markers_that_were_never_searched_ask_for_a_search(ds):
+    ds.cells.insert("other", np.arange(N_CELLS) % 2)
+
+    for call in (
+        lambda: ds.get_markers(group_key="other"),
+        lambda: ds.plot_marker_heatmap(group_key="other", show_fig=False),
+    ):
+        with pytest.raises(
+            KeyError, match="`run_marker_search` method with same value"
+        ):
+            call()

@@ -5,8 +5,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from scarf import meld_assay
 from scarf.utils import load_zarr
 from scarf.writers import create_cell_data, create_zarr_count_assay
+from tests.test_interrupted_runs import Stops
 
 N_CELLS = 30
 PEAKS = [f"chr1:{i * 100}-{i * 100 + 50}" for i in range(6)]
@@ -200,3 +202,112 @@ def test_a_cell_without_melded_values_gets_zeros(tmp_path, workspace, load_datas
     np.testing.assert_array_equal(melded[[3, 5]], 0)
     others = np.delete(melded, [3, 5], axis=0)
     np.testing.assert_allclose(others.sum(axis=1), 1e5)
+
+
+def test_the_store_is_sound_after_each_step_of_a_replacement(
+    path, workspace, reopen, bed, tmp_path, monkeypatch
+):
+    """A killed process leaves the store as it is after one of its writes or deletions."""
+    ds = reopen()
+    ds.add_melded_assay(external_bed_fn=bed(), assay_label="Scores")
+    runs = [ds.Scores.rawData.compute()]
+
+    with Stops(Path(path), tmp_path, monkeypatch) as copies:
+        ds.add_melded_assay(external_bed_fn=bed(GENES[:2]), assay_label="Scores")
+    runs.append(ds.Scores.rawData.compute())
+
+    states, checked = [], []
+    group = Path(workspace or "") / "Scores"
+    marks = [
+        x.read_bytes() if x.exists() else b""
+        for x in (copy / group / ".zattrs" for copy in copies)
+    ]
+    for i, copy in enumerate(copies):
+        # Where the mark of the assay changes, and some of the states between
+        if i % 6 and marks[i] == marks[i - 1]:
+            continue
+        if [x.name for x in (copy / group).glob("*")] == [".zgroup"]:
+            # Zarr writes the two files of a new group at the same time
+            continue
+        later = load_datastore_copy(copy, workspace)
+        checked.append(copy)
+        if "Scores" not in later.assay_names:
+            states.append(None)
+            continue
+        values = later.Scores.rawData.compute()
+        found = [
+            n
+            for n, run in enumerate(runs)
+            if run.shape == values.shape and np.array_equal(run, values)
+        ]
+        assert found, f"{copy.name} lists values of neither run"
+        states.append(found[0])
+    # The former values, then none, then the new ones
+    assert states[0] == 0 and states[-1] == 1 and states.count(None) > 2
+    assert states == sorted(states, key=[0, None, 1].index)
+
+    # A run that was stopped is replaced
+    unlisted = [copy for copy, state in zip(checked, states) if state is None]
+    for copy in (unlisted[0], unlisted[-1]):
+        later = load_datastore_copy(copy, workspace)
+        later.add_melded_assay(external_bed_fn=bed(GENES[:2]), assay_label="Scores")
+        np.testing.assert_array_equal(later.Scores.rawData.compute(), runs[1])
+
+
+def load_datastore_copy(copy, workspace):
+    import scarf
+
+    return scarf.DataStore(
+        str(copy),
+        nthreads=1,
+        default_assay="ATAC",
+        assay_types={"ATAC": "ATAC", "RNA": "RNA"},
+        workspace=workspace,
+        min_features_per_cell=0,
+        min_cells_per_feature=0,
+    )
+
+
+def test_a_store_open_only_for_reading_gets_no_melded_assay(
+    path, workspace, reopen, bed, load_datastore
+):
+    reopen()
+    before = stored_files(path)
+    reader = load_datastore(
+        path, default_assay="ATAC", workspace=workspace, zarr_mode="r"
+    )
+
+    with pytest.raises(ValueError, match="open only for reading.*'r\\+'"):
+        reader.add_melded_assay(external_bed_fn=bed(), assay_label="Scores")
+
+    assert stored_files(path) == before
+
+
+def test_a_stopped_replacement_leaves_no_assay_to_read(
+    workspace, reopen, bed, monkeypatch
+):
+    """Stops after the first of two blocks of cells is written, as Ctrl-C would."""
+    ds = reopen()
+    ds.add_melded_assay(external_bed_fn=bed(), assay_label="Scores")
+    real = meld_assay.tqdmbar
+
+    def first_only(items, *args, **kwargs):
+        for n, item in enumerate(real(items, *args, **kwargs)):
+            if n:
+                raise KeyboardInterrupt
+            yield item
+
+    with monkeypatch.context() as patch:
+        patch.setattr(meld_assay, "tqdmbar", first_only)
+        with pytest.raises(KeyboardInterrupt):
+            ds.add_melded_assay(external_bed_fn=bed(GENES[:2]), assay_label="Scores")
+
+    for session in (ds, reopen()):
+        assert session.assay_names == ["ATAC", "RNA"]
+        with pytest.raises(AttributeError, match="Scores"):
+            session.Scores
+    later = reopen()
+    later.add_melded_assay(external_bed_fn=bed(GENES[:2]), assay_label="Scores")
+    assert later.Scores.rawData.shape == (N_CELLS, 2)
+    # Each cell is scaled to the same sum
+    np.testing.assert_allclose(later.Scores.rawData.compute().sum(axis=1), 1e5)

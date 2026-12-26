@@ -1622,3 +1622,42 @@ class ADTassay(Assay):
             feat_idx = self.feats.active_index("I")
         counts = self.rawData[:, feat_idx][cell_idx, :]
         return self.normMethod(self, counts)
+
+
+# The types that `assay_types` of a DataStore and the store's attribute `assayTypes` name, and the class of each
+ASSAY_TYPES: dict[str, type[Assay]] = {
+    "RNA": RNAassay,
+    "ATAC": ATACassay,
+    "ADT": ADTassay,
+    "HTO": ADTassay,
+    "GeneActivity": RNAassay,
+    "GeneScores": RNAassay,
+    "URNA": RNAassay,
+    "Assay": Assay,
+}
+
+
+def assay_type(assays: list, name: str) -> str | None:
+    """Returns the type that a DataStore loads the assays as, for an assay that is written from their counts.
+
+    An object that is no loaded assay, such as the zeros that `DatasetMerge` gives a dataset without the assay, has no
+    type, and neither has a list of such objects only.
+
+    Args:
+        assays: The assays that the counts are taken from.
+        name: The name of the written assay, for the error.
+
+    Raises:
+        ValueError: If the assays are of different types.
+    """
+    found = {
+        next((x for x, kind in ASSAY_TYPES.items() if type(assay) is kind), None)
+        for assay in assays
+    }
+    found.discard(None)
+    if len(found) > 1:
+        raise ValueError(
+            f"The assays that {name} is merged from are loaded as {' and '.join(sorted(found))}. Open the datasets "
+            f"with one type for them, such as `assay_types={{'{name}': '{min(found)}'}}`."
+        )
+    return found.pop() if found else None

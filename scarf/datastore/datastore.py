@@ -1,4 +1,5 @@
 import uuid
+from collections.abc import Callable
 from itertools import islice
 from typing import Any, Iterable, List, Literal, Optional, Tuple, Union
 
@@ -679,6 +680,29 @@ class DataStore(MappingDatastore):
             "params": attrs.get("params"),
         }
 
+    @staticmethod
+    def _stored_markers(assay: Assay, cell_key: str, group_key: str) -> zarr.Group:
+        """Returns the markers that `run_marker_search` stored for the groups of `group_key` among the cells of `cell_key`.
+
+        Raises:
+            KeyError: If there are none.
+            ValueError: If Scarf 0.22 or earlier stored them. It kept only the names and scores of the markers.
+        """
+        try:
+            markers = assay.z["markers"][f"{cell_key}__{group_key}"]  # type: ignore
+        except KeyError:
+            raise KeyError(
+                "ERROR: Couldn't find the location of markers. Please make sure that you have already called "
+                "`run_marker_search` method with same value of `cell_key` and `group_key`"
+            )
+        # The search leaves the group of a group without markers empty
+        if any(len(x) and "feature_index" not in x for _, x in group_members(markers)):
+            raise ValueError(
+                f"The markers of `{group_key}` for `{cell_key}` were stored by Scarf 0.22 or earlier, which kept only "
+                f"their names and scores. Run `run_marker_search` again."
+            )
+        return markers
+
     def get_markers(
         self,
         from_assay: Optional[str] = None,
@@ -721,13 +745,7 @@ class DataStore(MappingDatastore):
                 "This should be same as used for `run_marker_search`"
             )
         assay = self._get_assay(from_assay)
-        try:
-            g = assay.z["markers"][f"{cell_key}__{group_key}"]  # type: ignore
-        except KeyError:
-            raise KeyError(
-                "ERROR: Couldn't find the location of markers. Please make sure that you have already called "
-                "`run_marker_search` method with same value of `cell_key` and `group_key`"
-            )
+        g = self._stored_markers(assay, cell_key, group_key)
         out_cols = [
             "feature_index",
             "score",
@@ -1088,6 +1106,49 @@ class DataStore(MappingDatastore):
             if f"{assay_label}_{suffix}" in self.cells.columns:
                 self.cells.drop(f"{assay_label}_{suffix}")
 
+    def _writable_assay_label(
+        self,
+        assay_label: Any,
+        source: Assay,
+        made_here: Callable[[Any], bool],
+        kind: str,
+    ) -> str:
+        """Returns `assay_label` as the name of an assay that a method may write.
+
+        An assay that the method made before, or that an interrupted run left unlisted, is replaced. A deletion that
+        an interrupted run left unfinished is finished first.
+
+        Args:
+            assay_label: The name of the new assay.
+            source: The assay that the new one is made from, which it must not replace.
+            made_here: Tells from the group of an assay whether the method made it.
+            kind: The kind of the new assay, for the error.
+
+        Raises:
+            ValueError: If the store is open only for reading, or `assay_label` names something else in it.
+        """
+        from ..writers import refuse_taken_name
+
+        assay_label = column_name(assay_label, "assay_label")
+        if self.zw.read_only:
+            raise ValueError(
+                "ERROR: The store is open only for reading. Open it with mode 'r+' to add an assay"
+            )
+        if assay_label in (self.zw.attrs.get("deleting") or []):
+            # A run that replaced this assay was stopped while it deleted the former one
+            delete_result(self.zw, assay_label)
+        if assay_label in self.zw:
+            former: Any = self.zw[assay_label]
+            # `is_assay` is False when an interrupted run left it
+            replaceable = former.attrs.get("is_assay") is False or made_here(former)
+            if not replaceable or assay_label == source.name:
+                raise ValueError(
+                    f"ERROR: `{assay_label}` already exists, and the {kind} assay would replace it. "
+                    f"Please choose another `assay_label`"
+                )
+        refuse_taken_name(self.z, assay_label, self.workspace)
+        return assay_label
+
     def add_grouped_assay(
         self,
         from_assay: Optional[str] = None,
@@ -1113,7 +1174,7 @@ class DataStore(MappingDatastore):
         Returns: None
         """
 
-        from ..writers import create_zarr_count_assay, refuse_taken_name
+        from ..writers import create_zarr_count_assay
 
         if assay_label is None:
             raise ValueError(
@@ -1128,26 +1189,23 @@ class DataStore(MappingDatastore):
             )
 
         assay = self._get_assay(from_assay)
-        assay_label = column_name(assay_label, "assay_label")
-        if assay_label in self.zw:
-            # The ids of a grouped assay's features tell it from the others.
-            # They are read from the store, as another DataStore object can have added it.
-            grouped = assay_label in self.assay_names and all(
-                str(x).startswith("group_")
-                for x in self.zw[f"{assay_label}/featureData/ids"][:]
-            )
-            if not grouped or assay_label == assay.name:
-                raise ValueError(
-                    f"ERROR: `{assay_label}` already exists, and the grouped assay would replace it. "
-                    f"Please choose another `assay_label`"
-                )
-        refuse_taken_name(self.z, assay_label, self.workspace)
+        # The ids of a grouped assay's features tell it from the others. They are read from the store, as another
+        # DataStore object can have added it.
+        assay_label = self._writable_assay_label(
+            assay_label,
+            assay,
+            lambda x: bool(x.attrs.get("is_assay"))
+            and all(str(i).startswith("group_") for i in x["featureData/ids"][:]),
+            "grouped",
+        )
         groups = assay.feats.fetch_all(group_key)
         if exclude_values is None:
             exclude_values = [-1]
         group_set = sorted(set(groups).difference(exclude_values))
 
         module_ids = [f"group_{x}" for x in group_set]
+        # No method of this session may read an assay that is being replaced
+        vars(self).pop(assay_label, None)
         self._drop_totals(assay_label)
         g = create_zarr_count_assay(
             z=self.z,
@@ -1158,6 +1216,7 @@ class DataStore(MappingDatastore):
             feat_ids=module_ids,
             feat_names=module_ids,
             dtype="float",
+            is_assay=False,
         )
 
         cell_idx = np.array(list(range(assay.cells.N)))
@@ -1172,6 +1231,7 @@ class DataStore(MappingDatastore):
                 .compute()
             )
             g[:, n] = temp
+        set_attrs(self.zw[assay_label], {"is_assay": True})
 
         self._load_assays(min_cells=0, custom_assay_types={assay_label: "Assay"})
         self._ini_cell_props(min_features=0, mito_pattern="", ribo_pattern="")
@@ -1218,7 +1278,6 @@ class DataStore(MappingDatastore):
         """
 
         from ..meld_assay import coordinate_melding
-        from ..writers import refuse_taken_name
 
         if assay_label is None:
             raise ValueError(
@@ -1232,15 +1291,9 @@ class DataStore(MappingDatastore):
             )
 
         assay = self._get_assay(from_assay)
-        assay_label = column_name(assay_label, "assay_label")
-        if assay_label in self.zw and (
-            "melded_from" not in self.zw[assay_label].attrs or assay_label == assay.name
-        ):
-            raise ValueError(
-                f"ERROR: `{assay_label}` already exists, and the melded assay would replace it. "
-                f"Please choose another `assay_label`"
-            )
-        refuse_taken_name(self.z, assay_label, self.workspace)
+        assay_label = self._writable_assay_label(
+            assay_label, assay, lambda x: "melded_from" in x.attrs, "melded"
+        )
         feature_bed = pd.read_csv(external_bed_fn, header=None, sep="\t").sort_values(
             by=[0, 1]  # type: ignore
         )
@@ -1256,6 +1309,8 @@ class DataStore(MappingDatastore):
             if len(i.split(":")[1].split("-")) != 2:
                 raise ValueError(error_msg)
 
+        # No method of this session may read an assay that is being replaced
+        vars(self).pop(assay_label, None)
         self._drop_totals(assay_label)
         coordinate_melding(
             assay,
@@ -1312,7 +1367,7 @@ class DataStore(MappingDatastore):
         from cytearc.regulons import compute_aucell
 
         from ..regulons import examples
-        from ..writers import create_zarr_count_assay, refuse_taken_name
+        from ..writers import create_zarr_count_assay
 
         columns = ["source", "target"]
         if not isinstance(gene_sets, pd.DataFrame) or set(columns) - set(gene_sets):
@@ -1327,25 +1382,9 @@ class DataStore(MappingDatastore):
         min_targets = integer_argument(min_targets, "min_targets", 1)
         random_seed = integer_argument(random_seed, "random_seed", 0)
         assay = self._get_assay(from_assay)
-        assay_label = column_name(assay_label, "assay_label")
-        if self.zw.read_only:
-            raise ValueError(
-                "ERROR: The store is open only for reading. Open it with mode 'r+' to add an assay"
-            )
-        deleting: Any = self.zw.attrs.get("deleting") or []
-        if assay_label in deleting:
-            # A run that replaced this assay was stopped while it deleted the former one
-            delete_result(self.zw, assay_label)
-        if assay_label in self.zw:
-            former: Any = self.zw[assay_label]
-            # `is_assay` is False when an interrupted run left it
-            replaceable = "gene_sets" in former or former.attrs.get("is_assay") is False
-            if not replaceable or assay_label == assay.name:
-                raise ValueError(
-                    f"ERROR: `{assay_label}` already exists, and the gene set assay would replace it. "
-                    f"Please choose another `assay_label`"
-                )
-        refuse_taken_name(self.z, assay_label, self.workspace)
+        assay_label = self._writable_assay_label(
+            assay_label, assay, lambda x: "gene_sets" in x, "gene set"
+        )
 
         feat_idx = assay.feats.active_index("I")
         names = pd.Series(assay.feats.fetch_all("names")[feat_idx]).astype(str)
@@ -2384,15 +2423,7 @@ class DataStore(MappingDatastore):
             raise ValueError("ERROR: Please provide a value for `group_key`")
         if cell_key is None:
             cell_key = "I"
-        if "markers" not in self.zw[assay.name]:
-            raise KeyError("ERROR: Please run `run_marker_search` first")
-        slot_name = f"{cell_key}__{group_key}"
-        if slot_name not in self.zw[assay.name]["markers"]:
-            raise KeyError(
-                f"ERROR: Please run `run_marker_search` first with {group_key} as `group_key` and "
-                f"{cell_key} as `cell_key`"
-            )
-        g = self.zw[assay.name]["markers"][slot_name]
+        g = self._stored_markers(assay, cell_key, group_key)
         feat_idx = []
         for i in member_names(g):
             if "feature_index" in g[i]:

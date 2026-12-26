@@ -484,16 +484,20 @@ def coordinate_melding(
         feat_ids=feat_ids,
         feat_names=feat_names,
         dtype="float",
+        is_assay=False,
     )
-    # `DataStore.add_melded_assay` replaces assays with this record only
-    parent = "" if workspace is None else f"{workspace}/"
-    set_attrs(assay.root[f"{parent}{new_assay_name}"], {"melded_from": assay.name})
-
     create_counts_mat(
         assay=assay,
         store=g,
         cross_map=mappings,
         scalar_coeff=scalar_coeff,
         renormalization=renormalization,
+    )
+    # The store lists the assay once its values are written. `DataStore.add_melded_assay` replaces assays with the
+    # record `melded_from` only.
+    parent = "" if workspace is None else f"{workspace}/"
+    set_attrs(
+        assay.root[f"{parent}{new_assay_name}"],
+        {"melded_from": assay.name, "is_assay": True},
     )
     return None
